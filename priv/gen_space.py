@@ -27,6 +27,11 @@ sig_path, sv_path, out_path = sys.argv[1:4]
 sig = json.load(open(sig_path))
 space = sig["space"]
 top = sig["kernel"]
+# the handshake kernels' memory space has 32-bit words: a memory of wider elements is for the fixed-schedule ones
+wide = [r["name"] for r in space["regions"] if r.get("kind") == "ram" and r.get("width", 32) > 32]
+if wide:
+    sys.exit(f"{top}: a memory of elements over 32 bits ({', '.join(wide)}) takes a fixed-schedule kernel; "
+             f"this one is a handshake one (see its .static.log for why)")
 aw = space["aw"]
 sv = open(sv_path).read()
 ports = re.search(rf"module {top}\((.*?)\);", sv, re.S).group(1)

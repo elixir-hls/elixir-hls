@@ -185,7 +185,8 @@ static term nif_pack(Context *ctx, int argc, term argv[])
         RAISE_ERROR(BADARG_ATOM);
     }
     size_t len = n * lay.size;
-    if (UNLIKELY(memory_ensure_free_with_roots(ctx, term_binary_heap_size(len), 2, argv, MEMORY_CAN_SHRINK) != MEMORY_GC_OK)) {
+    /* no shrink: a shrinking ensure collects on every call of a process that has just grown its heap */
+    if (UNLIKELY(memory_ensure_free_with_roots(ctx, term_binary_heap_size(len), 2, argv, MEMORY_NO_SHRINK) != MEMORY_GC_OK)) {
         RAISE_ERROR(OUT_OF_MEMORY_ATOM);
     }
     term bin = term_create_uninitialized_binary(len, &ctx->heap, ctx->global);
@@ -241,7 +242,8 @@ static term nif_unpack(Context *ctx, int argc, term argv[])
         RAISE_ERROR(BADARG_ATOM);
     }
     size_t n = len / lay.size;
-    if (UNLIKELY(memory_ensure_free_with_roots(ctx, n * lay.heap, 2, argv, MEMORY_CAN_SHRINK) != MEMORY_GC_OK)) {
+    /* no shrink: a shrinking ensure collects on every call of a process that has just grown its heap */
+    if (UNLIKELY(memory_ensure_free_with_roots(ctx, n * lay.heap, 2, argv, MEMORY_NO_SHRINK) != MEMORY_GC_OK)) {
         RAISE_ERROR(OUT_OF_MEMORY_ATOM);
     }
     /* a heap binary may have moved with the collection: its data is read after it */

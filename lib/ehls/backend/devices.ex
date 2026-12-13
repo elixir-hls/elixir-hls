@@ -19,7 +19,7 @@ defmodule EHLS.Device.GowinGW5A do
 
     * `check_timing.py <soc dir>`: reads the timing report and refuses a design that misses
       its constraints or the Fmax margin unless the application accepted it;
-    * `gowin_litex.py`: LiteX toolchain settings (`GW_PLACE` / `GW_ROUTE`, the report's
+    * `gowin_litex.py`: LiteX toolchain settings (`GW_PLACE` / `GW_ROUTE`, `GW_SDP36`, the report's
       worst paths, extra SDC lines from modules).
   """
   @behaviour EHLS.Device

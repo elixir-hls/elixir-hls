@@ -31,6 +31,20 @@ defmodule DefhlsCases do
     x * 3 + 100
   end
 
+  # multiplies by constants: shifts and adds when few signed digits (-1, -16, -17 = -1 - 16, 15 = 16 - 1,
+  # -15 = 1 - 16), a multiplier otherwise (87: four digits)
+  defhls const_muls(x :: s32) :: s32 do
+    a = x * -1 + x * -16
+    b = x * -17 - x * 15
+    c = x * -15 + x * 87
+    a ^^^ b ^^^ c
+  end
+
+  # the same in 8 bits, wrapping
+  defhls const_muls8(x :: u8) :: u8 do
+    x * 255 + x * 240 - x * 7
+  end
+
   # arithmetic shift of a negative value, s32 arithmetic
   defhls sar(x :: s32) :: s32 do
     (x >>> 3) - (x <<< 1)

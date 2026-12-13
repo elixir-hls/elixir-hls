@@ -182,6 +182,12 @@ goes into `config/local.exs` (`mix ehls.doctor` says which). If the SoC misses t
 `deps/atomvm_tang25k_hls/scripts/sweep_soc.sh` looks for a placement that meets it. If a run fails right after a
 power-on or a flash write, run it again.
 
+```sh
+mix ehls.console              # the board's console again, without a build (close it before the next mix ehls.run)
+mix ehls.flash --standalone   # the SoC and the application into the flash: the board starts it at power-on
+mix ehls.clean                # build/ removed: the next build makes all of it
+```
+
 ## 7. Many values: a stream
 
 When values come one after another (sound samples, a sensor read at a steady rate), the circuit takes them as a
@@ -232,13 +238,16 @@ larger. A binary can be given instead of a list, and a binary comes back.
 
 ## Next
 
+- [FPGA wiring](concepts.md#fpga-connections) compares values, clocked signals, events, and streams and includes a complete GPIO example.
 - [How Elixir HLS works](concepts.md): `defhls` and `definstance`, values, what can become hardware, streams (joining
   two, using one twice, instances in instances), talking to the CPU, events, the FPGA or the CPU (where an instance
   runs; a function of an instance on the CPU).
 - The reference, in the modules' documentation: `EHLS.defhls/2` (what a function can be written with: the types, the
   expressions, functions with state, memories, levels), `EHLS.Pipeline` (instances, calling them from the CPU),
   `EHLS.Stream` (the functions an instance joins), `EHLS.Agent`, `EHLS.PubSub` (events), `EHLS.Server`, `EHLS.GPIO`,
-  `EHLS.Backend`.
+  `EHLS.Backend`, `EHLS.NIF.Module` (a `GenServer` as C on the CPU), and the Mix tasks.
+- Circuits for another tool flow: `mix ehls.verilog --instance NAME` writes one placed instance as a self-contained
+  Verilog module, `mix ehls.verilog --soc` the whole design as the SoC without its CPU, for a testbench.
 - [atomvm-tang25k-hls](https://github.com/elixir-hls/atomvm-tang25k-hls): the board's scripts, timing, examples. A small example of pins:
   [`gpio_demo.ex`](https://github.com/elixir-hls/atomvm-tang25k-hls/blob/main/examples/lib/gpio_demo.ex), the board's LEDs and buttons.
 - [atomvm-fm-radio](https://github.com/elixir-hls/atomvm-fm-radio): a working example, an FM stereo receiver whose whole

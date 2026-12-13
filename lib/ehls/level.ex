@@ -162,7 +162,7 @@ defmodule EHLS.Level do
               {gname, head, body, wires} =
                 if mems == [],
                   do: stateful_at(f, others, Map.fetch!(fns, f), {levels, vars}, module, spec_ast),
-                  else: memory_at(f, mems, others, module)
+                  else: memory_at(f, mems, others, Map.fetch!(fns, f), {levels, vars}, module, spec_ast)
 
               capture = {:&, [], [{:/, [], [{gname, [], nil}, 2]}]}
               m = m |> Keyword.put(:ehls_wires, wires) |> Keyword.put(:ehls_of, f)
@@ -236,39 +236,60 @@ defmodule EHLS.Level do
     mems
   end
 
-  # The generated defhls `<f>__m_<names>`: f with the tuples of its state named in memory: as memories (block RAM),
-  # lowered by EHLS.TupleState; on the CPU it is f as written (the compiler's @hw_tuple_states)
-  defp memory_at(f, mems, others, module) do
-    if others != [], do: raise(ArgumentError, "definstance: transform(init, &#{f}(&1, &2, ...), memory: ...): levels with a memory are not there yet")
+  # The generated defhls `<f>__m_<names><what the others are>`: f with the tuples of its state named in memory: as
+  # memories (block RAM), lowered by EHLS.TupleState; on the CPU it is f as written (the compiler's
+  # @hw_tuple_states). Its arguments after the state are levels or integers, as for a function placed with its
+  # accumulator (stateful_at): each a level argument of the kernel (its wire) or a constant, bound to the
+  # argument's name at the start of the body.
+  defp memory_at(f, mems, others, %{params: params}, levels, module, spec_ast) do
     mod = Module.concat([module])
-    src0 = (Module.get_attribute(mod, :hw_tuple_sources) || %{})[f] ||
+    src = (Module.get_attribute(mod, :hw_tuple_sources) || %{})[f] ||
             raise(ArgumentError, "definstance: transform(init, &#{f}/2, memory: #{inspect(mems)}): #{f}'s state holds no tuple (tuple(t, n), or a tuple inside the state's tuple)")
 
-    src =
-      if length(src0.params) > 2,
-        do: raise(ArgumentError, "definstance: transform(init, &#{f}/2, memory: ...): #{f} takes levels; levels with a memory are not there yet"),
-        else: src0
+    nl = length(src.params) - 2
 
-    gname = :"#{f}__m_#{Enum.join(mems, "_")}"
+    if length(others) != nl,
+      do: raise(ArgumentError, "definstance: transform(init, &#{f}/2, memory: ...): #{f} takes the element, the state, then #{nl} more, got #{length(others)}")
 
-    # an output that may be missing: [y] / [] as the kernel gives them, emit / skip
-    body =
-      if src.listed?,
-        do: EHLS.Compiler.listed_out(src.body),
-        else: src.body
+    {args, wires} =
+      Enum.zip(Enum.drop(params, 2), others)
+      |> Enum.with_index(1)
+      |> Enum.map(fn {{{p, spec}, other}, i} -> source!(f, p, spec, other, i, levels, module) end)
+      |> Enum.unzip()
 
-    {lparams, {o, _st}, lbody, layout} = EHLS.TupleState.lower(f, src.params, src.ret_o, body, mems)
+    # each level argument bound to its name: a wire's variable or the integer
+    # (the argument's own variable; an integer cut to the argument's type, as a call of f cuts it; one the body does
+    # not read only taken)
+    used = fn {name, _, _} -> elem(Macro.prewalk(src.body, false, fn {^name, _, c} = n, _ when is_atom(c) -> {n, true}; n, a -> {n, a} end), 1) end
 
-    out = if src.listed?, do: {:emit, [], [o]}, else: o
+    binds =
+      for {{{:"::", _, [var, _]}, {a, _}}, {_, {w, sg}}} <- Enum.zip(Enum.zip(Enum.drop(src.params, 2), args), Enum.drop(params, 2)) do
+        value = if is_integer(a), do: EHLS.wrap(a, w, sg), else: a
+        if used.(var), do: {:=, [], [var, value]}, else: {:=, [], [{:_, [], nil}, value]}
+      end
+
+    level_params = for {_, {var, spec, default}} <- Enum.filter(args, &match?({_, {_, _, _}}, &1)),
+                       do: {:\\, [], [{:"::", [], [var, {:hw__level, [], [spec_ast.(spec)]}]}, default]}
+
+    suffix = Enum.map_join(args, fn {_, {_, _, _}} -> "_l"; {c, nil} -> "_c#{c}" end) |> String.replace("-", "m")
+    gname = :"#{f}__m_#{Enum.join(mems, "_")}#{suffix}"
+
+    # the output: a list, list(t, n), as the result says ([t] given as list(t, 1))
+    {lparams, {out, _st}, lbody, layout} = EHLS.TupleState.lower(f, src.params, src.ret_o, src.body, mems)
+    lparams = Enum.drop(lparams, -nl) ++ level_params
 
     tuples = Module.get_attribute(mod, :hw_tuple_states) || %{}
     Module.put_attribute(mod, :hw_tuple_states,
-      Map.put(tuples, gname, %{params: src.params, ret: src.ret, body: src.body, guard: src.guard, layout: layout, listed?: src.listed?}))
+      Map.put(tuples, gname, %{params: src.params, ret: src.ret, body: prepend(binds, src.body), guard: src.guard, layout: layout, listed?: src.listed?}))
 
     head = {:"::", [], [{gname, [], lparams}, out]}
     head = if src.guard, do: {:when, [], [head, src.guard]}, else: head
-    {gname, head, lbody, []}
+    {gname, head, prepend(binds, lbody), Enum.reject(wires, &is_nil/1)}
   end
+
+  defp prepend([], body), do: body
+  defp prepend(stmts, {:__block__, m, es}), do: {:__block__, m, stmts ++ es}
+  defp prepend(stmts, e), do: {:__block__, [], stmts ++ [e]}
 
 
   # The generated defhls `<f>__s<what the others are>` with a state: f(x, acc, levels...) -> {output, next acc}, its second
@@ -338,6 +359,14 @@ defmodule EHLS.Level do
   # an argument besides the stream: an integer, or a level read as the CPU reads it, g(:value)
   defp source!(_f, _p, _spec, c, _i, _levels, _module) when is_integer(c), do: {{c, nil}, nil}
   defp source!(_f, _p, _spec, {:-, _, [c]}, _i, _levels, _module) when is_integer(c), do: {{-c, nil}, nil}
+
+  # an integer attribute of the module (@k), as in Elixir: a constant
+  defp source!(f, p, spec, {:@, _, [{a, _, c}]}, i, levels, module) when is_atom(a) and is_atom(c) do
+    case Module.get_attribute(Module.concat([module]), a) do
+      v when is_integer(v) -> source!(f, p, spec, v, i, levels, module)
+      v -> raise ArgumentError, "definstance: #{f}'s #{p} is @#{a}, #{inspect(v)}: an argument besides the stream is an integer or a level"
+    end
+  end
 
   # a level argument of the stream function being defined (vars: name => spec), given where it is placed
   defp source!(f, p, {w, _} = spec, {v, _, ctx}, i, {_levels, vars}, _module)

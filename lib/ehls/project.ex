@@ -24,10 +24,26 @@ defmodule EHLS.Project do
           target: module
         }
 
-  @doc "The current Mix project, its dependencies and itself compiled and its config loaded."
-  def load! do
+  @doc """
+  The current Mix project, its dependencies and itself compiled and its config loaded. Option `start:` (a module's
+  name, as given to the tasks' `--start`) runs that module instead of the configured one.
+  """
+  def load!(opts \\ []) do
     Mix.Task.run("compile", [])
-    from_mix()
+    from_mix() |> with_start(opts[:start])
+  end
+
+  @doc false
+  # the start module given by name (`--start FMDemo`), else the project's
+  def with_start(project, nil), do: project
+
+  def with_start(project, name) do
+    name = String.replace_prefix(name, "Elixir.", "")
+
+    unless name =~ ~r/^[A-Z][A-Za-z0-9_]*(\.[A-Z][A-Za-z0-9_]*)*$/,
+      do: Mix.raise("--start #{name}: not a module's name (like MyApp or MyApp.Demo)")
+
+    %{project | start: Module.concat([name])}
   end
 
   @doc false

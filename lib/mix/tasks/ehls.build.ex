@@ -8,6 +8,7 @@ defmodule Mix.Tasks.Ehls.Build do
       mix ehls.build --dry-run          # what would run
       mix ehls.build --only soc         # one step alone (--only kernels,pack for two)
       mix ehls.build --force            # every step (or those of --only) whatever changed
+      mix ehls.build --start MyApp.Demo # another module's start/0 than config :elixir_hls, start:
 
   The target is found among the dependencies (`EHLS.Target`); the application's settings are in
   `config :elixir_hls` (`EHLS.Project`), the machine's paths in `EHLS.Machine`. Then `mix ehls.run` sends it to the
@@ -15,12 +16,12 @@ defmodule Mix.Tasks.Ehls.Build do
   """
   use Mix.Task
 
-  @switches [only: :string, force: :boolean, dry_run: :boolean]
+  @switches [start: :string, only: :string, force: :boolean, dry_run: :boolean]
 
   @impl true
   def run(argv) do
     {opts, _} = OptionParser.parse!(argv, strict: @switches)
-    project = EHLS.Project.load!()
+    project = EHLS.Project.load!(start: opts[:start])
     build(project, opts)
   end
 

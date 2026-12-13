@@ -40,9 +40,9 @@ defmodule EHLS.Backend do
 
   | file | contents |
   |---|---|
-  | `<kernel>.sv` | a CIRCT `--dynamic-hw` module: inputs `in0..` (the argument's values, the state's, the level arguments, the memory space, a start token), outputs `out0..` (the result's values, the next state's, a done token), each with valid / ready |
-  | `<kernel>_space.v` | the kernel's tables and memories (one address space module) |
-  | `<kernel>.sig` | JSON: types, state and its initial value, the arguments after the first (`args`, each with its `kind`), whether the output is a list (`emit`), memories; a state holding memories its parts in order (`shape`) |
+  | `<kernel>.sv` | a fixed-schedule module (priv/static_hw.py: a state machine over the function's blocks, its tables and memories inside; with a memory also the ports `restart`, `cpu_addr` / `cpu_req` / `cpu_q` / `cpu_done` of a memory space) or a CIRCT `--dynamic-hw` module, the same ports: inputs `in0..` (the argument's values, the state's, the level arguments, the memory space of a dynamic one, a start token), outputs `out0..` (the result's values, the next state's, a done token), each with valid / ready |
+  | `<kernel>_space.v` | a dynamic kernel's tables and memories (one address space module) |
+  | `<kernel>.sig` | JSON: types, state and its initial value, the arguments after the first (`args`, each with its `kind`), the bound of an output list (`list`, n for list(t, n), none when one element goes out for each in), memories; a state holding memories its parts in order (`shape`); `schedule: "static"` for a fixed-schedule kernel, with its `latency` (clocks) when it has no loop, `loops`, `static_mem` (the address width and regions of its memories) |
   | `kernels.json`, `pipelines.json`, `peripherals.json`, `packages.json` | the kernels, the instances (each stage a kernel or a block with its package's gateware), the peripherals, the packages (their options, registers with their numbers, and tables) |
 
   and what the runtime backend generates, if there is one (AtomVM: `DIR/gen/hw_kernels.erl`,
@@ -56,8 +56,8 @@ defmodule EHLS.Backend do
   synchronous reset.
 
   With a runtime backend the generated functions call its module (`EHLS.runtime/0`; AtomVM:
-  `:hwstream`): `pipe_enable(instance, on)`,
-  `level_start(level, pipeline, words)` (an instance of levels: its arguments' words, then the start; the count of that start or `:stopped`), `peek(stage, words)`, `mem_read(stage, addr, count)` (a named state's memory, word by word), `end_send/5`, `end_request/5`, `end_cancel/1` (a transfer on a CPU end,
+  `:hwstream`): `pipe_enable(instance, on)` (a start once the stop has finished; `:timeout` instead of `:ok` when that did not come in time, started all the same),
+  `level_start(level, pipeline, words)` (an instance of levels: its arguments' words, then the start; the count of that start or `:stopped`), `peek(stage, words)` (one state; error `:timeout` when a held stage's keeps changing), `mem_read(stage, addr, count)` (a named state's memory, word by word), `end_send/5`, `end_request/5`, `end_cancel/1` (a transfer on a CPU end,
   ending in a message), `end_push(end, pipeline, words)` (one element without DMA: `:ok`, `:full` or `:stopped`), and a block package's
   registers `reg_read(reg)`, `reg_write(reg, value)` (`registers/0` of `EHLS.Blocks`).
   """
@@ -93,6 +93,18 @@ defmodule EHLS.Backend do
 
     {d, s, r}
   end
+
+  @doc false
+  # a known backend by its short name (an atom, as `EHLS.Blocks.soc/0` gives it), else nil
+  def known(kind, name), do: Map.get(@known[kind], to_string(name))
+
+  @doc false
+  # every known backend of a kind
+  def all(kind), do: Map.values(@known[kind])
+
+  @doc false
+  # does the build say it has none (EHLS_SOC=none, ...)?
+  def none?(kind), do: System.get_env(@env[kind]) == "none"
 
   @doc false
   # a backend by short name, "none", or module name; from the environment, else the config
@@ -179,9 +191,11 @@ defmodule EHLS.Runtime do
   The generated code calls `module()`: `pipe_enable(pipeline, on)`, `level_start(level, pipeline, words)`,
   `peek(stage, words)`, `mem_read(stage, addr, count)`, an instance's CPU ends `end_send/5`, `end_request/5`, `end_cancel/1`, `end_push/3`,
   `pack(list, layout)` and `unpack(binary, layout)` (as `EHLS.pack/2` and `EHLS.unpack/2`), and block
-  packages `reg_read(reg)`, `reg_write(reg, value)` (`c:EHLS.Blocks.registers/0`), with indices
-  from the generated module `:hw_kernels` that `generate/1` writes (`runtime/0` there names
-  `module()`, `reg/2` and `data/2` serve the packages). The behaviour assumes no
+  packages `reg_read(reg)`, `reg_write(reg, value)` (`c:EHLS.Blocks.registers/0`),
+  `memory_read(mem, offset, count)`, `memory_write(mem, offset, binary)` (their memories,
+  `c:EHLS.Blocks.endpoints/1`), with indices from the generated module `:hw_kernels` that
+  `generate/1` writes (`runtime/0` there names `module()`, `reg/2`, `memory/2` and `data/2` serve
+  the packages). The behaviour assumes no
   particular VM: a call may block, be served by a process or go through Linux.
   """
 

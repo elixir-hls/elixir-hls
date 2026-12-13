@@ -18,6 +18,7 @@ import os
 import sys
 
 hw = sys.argv[1]
+wirings = [json.load(open(p)) for p in sorted(glob.glob(os.path.join(hw, "*.wiring")))]
 pipelines = [json.load(open(p)) for p in sorted(glob.glob(os.path.join(hw, "*.pipeline")))]
 in_pipes = {st["kernel"] for p in pipelines for st in p["stages"] if "kernel" in st}
 kernels = []
@@ -235,9 +236,25 @@ json.dump([{"name": n, "id": topic_ids[n], "type": topics[n]} for n in sorted(to
 json.dump(pipelines, open(os.path.join(hw, "pipelines.json"), "w"), indent=2)
 # the block packages and their options (use EHLS, blocks: [...]); one set of options each
 packages = {}
+# a package written in elixir-hls: its circuit modules saw the same endpoints as the application's modules
+endpoints = {}
 for f in sorted(glob.glob(os.path.join(hw, "*.packages"))):
     for p in json.load(open(f)):
+        if "endpoints" in p:
+            seen = endpoints.setdefault(p["gateware"], (p["endpoints"], f))
+            if seen[0] != p["endpoints"]:
+                sys.exit(f"gen_manifest: {p['gateware']}: its endpoints differ in {os.path.basename(seen[1])} and "
+                         f"{os.path.basename(f)} (other options to the package; set them once, in config block_options)")
+        # the entry of a circuit module of the package: only if no other module uses it
+        own = any(c.get("own") for c in p.get("circuits", []))
         old = packages.get(p["gateware"])
+        if old and old.get("module") != p.get("module"):
+            sys.exit(f"gen_manifest: two packages are gateware {p['gateware']}: {old.get('module')} and {p.get('module')}")
+        if own and old:
+            continue
+        if old and any(c.get("own") for c in old.get("circuits", [])):
+            del packages[p["gateware"]]
+            old = None
         if old and old["options"] and p["options"] and old["options"] != p["options"]:
             sys.exit(f"gen_manifest: {p['gateware']}: different options in two modules: "
                      f"{old['options']} / {p['options']}")
@@ -252,12 +269,170 @@ for pl in pipelines:
                 sys.exit(f"gen_manifest: two stages claim {k} of {st['gateware']}")
             updated.add((st["gateware"], k))
             packages[st["gateware"]]["table"][k] = v
+# a package's sink (EHLS.Blocks endpoints/1) holds the values of one stage
+sinks = {}
+for pl in pipelines:
+    for st in pl["stages"]:
+        ends = {e["name"]: e for e in endpoints.get(st.get("gateware"), ([], None))[0]}
+        if st.get("block") in ends and ends[st["block"]]["kind"] == "sink":
+            key = (st["gateware"], st["block"])
+            if key in sinks:
+                sys.exit(f"gen_manifest: two pipelines end in the sink {st['block']} of {st['gateware']} "
+                         f"({sinks[key]} and {pl['name']}); it holds the values of one")
+            sinks[key] = pl["name"]
+# a package's source that waits (ready:) gives its words to one pipeline: its FIFO drives the circuits' ready
+waiting = {}
+for pl in pipelines:
+    for st in pl["stages"]:
+        ends = {e["name"]: e for e in endpoints.get(st.get("gateware"), ([], None))[0]}
+        e = ends.get(st.get("block"))
+        if e and e["kind"] == "source" and e.get("ready"):
+            key = (st["gateware"], st["block"])
+            if key in waiting:
+                sys.exit(f"gen_manifest: two pipelines take the source {st['block']} of {st['gateware']} "
+                         f"({waiting[key]} and {pl['name']}); it waits (ready:), for one")
+            waiting[key] = pl["name"]
+# a package's source (EHLS.Blocks endpoints/1) takes the events of one circuit
+taps = set()
+for wiring in wirings:
+    for tap in wiring.get("taps", []):
+        if tap["name"] in taps:
+            sys.exit(f"gen_manifest: two circuits output to the source {tap['name']}")
+        taps.add(tap["name"])
+# Level outputs share the same ownership rules as a stream-driven pin.
+for wiring in wirings:
+    for output in wiring["outputs"]:
+        for port in output["ports"]:
+            provider, name = port["provider"], port["name"]
+            if (provider, name) in updated:
+                sys.exit(f"gen_manifest: two stages claim {name} of {provider}")
+            updated.add((provider, name))
+            package = packages[provider]
+            package.setdefault("level_outputs", []).append(name)
+            if provider == "ehls_gpio":
+                package["table"][name][1] = "stage"
+# a package's wire (EHLS.Blocks endpoints/1) joins its own circuits in the same cycle: one drives it, every one read
+# is driven, all on one clock, and a loop through wires has a register in it
+def clock_of(wiring, domain):
+    if domain == "sys":
+        return ("sys",)
+    spec = wiring["domains"][domain]["clock"]
+    return (spec["provider"], spec["name"])
+
+
+wire_kinds = {(gw, e["name"]) for gw, (ends, _) in endpoints.items() for e in ends if e["kind"] == "wire"}
+wire_drivers = {}    # (gateware, name) -> (wiring, clock, the wires it is from in the same cycle)
+for wiring in wirings:
+    for output in wiring["outputs"]:
+        for i, port in enumerate(output["ports"]):
+            key = (port["provider"], port["name"])
+            if key in wire_kinds:
+                through = [(p["provider"], p["name"]) for p in output["through"][i]]
+                # (a constant: read on any clock)
+                clock = None if output.get("constant") else clock_of(wiring, output.get("domain", "sys"))
+                wire_drivers[key] = (wiring["name"], clock, through)
+# a package's Verilog module (EHLS.Blocks verilog/1) drives wires too, on the clock it gives, through no other wire
+# (its outputs taken as registered); a wire it reads is driven by a circuit
+for gw, p in sorted(packages.items()):
+    for m in p.get("verilog", []):
+        for port in m["ports"]:
+            if port["kind"] != "wire" or port["direction"] != "out":
+                continue
+            key = (gw, port["endpoint"])
+            if key in wire_drivers or key in updated:
+                sys.exit(f"gen_manifest: the wire {key[1]} of {gw} is driven by its Verilog module {m['name']} "
+                         f"({port['port']}) and by {wire_drivers.get(key, ('a circuit',))[0]}")
+            clock = ("sys",) if port["clock"] == "sys" else (gw, port["clock"])
+            wire_drivers[key] = (f"the Verilog module {m['name']}", clock, [])
+for gw, p in sorted(packages.items()):
+    for m in p.get("verilog", []):
+        for port in m["ports"]:
+            if port["kind"] == "wire" and port["direction"] == "in" and (gw, port["endpoint"]) not in wire_drivers:
+                sys.exit(f"gen_manifest: the Verilog module {m['name']} of {gw} reads the wire {port['endpoint']} "
+                         f"({port['port']}), but no circuit drives it")
+for wiring in wirings:
+    for node in wiring["nodes"]:
+        if node["op"] != "input":
+            continue
+        for port in node["ports"]:
+            key = (port["provider"], port["name"])
+            if key not in wire_kinds:
+                continue
+            if key not in wire_drivers:
+                sys.exit(f"gen_manifest: {wiring['name']} reads the wire {key[1]} of {key[0]}, but no circuit drives it")
+            driver, clock, _ = wire_drivers[key]
+            reader = clock_of(wiring, node.get("domain", "sys"))
+            if clock is not None and reader != clock:
+                show = lambda c: "sys" if c == ("sys",) else c[1]
+                sys.exit(f"gen_manifest: the wire {key[1]} of {key[0]} is driven on the clock {show(clock)} ({driver}), "
+                         f"read on {show(reader)} ({wiring['name']}); a wire is read on its driver's clock "
+                         f"(cross with cdc after reading it there)")
+# (a wire from wires in the same cycle: a loop of those is a combinational loop; searched depth first, without recursion)
+state = {}
+for root in sorted(wire_drivers):
+    if root in state:
+        continue
+    state[root] = "open"
+    path = [root]
+    stack = [iter(wire_drivers[root][2])]
+    while stack:
+        before = next(stack[-1], None)
+        if before is None:
+            state[path.pop()] = "done"
+            stack.pop()
+        elif state.get(before) == "open":
+            # (in the order the values flow: each wire from the one before it)
+            loop = (path[path.index(before):] + [before])[::-1]
+            sys.exit(f"gen_manifest: the wires {' -> '.join(n for _, n in loop)} of {root[0]} make a loop in one cycle; "
+                     f"put a register in it (a step's registered output, reg)")
+        elif before not in state:
+            state[before] = "open"
+            path.append(before)
+            stack.append(iter(wire_drivers.get(before, (None, None, []))[2]))
+json.dump(wirings, open(os.path.join(hw, "wirings.json"), "w"), indent=2)
+# a register's CSR is <gateware>_<name>: one register each
+csr_names = {}
+for p in packages.values():
+    for r in p.get("registers", []):
+        full = f"{p['gateware']}_{r['name']}"
+        if full in csr_names:
+            sys.exit(f"gen_manifest: the register {r['name']} of {p['gateware']} and {csr_names[full]} are both the CSR {full}")
+        csr_names[full] = f"{r['name']} of {p['gateware']}"
 # every register of the packages gets a number (the runtime's reg_read/1, reg_write/2)
 ri = 0
 for p in packages.values():
     for r in p.get("registers", []):
         r["index"] = ri
         ri += 1
+# a package's memory (EHLS.Blocks endpoints/1) is a part of exactly one clocked step (memory: [part: name])
+bound = {}
+for wiring in wirings:
+    for node in wiring["nodes"]:
+        for shared in node.get("shared", []):
+            key = (shared["provider"], shared["name"])
+            if key in bound:
+                sys.exit(f"gen_manifest: the memory {shared['name']} of {shared['provider']} is a part of two steps "
+                         f"({bound[key]}, {wiring['name']}); one step has its port")
+            bound[key] = wiring["name"]
+# every memory of the packages gets a number (the runtime's memory_read/3, memory_write/3); their window is
+# <gateware>_mem, no other package's name
+mi = 0
+for p in packages.values():
+    memories = []
+    for e in p.get("endpoints", []):
+        if e["kind"] != "memory":
+            continue
+        if (p["gateware"], e["name"]) not in bound:
+            sys.exit(f"gen_manifest: the memory {e['name']} of {p['gateware']} is no part of a step of its circuits "
+                     f"(transform(..., memory: [part: :{e['name']}]))")
+        memories.append({"name": e["name"], "mode": e["mode"], "offset": e["offset"], "width": e["width"],
+                         "signed": e["signed"], "depth": e["depth"], "bytes": e["depth"] * e["width"] // 8, "index": mi})
+        mi += 1
+    if memories:
+        p["memories"] = memories
+        if f"{p['gateware']}_mem" in packages:
+            sys.exit(f"gen_manifest: the memories of {p['gateware']} are its window {p['gateware']}_mem, "
+                     f"another package's gateware name")
 json.dump(list(packages.values()), open(os.path.join(hw, "packages.json"), "w"), indent=2)
 # the SoC peripherals the modules asked for (use EHLS, peripherals: [...]), each once
 peripherals = {}

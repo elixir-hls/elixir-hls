@@ -438,6 +438,8 @@ def instance_bench(type_in, type_out, packed):
             self.sink = stream.Endpoint([("data", W * k["in_words"])])
             self.source = stream.Endpoint([("data", W * k["out_words"])])
             self.engaged = Signal()
+            self.busy = Signal()     # KernelStage's: an element in the stage
+            self.agent, self.hold = agent, Signal()
             self.comb += self.sink.connect(self.source)
 
     real, hls_litex.KernelStage = hls_litex.KernelStage, Kernel
@@ -644,6 +646,8 @@ def shared_instances(what, plans, read=(3, 8), write=(1, 6), ready=0.7, full=Fal
             self.sink = stream.Endpoint([("data", W * k["in_words"])])
             self.source = stream.Endpoint([("data", W * k["out_words"])])
             self.engaged = Signal()
+            self.busy = Signal()     # KernelStage's: an element in the stage
+            self.agent, self.hold = agent, Signal()
             self.comb += self.sink.connect(self.source)
 
     real, hls_litex.KernelStage = hls_litex.KernelStage, Kernel

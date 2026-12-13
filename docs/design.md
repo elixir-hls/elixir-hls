@@ -47,11 +47,21 @@ as the CPU function does.
 
 ## 2. From MLIR to a circuit (CIRCT)
 
-CIRCT, built on MLIR, is a compiler infrastructure for circuits. Elixir HLS makes the circuits
-with its `hlstool --dynamic-hw`. In this style (dynamic scheduling) every value carries valid
-and ready signals and moves when its receiver is ready: a function with loops and branches
-becomes a working circuit without deciding beforehand what is computed in which clock, at
-the cost of the handshake logic.
+CIRCT, built on MLIR, is a compiler infrastructure for circuits. A kernel becomes one of two
+kinds of circuit, chosen per kernel:
+
+* **Fixed schedule (static scheduling)**, the default: which operation runs in which clock is
+  decided at compile time, and the circuit is the operations with registers between its clocks
+  and a state machine over the function's blocks (its loops and branches), as one would write it
+  by hand. Elixir HLS writes this Verilog itself (`static_hw.py`).
+* **Dynamic scheduling** for a function it cannot place (an operation it does not know, a memory
+  access whose region is not known at compile time), with CIRCT's `hlstool --dynamic-hw`: every value
+  carries valid and ready signals and moves when its receiver is ready, so a function with
+  loops and branches becomes a working circuit without deciding beforehand what is computed in
+  which clock, at the cost of the handshake logic.
+
+Both have the same ports (each input and output with its own valid / ready), so the rest of
+the flow takes either.
 
 `mix ehls.compile` (priv/hls_compile.sh) takes each kernel through:
 
@@ -60,6 +70,37 @@ the cost of the handshake logic.
 2. **`sink_constants.py`:** the clean-up moves all constants to the function's start; in a
    dynamically scheduled circuit a constant used after a loop is then carried through the
    loop like a variable, on every iteration. The constants go back next to their uses.
+
+The function then goes to **`static_hw.py`**. Its blocks become the states of a state machine:
+in each block, each operation goes into the first clock where its operands are there, chained
+with the ones before it in that clock while the estimated delay (the device backend's model and
+budget, as below) fits, and the block's last clock takes its branch. A block's arguments (the
+values a loop carries) are registers written on the branch. Within a block a value read in a
+later clock is its own wire again (what it is made of stays as it is during the block); it gets a
+register only where its delay does not fit there, where a memory word it is made of has been read
+over, or where another block uses it. A loop's header (its compare) is taken in the last clock of
+the block branching into it when both fit in one clock, so an iteration costs only its body's
+clocks.
+
+A loop of a header and a body of one block without stores is pipelined, as a hand-written FIR is: a
+new iteration starts every II clocks while the earlier ones go on, the body's operations scheduled
+once as stages, a value read k stages after its own through k registers, a valid bit per stage for
+the iterations in flight. II is the smallest that the loop allows: a value it carries is read from
+its register no later than the stage that writes its next one (an accumulator added in the stage
+that reads it allows II = 1), the compare deciding the next iteration is done before it starts, and
+the accesses of one memory in a clock (modulo II) fit its read ports. The loop goes on to its exit
+once the compare says stop and the last iteration is through. Where II would not be below the body's
+clocks, the loop stays a block of the state machine.
+
+The kernel's tables and memories are inside it, one per region of its address space (the region
+of an access from the constant bits of its address): two reads per clock from a memory (block RAM
+has two ports) or a small table, one from a large table, a store alone in its clock, in program
+order. A memory is zero-filled at a start, and the CPU reads its words (a named state's) through
+the kernel, between two elements. The kernel starts when every input is valid, offers its outputs
+in the last clock of a returning block, and takes its inputs with the last output taken.
+`EHLS_SCHEDULE=dynamic` makes every kernel dynamic, to compare; `<kernel>.static.log` has each
+block's clocks, or why the function stays dynamic. A dynamic kernel goes on:
+
 3. **`hlstool --dynamic-hw`:** to a handshake circuit (still as MLIR).
 4. **`pipeline_buffers.py`:** where a handshake circuit has no register (buffer), a value
    passes the combinational logic within one clock; a long path misses the clock. CIRCT
@@ -74,7 +115,7 @@ the cost of the handshake logic.
    every kernel, so they collide when one SoC holds several kernels; they get the kernel's
    name as a prefix.
 
-A kernel's tables and memories become one address space module (`<kernel>_space.v`,
+A dynamic kernel's tables and memories become one address space module (`<kernel>_space.v`,
 gen_space.py), because `hlstool` of CIRCT 1.160 handles one memory (memref) per kernel. Its
 reads come out one clock later, so that the FPGA tools can use block RAM.
 
@@ -112,6 +153,24 @@ a ring buffer of the last n items and a counter: the first chunk once n have com
   Named, `transform(..., memory: [:hist], name: :f)`, the CPU reads the state whole with `inst(:state, :f)`: the values
   as any named state's (peek), each memory word by word through the memory space's CPU port (the SoC's `mem_addr` /
   `mem_data`, first in its next clock, the kernel waiting that one clock), each word as it is when read.
+- **Wiring in the FPGA** (`on: :fpga` with `input` / `output`, lib/ehls/wiring.ex) is written to `.wiring` (JSON), from
+  which the SoC backend (hls_wiring.py) builds registers and wiring. Its functions are clockless combinational circuits
+  (`<circuit>.comb.mlir`, priv/compile_comb.sh). The state registers of a clocked `transform` may be narrower than the
+  declared types (lib/ehls/range.ex). The step function is evaluated on ranges of values (intervals), with exact integers as
+  its CPU function, until the ranges contain the initial state and the step maps them into themselves; a branch's condition
+  narrows the variables it compares, and a field that keeps growing jumps to a constant it is compared with, or to its
+  type's end, taken only once the ranges are closed. Traced back from the outputs and the next state, it also finds how
+  many low bits of each field are read (a comparison, a condition or a shift by a value reads all of them). A register is
+  as wide as the smaller of the two. The combinational circuit is unchanged: it reads a narrow register zero-extended,
+  and the register takes the low bits of the next state.
+- **A block package written in elixir-hls** (`EHLS.Blocks` `circuits/0`, `endpoints/1`) has its gateware in
+  `definstance ..., on: :fpga` of its own modules. Their ends are endpoints of the package: `level_ports` (in its
+  `.packages` entry) made from `endpoints/1`, a register in `:sys` and its `written:` pulse inputs, a register the CPU
+  reads an output; `output(:source)` makes a tap named `<gateware>.<source>` (hls_wiring.py), as `to_stream` does.
+  The entry lists the circuit modules; priv/hls_compile.sh finds their source files from the compiled modules and compiles them a second time with
+  `EHLS_OUT_DIR` set (a package compiled as a dependency writes nothing), so their `.wiring` is in the application's
+  description. A circuit module writes the package's entry too (`own`); gen_manifest takes an application module's entry
+  over it, and stops when two modules saw different endpoints (other options) or two circuits drive one source.
 - **An agent** (`EHLS.Agent`) is one register (hls_litex.py `Agent`) its functions' adapters share (`SHARED`): each
   takes the state in and gives its next value, one function at a time, in turn among those that have an element.
 
@@ -170,10 +229,35 @@ An instance placed on the CPU (`on: :cpu`, or no FPGA) is not a circuit:
   from its MLIR (`mix ehls.compile --target cpu`, checked against the function on the host); the runtime backend
   builds them into the NIFs `hwnif` (src/ehls_nif.c), and `EHLS.NIFRun` cuts a long input into chunks so that the
   VM's other processes keep running between calls.
+- **`on: :beam` / `on: :nif`:** an instance on the CPU as Elixir or as C, whatever `cpu:` says; `:nif` runs as Elixir
+  where no runtime has the NIFs (`mix test`).
+- **An instance that polls registers (lib/ehls/cpu_loop.ex):** `poll(...)` in its body makes it a loop in the caller
+  instead of a process: `EHLS.CpuLoop`'s call puts the argument and the first sample through the stages' step, then a
+  sample each round, writes the sinks' registers (`output`) after each round, and answers the value's first element.
+  The registers come from the module's packages (`registers/0`, widths from `endpoints/1`), checked at compile time.
+  As C (`on: :nif` with the runtime's NIFs): `--target cpu` writes the loop's description (`<module>_<name>.loop`: its
+  kernels in order, the poll's and the sinks' fields), `EHLS.NIF.registry/1` makes it a table, and `hwnif:loop/5`
+  (src/ehls_nif.c) runs the rounds over the kernels' C, reading and writing the registers through the platform's
+  `ehls_loop_platform_io()` (src/hwstream_nif.c), for the build's slice at a time (`mix ehls.compile --nif-slice-ms N`,
+  else `config :elixir_hls, nif_slice_ms:`, else 2 ms): the call is made again with the state it gives back, and
+  AtomVM runs its other processes between.
 - **One function of an instance on the CPU (`map(&f/1, on: :cpu)`, lib/ehls/cpu_stage.ex):** the instance is cut there:
   the part before becomes `<name>__pre`, a circuit ending in a CPU end, the part after `<name>__post`, a circuit
   starting at one, and `EHLS.CpuDriver` (a process) takes the stream from the one, through the function's NIF, to the
   other. Its levels are read by the driver before each batch.
+- **A module placed as C (`use EHLS, on: :nif`, lib/ehls/nif/module.ex):** a `GenServer` of ordinary Elixir, kept as
+  written, whose callbacks run as C in its own process. lib/ehls/nif/module/wrap.ex renames them `__ehls_beam_<name>` and makes
+  each callback a wrapper calling `hwnif:server/3`; `--target cpu` takes the module's Core Erlang from its .beam
+  (lib/ehls/nif/module/lower.ex) and writes C on terms (lib/ehls/nif/module/c.ex, runtime src/ehls_nif_module.h) into the NIFs' table. What
+  it reaches is C by default: its own functions, those of the build's modules it calls (loaded on the way, from the
+  build's .beams and elixir-hls' own, unless `on: :beam`), the runtime's BIFs / NIFs. Elixir's and OTP's modules (AtomVM's
+  own on the board) and what must run in the BEAM are call-outs: the C stops with its frames on the process's stack, the call runs as Elixir, and `hwnif:server_resume/2`
+  goes on with its value, as after a slice. `<module>.callouts` lists every place the C leaves. A run gives its place
+  back after the slice of the module it entered at: `use EHLS, on: :nif, slice_ms: n`, else the build's (as for a
+  loop instance). A server declared `direct: true` and registered by its module's name is called from a placed
+  caller's C without a message: `GenServer.call/3` there runs its `handle_call/3` in the caller's process, on the
+  state the runtime holds for it, under the caller's slice; the build refuses a `handle_call/3` that needs the server's
+  own process (`:noreply`, `self()`, ...), and its report lists each direct call. Details: `EHLS.NIF.Module`.
 - **EHLS.Server (lib/ehls/server.ex):** a GenServer owning an instance: it starts and stops it with the application,
   calls it for its callers in turn, and hands the events of its topics on to any number of processes.
 
@@ -185,7 +269,7 @@ What depends on the hardware is in three kinds of backends: device, SoC and runt
 |---|---|---|---|---|
 | device | `generic` | `EHLS.Device.Generic` | — | delay estimates and budget for pipeline_buffers.py |
 | device | `gowin_gw5a` | `EHLS.Device.GowinGW5A` | gowin/ | delay estimates and budget; check_timing.py (Gowin's timing report), gowin_litex.py (LiteX toolchain settings for Gowin, the constraint for a pin's pull) |
-| SoC | `litex` | `EHLS.SoC.LiteX` | litex/ | hls_litex.py: instances with registered links (a FIFO before a time-multiplexed kernel), instances of levels, levels wired into kernels and state through CSRs (`hwstream_*`), the block packages' Python modules; built-in blocks in hls_litex_blocks.py (`EHLS.SoC.LiteX.Blocks`); `EHLS.GPIO`'s circuit in ehls_gpio.py |
+| SoC | `litex` | `EHLS.SoC.LiteX` | litex/ | hls_litex.py: instances with registered links (a FIFO before a time-multiplexed kernel), instances of levels, levels wired into kernels and state through CSRs (`hwstream_*`), the block packages' Python modules, or ehls_package.py for a package written in elixir-hls (its registers CSRs, its sources FIFOs of the circuits' taps); built-in blocks in hls_litex_blocks.py (`EHLS.SoC.LiteX.Blocks`); `EHLS.GPIO`'s circuit in ehls_gpio.py |
 | runtime | `atomvm` | `EHLS.Runtime.AtomVM` | atomvm/ | the `:hwstream` NIFs (src/hwstream_nif.c) and their stubs, the CSR headers (gen_csr_header.py), `hw_kernels.erl` (gen_hw_kernels.py); needs `litex` |
 
 `EHLS.Backend` picks one of each kind per build (`EHLS_DEVICE` / `EHLS_SOC` / `EHLS_RUNTIME` or

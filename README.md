@@ -19,11 +19,14 @@ function is the circuit's specification. Why it is built this way: [vision](docs
 
 ## Status
 
-Elixir HLS 0.1.0 is its first release, an early one: it synthesizes integer functions, with state, tables, memories and fixed loops,
-and instances joining them with streams, levels and events, in the FPGA or on the CPU; its first target is the
-Sipeed Tang Primer 25K with AtomVM, and its working example the FM radio
+Elixir HLS 0.2.0 is an early release: it synthesizes integer functions, with state, tables, memories and fixed loops,
+and instances joining them with streams, levels and events, in the FPGA or on the CPU. In the FPGA, circuits can also
+be wired directly, on clocks of their own, to pins; on the CPU, an instance or a whole `GenServer` module can run as C
+generated from its Elixir; a placed instance, or the whole design without its CPU, can be written out as Verilog for
+another tool flow. Its first target is the Sipeed Tang Primer 25K with AtomVM, and its working example the FM radio
 ([atomvm-fm-radio](https://github.com/elixir-hls/atomvm-fm-radio)), whose whole demodulator runs in the FPGA. Not there
 yet, among others: division, floats, recursion, and of Elixir's streams what needs the whole collection.
+What changed between releases: [CHANGELOG](CHANGELOG.md).
 
 ## Example
 
@@ -140,6 +143,17 @@ things to call:
   ehls.compile` and `mix ehls.sim` check each circuit against its function.
 - **An instance as a GenServer:** wrapped in `EHLS.Server`, an instance is handled as a GenServer (in a supervision
   tree, started with the application, its callers waiting their turn). How it differs from `GenServer`: `EHLS.Server`.
+- **Elixir as C on the CPU:** `use EHLS, on: :nif` on a module of ordinary Elixir (a `GenServer` and what it calls)
+  runs it as C written from its Elixir, which stays the definition and runs as such in `mix test`; an instance placed
+  on the CPU takes `on: :nif` too. `EHLS.NIF.Module`.
+- **Verilog for another tool flow:** `mix ehls.verilog --instance NAME` writes one placed instance as a self-contained
+  Verilog module, `mix ehls.verilog --soc` the whole design as the board's SoC without its CPU, for a testbench.
+
+## FPGA wiring
+
+Connect GPIO or virtual panel endpoints directly with `input` and `output`. A clocked `transform` updates state on each edge, and streams transfer elements using `valid/ready`. Convert between values, clocked signals, FPGA events, and streams with `to_value`, `to_clocked`, `to_event`, and `to_stream`. Use `cdc` to cross clock domains.
+
+[Compare connections](docs/concepts.md#fpga-connections) · [Stream-to-GPIO example](docs/concepts.md#stream-acceptance) · [External clock wiring and constraints](docs/concepts.md#cdc-board) · [SPI example](https://github.com/elixir-hls/elixir-hls/blob/main/examples/clocked_spi.ex)
 
 ## Requirements
 
@@ -197,13 +211,17 @@ What comes next (what needs no board, the steps on a board): [Getting started](d
 - [Getting started](docs/getting_started.md): from a function to the circuit on the board
 - The reference, in the modules' documentation on HexDocs: `EHLS.defhls/2` (the types and expressions, state, memories,
   levels, loops, stream functions), `EHLS.Pipeline` (instances, levels, events and streams, calling from the CPU),
-  `EHLS.Stream` (the functions an instance joins, as `Stream`'s), `EHLS.Agent` (one state for several lines), `EHLS.PubSub` (topics: events), `EHLS.GPIO` (pins), `EHLS.Server` (an instance as a GenServer), `EHLS.Backend` (choosing the backends, the files a target gets)
-- [How Elixir HLS works](docs/concepts.md): `defhls` and `definstance`, values, what can become hardware, streams (joins, forks,
-  instances in instances), talking to the CPU, events, the FPGA or the CPU, what happens until a read
+  `EHLS.Stream` (the functions an instance joins, as `Stream`'s), `EHLS.Agent` (one state for several lines), `EHLS.PubSub` (topics: events), `EHLS.GPIO` (pins), `EHLS.Server` (an instance as a GenServer), `EHLS.NIF.Module` (a module as C on the CPU),
+  `EHLS.Blocks` (block packages: their circuits, pins and memories), `EHLS.Backend` (choosing the backends, the files a
+  target gets), the Mix tasks (`mix ehls.compile`, `mix ehls.verilog`, `mix ehls.build`, ...)
+- [How Elixir HLS works](docs/concepts.md): `defhls` and `definstance`, values, what can become hardware (FPGA wiring,
+  clock domains, a package's circuits and pins), streams (joins, forks, instances in instances), talking to the CPU,
+  events, the FPGA or the CPU (Elixir or C), what happens until a read
 - [Glossary](docs/glossary.md)
 - This repository's tests: `mix test` (the MLIR and descriptions written, CPU semantics), `EHLS_TEST_CIRCT=1 mix test` (also every case through CIRCT and iverilog; minutes)
 - [Vision](docs/vision.md): why, the layers, what is planned
 - [Design](docs/design.md): how a function becomes a circuit, inside
+- [CHANGELOG](CHANGELOG.md): what each release added
 
 `mix docs` builds these documents and the modules' documentation (the modules above, the backends and the mix tasks) as
 HTML in `doc/`, as on HexDocs.

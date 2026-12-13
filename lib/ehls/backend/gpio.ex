@@ -60,6 +60,43 @@ defmodule EHLS.GPIO do
     presses(:value, :count)
     ```
 
+  - **Direct level wiring:** `input(name)` and `output(name)` connect value ports in
+    a hardware `definstance`. They have no handshake. Use `reg(:sys)` to insert a
+    register or `sync(:sys)` to synchronize a stable asynchronous single-bit input
+    before using it in the system clock domain.
+
+    ```elixir
+    use EHLS, blocks: [{EHLS.GPIO,
+      in: [a: "j5:0", b: "j5:1"],
+      out: [x: "j5:2", y: "j5:3"],
+      groups: [src: [:a, :b], dst: [:x, :y]]}]
+
+    definstance wire do
+      input(:src) |> output(:dst)
+    end
+    ```
+
+    `input([:a, :b]) |> output([:x, :y])` connects the same pins. The first
+    name is bit 0, and a named group uses the same order. The input reads the
+    raw pad with its declared polarity. Grouping asynchronous lines does not
+    guarantee a coherent bus sample.
+
+    A tick-triggered sample holds a level until the next tick. The sampling
+    register and the ticks run on `:sys`. To turn changes in a sampled single-bit
+    level into events, write:
+
+    ```elixir
+    definstance button_events do
+      synced = input(:a) |> sync(:sys)
+      sampled = ticks(1_000) |> sample(synced)
+      changes(sampled, :both) |> EHLS.PubSub.broadcast(:button)
+    end
+    ```
+
+    The first available sample sets the baseline. Later edges offer a stream
+    word. A pending word is held during backpressure, and additional edges
+    are coalesced into a second slot holding the latest level. The existing GPIO stream stages below continue to work.
+
   - **Reading a switch:** `sample(pin)` reads the pin's level at each value of the stream, so with a slow
     source the bounces are not seen, and an ordinary function decides what a press is. `pin_out(pin)`
     puts the low bit of the latest value on an `:out`, 0 from each start until the first value; the pin
@@ -163,9 +200,9 @@ defmodule EHLS.GPIO do
   # the options as `pins`: [%{name, bit, dir, pin, pull, active_low, board}], in bit order;
   # raises on what cannot be built
   def options(opts) do
-    case Keyword.keys(opts) -- [:board | @dirs] do
+    case Keyword.keys(opts) -- [:board, :groups | @dirs] do
       [] -> :ok
-      other -> bad("unknown option(s) #{inspect(other)} (out:, in:, inout:, board:)")
+      other -> bad("unknown option(s) #{inspect(other)} (out:, in:, inout:, board:, groups:)")
     end
 
     own =
@@ -188,7 +225,29 @@ defmodule EHLS.GPIO do
       |> Enum.with_index()
       |> Enum.map(fn {p, bit} -> Map.put(p, :bit, bit) end)
 
-    %{pins: pins}
+    groups = Keyword.get(opts, :groups, [])
+    unless Keyword.keyword?(groups), do: bad("groups: expected a keyword list of named pin groups")
+    if groups == [], do: %{pins: pins}, else: %{pins: pins, groups: groups}
+  end
+
+  @impl true
+  def level_ports(%{pins: pins} = options) do
+    ports = for p <- pins, p.dir in [:in, :out], into: %{},
+      do: {p.name, %{direction: p.dir, width: 1, ports: [p.name]}}
+
+    Enum.reduce(Map.get(options, :groups, []), ports, fn {name, members}, acc ->
+      if Map.has_key?(acc, name), do: bad("duplicate endpoint #{inspect(name)}")
+
+      unless is_list(members) and members != [] and Enum.uniq(members) == members,
+        do: bad("#{name}: a group must list distinct pins")
+
+      case Enum.map(members, &ports[&1]) |> Enum.map(&(&1 && &1.direction)) |> Enum.uniq() do
+        [dir] when dir in [:in, :out] ->
+          Map.put(acc, name, %{direction: dir, width: length(members), ports: members})
+        _ ->
+          bad("#{name}: group members must be pins of the same direction")
+      end
+    end)
   end
 
   @impl true

@@ -32,7 +32,7 @@ defmodule EHLS.Target do
   @doc "Writes the given parts to the board's flash."
   @callback flash(EHLS.Project.t(), [part], keyword) :: :ok
 
-  @doc "Sends the application to the board, starts it and shows its console (options: `seconds:`)."
+  @doc "Sends the application to the board, starts it and shows its console (options: `seconds:`, else until Ctrl+C)."
   @callback run(EHLS.Project.t(), keyword) :: :ok
 
   @doc """

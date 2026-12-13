@@ -35,7 +35,7 @@ defmodule EHLS.NIFTest do
     }
     """
 
-    sig = %{"kernel" => "k", "arg" => "u16", "ret" => "u32", "state" => [], "init" => [], "args" => [], "emit" => false, "space" => nil}
+    sig = %{"kernel" => "k", "arg" => "u16", "ret" => "u32", "state" => [], "init" => [], "args" => [], "space" => nil}
     c = EHLS.NIF.c_source(mlir, sig)
     assert c =~ "k_step(uint64_t arg0, uint64_t *r)"
     assert c =~ "size_t k_run(k_t *st, const uint8_t *in, size_t n, uint8_t *out, const uint64_t *lv)"
@@ -96,7 +96,7 @@ defmodule EHLS.NIFTest do
       uint8_t in[4] = {1, 0, 2, 0}, out[4];
       if (k->run(st, in, 1, out, 0) != 4 || out[0] != 5 || out[1] || out[2] || out[3]) return 2;
       k = &ehls_nif_kernels[0];
-      if (!k->emit || k->in_bytes != 2 || k->out_bytes != 2) return 3;
+      if (k->out_max != 1 || k->in_bytes != 2 || k->out_bytes != 2) return 3;
       st = calloc(1, k->state_bytes);
       k->init(st);
       uint8_t in2[8] = {4, 0, 8, 0, 12, 0, 16, 0}, out2[8];

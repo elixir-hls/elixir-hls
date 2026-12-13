@@ -46,7 +46,7 @@ OBJ=()
 for c in "$PRIV/src/ehls_nif.c" "$PRIV/src/hwstream_pack.c" "$HERE/host_shim.c"; do
     o="$W/p/$(basename "$c").o"
     # shellcheck disable=SC2086
-    cc $FL -I"$PRIV/src" -I"$W/nb/gen" -c "$c" -o "$o"
+    cc $FL -DEHLS_HOST_TEST -I"$PRIV/src" -I"$W/nb/gen" -c "$c" -o "$o"
     OBJ+=("$o")
 done
 LIBS=("$VM/src/platforms/generic_unix/libAtomVM/liblibAtomVM.a" "$VM/src/platforms/generic_unix/lib/liblibAtomVMLinux-x86_64.a")

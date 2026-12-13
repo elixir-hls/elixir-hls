@@ -1,6 +1,6 @@
 defmodule EHLS.Join do
   @moduledoc false
-  # Two streams into one function (elixir-hls dev-notes "Streams at an instance's ends"): in a
+  # Two streams into one function (docs/concepts.md, "5. Joining, forking, instances in instances"): in a
   # definstance, `zip_with(a, b, &f/2)` (Elixir's Enum.zip_with: one element of each, together), or the
   # call form `f(a, b)` with both arguments streams. The circuit is a join block making one element
   # {x, y} of the two, then a generated kernel of one tuple argument, `<f>__zip`, calling f.

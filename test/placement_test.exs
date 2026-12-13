@@ -106,7 +106,7 @@ defmodule EHLS.PlacementTest do
     assert CpuInst.summing([0]) == [2]
   end
 
-  test "transform's initial value, emit and skip" do
+  test "transform's initial value, an output list of one or none" do
     assert CpuInst.from_ten([1, 2]) == [12, 16]
     # running sums 2, 6, 12, 20: every other from state 0, so the 2nd and the 4th
     assert CpuInst.halving([1, 2, 3, 4]) == [6, 20]
@@ -209,7 +209,7 @@ defmodule EHLS.PlacementTest do
     assert msg.("definstance t do\nusb_bulk_in() |> map(&inc/1)\nend") =~ "the source usb_bulk_in does not run on the CPU yet"
     assert msg.("definstance t(x) do\nx |> map(&inc/1) |> hold(:v) |> map(&inc/1)\nend") =~ "the block hold in the middle of a pipe does not run on the CPU yet"
     assert msg.("definstance t(x) do\nx |> map(&inc/1, on: :fpga)\nend") =~ "on: :fpga in an instance on the CPU is not there yet"
-    assert msg.("definstance t(x), on: :gpu do\nx |> map(&inc/1)\nend") =~ "on: is :cpu or :fpga"
+    assert msg.("definstance t(x), on: :gpu do\nx |> map(&inc/1)\nend") =~ "on: is :fpga, :cpu, :beam or :nif"
   end
 
   test "a stage's on: :fpga in an instance in the FPGA is where it is" do

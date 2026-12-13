@@ -1,11 +1,11 @@
 %% Stubs of the NIFs in src/hwstream_nif.c (the LiteX backend's hwstream CSRs and DMA).
 -module(hwstream).
--export([pipe_enable/2, end_send/5, end_request/5, end_cancel/1, peek/2, mem_read/3, level_start/3, end_push/3, event_subscribe/7, event_unsubscribe/2, reg_read/1, reg_write/2,
+-export([pipe_enable/2, end_send/5, end_request/5, end_cancel/1, peek/2, mem_read/3, level_start/3, end_push/3, event_subscribe/7, event_unsubscribe/2, reg_read/1, reg_write/2, memory_read/3, memory_write/3,
          pack/2, unpack/2]).
 
 %% Starts / stops instance number Pipeline (hw_kernels:pipeline/1), running from reset; a start
 %% restarts the state of its stateful kernels, a stop drops what its CPU ends' links hold.
--spec pipe_enable(Pipeline :: non_neg_integer(), On :: boolean()) -> ok.
+-spec pipe_enable(Pipeline :: non_neg_integer(), On :: boolean()) -> ok | timeout.
 pipe_enable(_Pipeline, _On) -> erlang:nif_error(undefined).
 
 %% Gives Input (packed elements, not empty) to CPU end number End (hw_kernels:cpu_end/2)
@@ -34,6 +34,7 @@ end_cancel(_End) -> erlang:nif_error(undefined).
 
 %% The Words state words (32-bit unsigned values) of stage number Stage of a running pipeline
 %% (hw_kernels:state/2, hold/2), taken at one clock so that they cannot tear.
+%% raises error timeout when a held stage's state keeps changing
 -spec peek(Stage :: non_neg_integer(), Words :: pos_integer()) -> [non_neg_integer()].
 peek(_Stage, _Words) -> erlang:nif_error(undefined).
 
@@ -70,3 +71,12 @@ reg_read(_Reg) -> erlang:nif_error(undefined).
 %% Writes Value (its low 32 bits) to register number Reg (hw_kernels:reg/2).
 -spec reg_write(Reg :: non_neg_integer(), Value :: integer()) -> ok.
 reg_write(_Reg, _Value) -> erlang:nif_error(undefined).
+
+%% Reads Count bytes at Offset of memory number Mem (hw_kernels:memory/2) of a block package: whole 32-bit
+%% words, little-endian (Offset and Count multiples of 4, within the memory).
+-spec memory_read(Mem :: non_neg_integer(), Offset :: non_neg_integer(), Count :: non_neg_integer()) -> binary().
+memory_read(_Mem, _Offset, _Count) -> erlang:nif_error(undefined).
+
+%% Writes Binary at Offset of memory number Mem, one the CPU writes (whole words, as memory_read/3).
+-spec memory_write(Mem :: non_neg_integer(), Offset :: non_neg_integer(), Binary :: binary()) -> ok.
+memory_write(_Mem, _Offset, _Binary) -> erlang:nif_error(undefined).

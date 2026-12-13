@@ -29,6 +29,18 @@ defmodule EHLS do
   # generated for the application (the runtime backend): EHLS.PubSub.subscribe/1 uses it on the board
   @compile {:no_warn_undefined, :hw_kernels}
 
+  @doc false
+  # where a module writes its circuits: EHLS_OUT_DIR, unless EHLS_OUT_MODULES (comma-separated) names other
+  # modules only (priv/hls_compile.sh: a package's circuits)
+  def out_dir(module) do
+    dir = System.get_env("EHLS_OUT_DIR")
+
+    case System.get_env("EHLS_OUT_MODULES") do
+      only when is_binary(only) and only != "" -> if inspect(module) in String.split(only, ","), do: dir
+      _ -> dir
+    end
+  end
+
   @doc """
   `use EHLS` imports `defhls` / `definstance`. Options:
 
@@ -38,6 +50,13 @@ defmodule EHLS do
       `pins: [dout: "j5:7"]` over its default pins);
     * `peripherals: [atom]`: SoC peripherals of those packages the application uses (e.g. a
       LCD).
+    * `on: :nif | :beam | :cpu`: the module's own functions on the CPU as the generated C, as Elixir, or as
+      `config :elixir_hls, cpu:` says (`EHLS.NIF.Module`): for a `GenServer` and the functions it calls.
+    * `direct: true`: a `GenServer` placed so is called directly from placed callers' C, its `handle_call/3` run in
+      the caller's process (`EHLS.NIF.Module`, "A server called directly").
+    * `slice_ms: n` (1 to 1000): how long a run of the module's C goes before it gives its place back, for the runs
+      entered at the module: from the BEAM, or by message (`EHLS.NIF.Module`, "Slices"); else the build's. A placed
+      caller's direct call of the module runs under the caller's slice: a caller whose runs are long declares its own.
 
   With `EHLS_OUT_DIR` set at compile time, `<module>.packages` (the packages and their options)
   and `<module>.peripherals` go there for the SoC (priv/gen_manifest.py).
@@ -52,6 +71,47 @@ defmodule EHLS do
   defmacro definstance(head, do: chain), do: EHLS.Compiler.remember(__CALLER__, :hw_instance_defs, {head, [], chain})
   defmacro definstance(head, opts, do: chain), do: EHLS.Compiler.remember(__CALLER__, :hw_instance_defs, {head, opts, chain})
 
+  @doc """
+  `defmem`: a function of the CPU that takes memories of block packages as tuples (`EHLS.Memory`).
+
+  ```elixir
+  defmem fill(tx :: memory, pkt) :: memory do
+    Enum.reduce(Enum.with_index(pkt), tx, fn {b, i}, tx -> put_elem(tx, i, b) end)
+  end
+
+  defmem take(rx :: memory, n) :: {memory, any} do
+    {rx, for(i <- 0..(n - 1)//1, do: elem(rx, i))}
+  end
+
+  fill(EHLS.Memory.of(USBHost, :tx_buf), [0x2D, 0x00, 0x10])
+  ```
+
+  It is the plain Elixir function. An argument `:: memory` is a tuple, read with `elem` and written with
+  `put_elem`, or a handle `EHLS.Memory.of(package, name)` to a memory of a package
+  (`{:memory, mode, type, depth}` in `c:EHLS.Blocks.endpoints/1`): then each `elem` reads that element of
+  the memory, each `put_elem` writes it. Tests give it tuples.
+
+  The two agree by the rule a memory of a clocked step follows (`transform(..., memory: [...])`), for code
+  that runs in order: `put_elem(m, i, v)` makes a new version of the memory, and the version it was made
+  from is not used again (`tx = put_elem(tx, i, v)` binds the new one). A version is read with `elem`,
+  written with `put_elem`, bound to a variable, given to a `defmem` function of the module as a memory
+  (recursion too), as the accumulator of `Enum.reduce` (its `fn` written in the call, over a list, a range,
+  a map or a `MapSet`), as the value of a branch, or in a memory place of
+  the result. A `fn` or a capture given to an `Enum` function that calls it at once, and a `for`, read the
+  versions around them with `elem`; only `Enum.reduce`'s accumulator is written in one. Nothing else holds
+  a version (a list, a map, another function, a `fn` kept for later, a guard, a macro but those of Kernel,
+  Bitwise and Integer, a name bound again): the compile stops. The result type names the memory places
+  (`memory`, the rest `any`): the k-th is the last version of the k-th memory argument.
+
+  A handle is checked when used: it is the process's that made it and the newest version of its memory
+  (one given to `put_elem`, or from before another `EHLS.Memory.of`, raises `ArgumentError`). Use a memory
+  from one process, as a tuple is one process's: versions are kept per process, so handles two
+  processes make to one memory are not compared. Besides an index outside it
+  (as a tuple), the memory refuses what a tuple takes: a value outside its element type, a write to an
+  `:r` memory, one memory as two arguments.
+  """
+  defmacro defmem(head, do: body), do: EHLS.CPUMemory.define(head, body, __CALLER__)
+
   @doc false
   defmacro __before_compile__(env), do: EHLS.Compiler.before_compile(env)
 
@@ -65,7 +125,7 @@ defmodule EHLS do
     since the CPU reads and sets them in 32-bit words. Tuples hold
     state and values born together; on a stream they are one element, moving in one clock. On the CPU the arguments and the result are
     cut to their widths too, so the CPU computes what the circuit does.
-  - **Expressions:** `+ - *`, `&&& ||| ^^^`, shifts (`>>>` also by an unsigned value),
+  - **Expressions:** `+ - *`, `&&& ||| ^^^`, the corresponding named `Bitwise` functions and `Bitwise.bnot/1`, shifts (`>>>` also by an unsigned value),
     comparisons, `and or not`, `if/else`, `case`, `cond`, tuples, `signed(x, n)` / `unsigned(x, n)` (the low n
     bits of a value as a signed / unsigned number), `Enum.at(@t, i)` (a list of integers in a
     module attribute, looked up as a table).
@@ -73,9 +133,11 @@ defmodule EHLS do
     `{output, next_state}`: the shape of the function `Stream.transform/3` takes. The function itself holds nothing: on
     the CPU it is a plain function, called with a state. Placed with `transform(init, &f/2)`, its second argument is the
     state: it sits in the circuit's registers, starts from `init` and changes with every item.
-  - **A missing output:** as in `Stream.transform/3`, the output is a list, `{[y], s}` or `{[], s}` (at most one
+  - **An output list:** as in `Stream.transform/3`, the output is a list, `{[y], s}` or `{[], s}` (at most one
     element), written `{[u8], u16}`: a kernel gives no output for some items, e.g. one output for every four inputs (rate
-    changes).
+    changes). A list of up to n elements is written `{list(u8, n), u16}`: `{[a, b], s}`, `{[h | t], s}`, `a ++ b`, the
+    branches of an `if` giving lists of different lengths. Its length must stay within n: the compile says so when it
+    may not, and on the CPU a longer list is an error. The circuit gives the elements one a clock.
   - **Tuples in the state:** a state may hold tuples, `{pos, hist} :: {u8, tuple(s16, 8)}` (`tuple(s16, 8)`: 8
     integers of type `s16`, the same as `{s16, s16, ...}`), read with `elem(hist, i)`; the next state holds the tuple
     rewritten with `put_elem`, as Elixir would. The next state replaces the state whole, so placed with `transform` the
@@ -98,6 +160,13 @@ defmodule EHLS do
     On the CPU it is Elixir's tuple; an index out of range is an error, so a ring buffer writes its wrap,
     `(pos - k) &&& 7`, which costs no circuit. The circuit does not check the index: out of range it reads or writes
     something else (a memory is rounded up to a power of two), so keep the index in range, as on the CPU.
+  - **Tables:** `Enum.at(@t, i)` reads a list of integers in a module attribute. As in the circuit, the index wraps to
+    the table's address bits (8 entries: `i &&& 7`) and an index past the last entry reads 0, also on the CPU. Large
+    data can come from a file of hex words, read when the module compiles: `@art EHLS.Data.read!("priv/art.mem",
+    width: 32)`. In a wiring's clocked `transform` a table is logic, a select per entry; with `rom: [:art]` where it
+    is placed, `@art` is in block RAM. It is then read at one field of the state, `Enum.at(@art, pos)` with `pos` a
+    part of the state as the step receives it: the memory's address register holds what that field holds, so the
+    step reads the same values as with the table in logic, at the same clocks.
   - **Levels:** after the element (and the state, for `transform`), plain arguments are levels: inputs read at each item,
     given where the function is placed, `map(&scale(&1, gain_hw(:value)))`,
     `transform(0, &volume(&1, &2, gain_hw(:value)))` (`EHLS.Pipeline`, "Instances of levels"), or integers. On the CPU
@@ -168,7 +237,7 @@ defmodule EHLS do
   - **What it holds:** the functions of `EHLS.Stream` (`map`, `transform`, `chunk_every`, ...) and other stream functions. The body starts with its argument and ends in a stream. Devices and built-in
     blocks cannot run on the CPU, so they cannot be here. One input and one output, no forks.
   - **On the CPU:** a list goes through element by element. Elements stay as they are, tuples and signs included; the argument's are wrapped to the type in
-    `stream(type)`. A function whose output is a list (`{[y], s}` / `{[], s}`) or `chunk_every` makes the list shorter. So a whole chain can be tested with `mix test`, without a board; to compare it with the circuit, run an instance using it through `mix ehls.sim`.
+    `stream(type)`. A function whose output is a list (`{[y], s}` / `{[], s}`, `list(t, n)`) makes the list shorter or longer, `chunk_every` shorter. So a whole chain can be tested with `mix test`, without a board; to compare it with the circuit, run an instance using it through `mix ehls.sim`.
   - **State:** on the CPU each call starts from the `transform`'s initial state. A circuit's state goes on, so results agree from the initial state. To go on computing on the CPU, call
     the function with state directly, giving it the state.
   - **Levels:** after the stream, arguments with a type (up to 32 bits) are levels the functions in its pipe
@@ -567,6 +636,23 @@ defmodule EHLS do
     end
   end
 
+  @doc """
+  Whether the registers of an instance's FPGA wiring (`definstance ..., on: :fpga` with `output`: a clocked
+  `transform`'s output and state, `reg`, events, samples) share a flip-flop where their bits always hold the same
+  value: the same clock, update condition and initial value, and the same next value (the same bit of a
+  combinational function's result, as CIRCT computes it). A `transform` whose output repeats part of its next state
+  then keeps those bits once. Synchronizers (`sync`, `cdc`) and FIFOs are never shared. `EHLS_MERGE_REGISTERS`
+  (`1` / `0`), else `config :elixir_hls, merge_registers: ...`, else `true`.
+  """
+  def merge_registers? do
+    case System.get_env("EHLS_MERGE_REGISTERS") do
+      v when v in [nil, ""] -> Application.get_env(:elixir_hls, :merge_registers, true)
+      v when v in ["1", "true"] -> true
+      v when v in ["0", "false"] -> false
+      v -> raise ArgumentError, "EHLS_MERGE_REGISTERS=#{v}: 1 or 0"
+    end
+  end
+
   @doc "The low `n` bits of `x` as an unsigned integer."
   def unsigned(x, n), do: x &&& (1 <<< n) - 1
 
@@ -590,17 +676,18 @@ defmodule EHLS do
   """
   def run_cpu(fun, inputs, state), do: run_cpu(fun, inputs, state, [])
 
-  # (AtomVM's exavmlib has no Enum.map_reduce/3); an output that may be missing is a list of at most one, as
-  # Stream.transform's: [] gives nothing
+  # (AtomVM's exavmlib has no Enum.map_reduce/3); an output list gives its elements, as Stream.transform's: [] none
   defp run_cpu(_fun, [], state, acc), do: {:lists.reverse(acc), state}
 
   defp run_cpu(fun, [x | rest], state, acc) do
     case fun.(x, state) do
-      {[], state} -> run_cpu(fun, rest, state, acc)
-      {[y], state} -> run_cpu(fun, rest, state, [y | acc])
+      {ys, state} when is_list(ys) -> run_cpu(fun, rest, state, push(ys, acc))
       {y, state} -> run_cpu(fun, rest, state, [y | acc])
     end
   end
+
+  defp push([], acc), do: acc
+  defp push([y | ys], acc), do: push(ys, [y | acc])
 
   @doc """
   The bytes of one element of a stream in a binary at the CPU: each scalar in 1, 2, 4 or 8, the
@@ -613,7 +700,7 @@ defmodule EHLS do
   """
   def packed_size(nil), do: 4
   def packed_size(:any), do: 4
-  def packed_size({:emit, spec}), do: packed_size(spec)
+  def packed_size({:list, _, spec}), do: packed_size(spec)
   def packed_size({:tuple, specs}), do: specs |> Enum.map(&packed_size/1) |> Enum.sum()
   def packed_size({n, _}) when n <= 8, do: 1
   def packed_size({n, _}) when n <= 16, do: 2
@@ -629,7 +716,7 @@ defmodule EHLS do
   """
   def layout(nil), do: 32
   def layout(:any), do: 32
-  def layout({:emit, spec}), do: layout(spec)
+  def layout({:list, _, spec}), do: layout(spec)
   def layout({:tuple, specs}), do: specs |> Enum.map(&layout/1) |> List.to_tuple()
   def layout({n, true}), do: -n
   def layout({n, false}), do: n

@@ -3,10 +3,12 @@ defmodule Mix.Tasks.Ehls.Run do
   @moduledoc """
   Runs the application on its board:
 
-      mix ehls.run                      # build what changed, write the flash parts the run needs, run
-      mix ehls.run --seconds 30         # the console shown for 30 s (default 10)
+      mix ehls.run                      # build what changed, write the flash parts the run needs, run;
+                                        # the console shown until Ctrl+C (twice)
+      mix ehls.run --seconds 30         # the console shown for 30 s
       mix ehls.run --no-build           # as built
       mix ehls.run --no-flash           # trust what the board's flash holds
+      mix ehls.run --start MyApp.Demo # another module's start/0 than config :elixir_hls, start:
 
   First `mix ehls.build`. Then the parts the target needs in the flash for a run (on the Tang Primer 25K AtomVM and
   its library) are written when they differ from what the board holds (`EHLS.Flash`): an AtomVM built for another
@@ -14,12 +16,12 @@ defmodule Mix.Tasks.Ehls.Run do
   """
   use Mix.Task
 
-  @switches [seconds: :integer, build: :boolean, flash: :boolean]
+  @switches [start: :string, seconds: :integer, build: :boolean, flash: :boolean]
 
   @impl true
   def run(argv) do
     {opts, _} = OptionParser.parse!(argv, strict: @switches)
-    project = EHLS.Project.load!()
+    project = EHLS.Project.load!(start: opts[:start])
     if Keyword.get(opts, :build, true), do: Mix.Tasks.Ehls.Build.build(project, [])
 
     if Keyword.get(opts, :flash, true) do
@@ -33,6 +35,6 @@ defmodule Mix.Tasks.Ehls.Run do
       end
     end
 
-    project.target.run(project, seconds: opts[:seconds] || 10)
+    project.target.run(project, seconds: opts[:seconds])
   end
 end

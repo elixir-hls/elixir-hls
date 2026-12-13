@@ -104,8 +104,15 @@ defmodule EHLS.Build do
         |> :crypto.hash_update(File.read!(f)) |> :crypto.hash_update(<<0>>)
       end)
 
+    # the block options are an input of every step: they change the circuits and the SoC (none: as before)
+    values =
+      case EHLS.Blocks.options() do
+        [] -> s[:values]
+        bo -> {s[:values], block_options: bo}
+      end
+
     acc
-    |> :crypto.hash_update(:erlang.term_to_binary(s[:values]))
+    |> :crypto.hash_update(:erlang.term_to_binary(values))
     |> :crypto.hash_final()
     |> Base.encode16(case: :lower)
   end
@@ -130,7 +137,8 @@ defmodule EHLS.Build do
     {_, status} =
       System.cmd(command, args,
         cd: opts[:cd] || File.cwd!(),
-        env: opts[:env] || [],
+        # the application's block options for the compiles the command starts (they read no application config)
+        env: [EHLS.Blocks.options_env() | opts[:env] || []],
         into: %EHLS.Build.Out{},
         stderr_to_stdout: true
       )

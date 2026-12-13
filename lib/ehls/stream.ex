@@ -45,8 +45,8 @@ defmodule EHLS.Stream do
   @doc """
   Each element through `f` with a state, from `acc`, as `Stream.transform/3`.
 
-  `f` is a `defhls` of the element and the state, `&f/2`, returning `{output, next_state}`; the output is a list of at most
-  one element, `{[y], s}` or `{[], s}`, as `Stream.transform/3`'s, or the element itself, `{y, s}`, when there is always
+  `f` is a `defhls` of the element and the state, `&f/2`, returning `{output, next_state}`; the output is a list, `{[y], s}`
+  or `{[], s}` (`{list(t, n), s}`: up to n elements, `{[a, b], s}`), as `Stream.transform/3`'s, or the element itself, `{y, s}`, when there is always
   one. Placed, the state is the circuit's registers, from `acc` (written with literals). With `name: n` the CPU reads it
   while the instance runs, `my_inst(:state, n)`. With `memory: [:hist]` the tuple `hist` of the state is the FPGA's
   memory instead (`EHLS.defhls`, "Tuples in the state"); read with `name:`, the state comes whole, the memory word by

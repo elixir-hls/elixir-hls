@@ -4,7 +4,10 @@
  *
  *   hwstream:pipe_enable(Pipeline :: non_neg_integer(), On :: boolean()) -> ok
  *       Starts / stops instance number Pipeline (hw_kernels:pipeline/1), running from reset; a start
- *       restarts the state of its stateful kernels.
+ *       restarts the state of its stateful kernels, once the stop has finished (its stages done with
+ *       what they had begun, its links empty); timeout instead of ok when that did not come in time
+ *       (started all the same: what it had begun may come out after the start). An instance of levels
+ *       starts at once.
  *   hwstream:end_send(End, Pipeline, Name, Tag, Input) -> ok | busy | stopped
  *       Gives Input (packed elements) to CPU end number End (hw_kernels:cpu_end/2) of
  *       instance Pipeline, without waiting. {Name, Tag, sent} comes to the caller once the DMA has read it.
@@ -17,7 +20,9 @@
  *   hwstream:end_cancel(End) -> ok
  *       Cancels what is in flight on the end: no message follows.
  *   hwstream:peek(Stage, Words) -> [non_neg_integer()]
- *       The Words words of stage number Stage (hw_kernels:state/2, hold/2), taken at one clock.
+ *       The Words words of stage number Stage (hw_kernels:state/2, hold/2), one state: a kernel's stage
+ *       held (it finishes its element, takes no next one) while they are read, the others copied at one
+ *       clock; error timeout when a held stage's state keeps changing (its output not taken).
  *   hwstream:mem_read(Stage, Addr, Count) -> [non_neg_integer()]
  *       Count words from Addr of the memory space of stage number Stage (a named state's memories,
  *       hw_kernels:state/2), each as it is when read (the kernel runs on).
@@ -38,6 +43,10 @@
  *   hwstream:reg_read(Reg) -> non_neg_integer()
  *   hwstream:reg_write(Reg, Value) -> ok
  *       A block package's register by number (hw_kernels:reg/2; ehls_regs.h has the addresses).
+ *   hwstream:memory_read(Mem, Offset, Count) -> binary()
+ *   hwstream:memory_write(Mem, Offset, Binary) -> ok
+ *       A block package's memory by number (hw_kernels:memory/2; EHLS_MEMS in ehls_regs.h): whole 32-bit
+ *       words, little-endian, Offset and the size multiples of 4 within it; a write only to one the CPU writes.
  *
  * A transfer runs after its NIF returned, while garbage collections can move a heap binary. So an
  * output is a refc binary of the driver's until it goes in the message, and an input stays in place only
@@ -46,6 +55,7 @@
  * the pending ends to the system work queue, which sends the messages, as EHLS.GPIO's changes do. The
  * CPU's D-cache is write-through, so only an invalidate is needed after the DMA wrote an output.
  */
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -68,6 +78,7 @@
 #include <zephyr/sys/sys_io.h>
 
 #include "ehls_regs.h"
+#include "ehls_nif.h"
 #include "hwstream_csr.h"
 
 #ifdef HWSTREAM_INTERRUPT
@@ -564,12 +575,43 @@ static term nif_hwstream_pipe_enable(Context *ctx, int argc, term argv[])
         RAISE_ERROR(BADARG_ATOM);
     }
     uint32_t mask = sys_read32(HWSTREAM_PIPE_ENABLE);
+#ifdef HWSTREAM_PIPE_STOPPED
+    /* a start once the stop has finished: no stage with an element (stopped, a stage finishes what it has
+     * begun, its output taken and dropped), the links emptied; bounded by one element's time */
+    bool late = false;
+#ifdef HWSTREAM_PIPELINES
+    if (p >= HWSTREAM_PIPELINES) {
+        RAISE_ERROR(BADARG_ATOM); /* no instance of that number */
+    }
+#endif
+    if (argv[1] == TRUE_ATOM && !(mask & (1u << p))) {
+        bool stopped = false;
+        for (int polls = 0; !stopped && polls < 100000; polls++) {
+            stopped = sys_read32(HWSTREAM_PIPE_STOPPED) & (1u << p);
+        }
+        /* started anyway (a start is what restarts a stage that never got through): timeout says
+         * that what it had begun may come out after the start */
+        late = !stopped;
+    }
+#else
+    bool late = false;
+#endif
     mask = argv[1] == TRUE_ATOM ? (mask | (1u << p)) : (mask & ~(1u << p));
     sys_write32(mask, HWSTREAM_PIPE_ENABLE);
-    return OK_ATOM;
+    return late ? TIMEOUT_ATOM : OK_ATOM;
 }
 
 #ifdef HWSTREAM_PEEK_VALUE
+/* the words of the state of peek_stage, word 0 first */
+static void peek_words(uint32_t *v, avm_int_t words)
+{
+    for (avm_int_t w = 0; w < words; w++) {
+        sys_write32((uint32_t) w, HWSTREAM_PEEK_SEL);
+        (void) sys_read32(HWSTREAM_PEEK_VALUE); /* the value is registered: one clock later */
+        v[w] = sys_read32(HWSTREAM_PEEK_VALUE);
+    }
+}
+
 static term nif_hwstream_peek(Context *ctx, int argc, term argv[])
 {
     UNUSED(argc);
@@ -580,18 +622,56 @@ static term nif_hwstream_peek(Context *ctx, int argc, term argv[])
     if (stage < 0 || stage > 255 || words < 1 || words > 255) {
         RAISE_ERROR(BADARG_ATOM);
     }
+#ifdef HWSTREAM_PEEK_STAGES
+    if (stage >= HWSTREAM_PEEK_STAGES) {
+        RAISE_ERROR(BADARG_ATOM); /* no state of that number */
+    }
+#endif
     if (UNLIKELY(memory_ensure_free(ctx, LIST_SIZE(words, BOXED_INT64_SIZE)) != MEMORY_GC_OK)) {
         RAISE_ERROR(OUT_OF_MEMORY_ATOM);
     }
-    sys_write32((uint32_t) stage, HWSTREAM_PEEK_STAGE); /* the circuit takes all the words at one clock */
-    (void) sys_read32(HWSTREAM_PEEK_VALUE);             /* ... by the end of this access */
+    sys_write32((uint32_t) stage, HWSTREAM_PEEK_STAGE);
+#ifdef HWSTREAM_PEEK_HOLD
+    /* a kernel's stage held: it finishes its element and takes no next one, its state then stays while
+     * the words are read (a level's count and result: copied at one clock); a stage that does not get
+     * through its element (its output not taken) within the bound is read until two readings agree */
+    sys_write32(1, HWSTREAM_PEEK_HOLD);
+    bool done = false;
+    for (int polls = 0; !done && polls < 10000; polls++) {
+        done = sys_read32(HWSTREAM_PEEK_DONE) & 1;
+    }
+#else
+    (void) sys_read32(HWSTREAM_PEEK_VALUE); /* the circuit takes all the words at one clock, by the end of this access */
+    bool done = true;
+#endif
+    uint32_t *v = malloc(2 * sizeof(uint32_t) * words);
+    if (IS_NULL_PTR(v)) {
+#ifdef HWSTREAM_PEEK_HOLD
+        sys_write32(0, HWSTREAM_PEEK_HOLD);
+#endif
+        RAISE_ERROR(OUT_OF_MEMORY_ATOM);
+    }
+    uint32_t *again = v + words;
+    peek_words(v, words);
+    /* not done (its output not taken): held, the stage gets through at most the element it has begun, so
+     * its state changes at most once; two equal readings are one state */
+    for (int tries = 0; !done && tries < 3; tries++) {
+        peek_words(again, words);
+        done = memcmp(v, again, sizeof(uint32_t) * words) == 0;
+        memcpy(v, again, sizeof(uint32_t) * words);
+    }
+#ifdef HWSTREAM_PEEK_HOLD
+    sys_write32(0, HWSTREAM_PEEK_HOLD);
+#endif
+    if (!done) {
+        free(v);
+        RAISE_ERROR(TIMEOUT_ATOM); /* the state kept changing: no reading of one state */
+    }
     term list = term_nil();
     for (avm_int_t w = words - 1; w >= 0; w--) {
-        sys_write32((uint32_t) w, HWSTREAM_PEEK_SEL);
-        (void) sys_read32(HWSTREAM_PEEK_VALUE); /* the value is registered: one clock later */
-        uint32_t v = sys_read32(HWSTREAM_PEEK_VALUE);
-        list = term_list_prepend(term_make_maybe_boxed_int64((int64_t) v, &ctx->heap), list, &ctx->heap);
+        list = term_list_prepend(term_make_maybe_boxed_int64((int64_t) v[w], &ctx->heap), list, &ctx->heap);
     }
+    free(v);
     return list;
 }
 #endif
@@ -853,6 +933,115 @@ static const struct Nif hwstream_reg_read_nif = { .base.type = NIFFunctionType, 
 static const struct Nif hwstream_reg_write_nif = { .base.type = NIFFunctionType, .nif_ptr = nif_hwstream_reg_write };
 #endif
 
+/* the registers and the time of a loop instance's C (ehls_nif.c, hwnif:loop/5) */
+static uint32_t loop_read(uint32_t r)
+{
+#if EHLS_REGS_COUNT > 0
+    return sys_read32(ehls_regs[r]);
+#else
+    UNUSED(r);
+    return 0;
+#endif
+}
+
+static void loop_write(uint32_t r, uint32_t v)
+{
+#if EHLS_REGS_COUNT > 0
+    sys_write32(v, ehls_regs[r]);
+#else
+    UNUSED(r);
+    UNUSED(v);
+#endif
+}
+
+static uint32_t loop_now_ms(void)
+{
+    return k_uptime_get_32();
+}
+
+static uint32_t loop_cycles(void)
+{
+    return k_cycle_get_32();
+}
+
+static struct ehls_loop_io loop_io = { loop_read, loop_write, loop_now_ms, loop_cycles, 0, EHLS_REGS_COUNT };
+
+const struct ehls_loop_io *ehls_loop_platform_io(void)
+{
+    if (loop_io.cycles_per_us == 0) {
+        uint32_t c = sys_clock_hw_cycles_per_sec() / 1000000;
+        loop_io.cycles_per_us = c ? c : 1;
+    }
+    return &loop_io;
+}
+
+#if EHLS_MEMS_COUNT > 0
+/* a package's memory: its address, its size in bytes, whether the CPU writes it */
+static const struct { uint32_t base; uint32_t bytes; bool writable; } ehls_mems[] = EHLS_MEMS;
+
+/* Offset and Count (or the binary's size): whole 32-bit words within the memory */
+static bool ehls_mem_range(avm_int_t m, avm_int_t offset, size_t count)
+{
+    return m >= 0 && m < EHLS_MEMS_COUNT && offset >= 0 && (offset & 3) == 0 && (count & 3) == 0
+        && (uint32_t) offset <= ehls_mems[m].bytes && count <= ehls_mems[m].bytes - (uint32_t) offset;
+}
+
+static term nif_hwstream_memory_read(Context *ctx, int argc, term argv[])
+{
+    UNUSED(argc);
+    VALIDATE_VALUE(argv[0], term_is_integer);
+    VALIDATE_VALUE(argv[1], term_is_integer);
+    VALIDATE_VALUE(argv[2], term_is_integer);
+    avm_int_t m = term_to_int(argv[0]);
+    avm_int_t offset = term_to_int(argv[1]);
+    avm_int_t count = term_to_int(argv[2]);
+    if (count < 0 || !ehls_mem_range(m, offset, (size_t) count)) {
+        RAISE_ERROR(BADARG_ATOM);
+    }
+    /* no shrink: a shrinking ensure collects on every call of a process that has just grown its heap */
+    if (UNLIKELY(memory_ensure_free_opt(ctx, term_binary_heap_size(count), MEMORY_NO_SHRINK) != MEMORY_GC_OK)) {
+        RAISE_ERROR(OUT_OF_MEMORY_ATOM);
+    }
+    term bin = term_create_uninitialized_binary(count, &ctx->heap, ctx->global);
+    if (UNLIKELY(term_is_invalid_term(bin))) {
+        RAISE_ERROR(OUT_OF_MEMORY_ATOM);
+    }
+    uint8_t *data = (uint8_t *) term_binary_data(bin);
+    for (avm_int_t i = 0; i < count; i += 4) {
+        uint32_t w = sys_read32(ehls_mems[m].base + offset + i);
+        data[i] = w;
+        data[i + 1] = w >> 8;
+        data[i + 2] = w >> 16;
+        data[i + 3] = w >> 24;
+    }
+    return bin;
+}
+
+static term nif_hwstream_memory_write(Context *ctx, int argc, term argv[])
+{
+    UNUSED(ctx);
+    UNUSED(argc);
+    VALIDATE_VALUE(argv[0], term_is_integer);
+    VALIDATE_VALUE(argv[1], term_is_integer);
+    VALIDATE_VALUE(argv[2], term_is_binary);
+    avm_int_t m = term_to_int(argv[0]);
+    avm_int_t offset = term_to_int(argv[1]);
+    size_t count = term_binary_size(argv[2]);
+    if (!ehls_mem_range(m, offset, count) || !ehls_mems[m].writable) {
+        RAISE_ERROR(BADARG_ATOM);
+    }
+    const uint8_t *data = (const uint8_t *) term_binary_data(argv[2]);
+    for (size_t i = 0; i < count; i += 4) {
+        uint32_t w = data[i] | (data[i + 1] << 8) | (data[i + 2] << 16) | ((uint32_t) data[i + 3] << 24);
+        sys_write32(w, ehls_mems[m].base + offset + i);
+    }
+    return OK_ATOM;
+}
+
+static const struct Nif hwstream_memory_read_nif = { .base.type = NIFFunctionType, .nif_ptr = nif_hwstream_memory_read };
+static const struct Nif hwstream_memory_write_nif = { .base.type = NIFFunctionType, .nif_ptr = nif_hwstream_memory_write };
+#endif
+
 static const struct Nif hwstream_pipe_enable_nif = { .base.type = NIFFunctionType, .nif_ptr = nif_hwstream_pipe_enable };
 #ifdef HWSTREAM_PEEK_VALUE
 static const struct Nif hwstream_peek_nif = { .base.type = NIFFunctionType, .nif_ptr = nif_hwstream_peek };
@@ -898,6 +1087,14 @@ static const struct Nif *hwstream_get_nif(const char *nifname)
     }
     if (strcmp("hwstream:reg_write/2", nifname) == 0) {
         return &hwstream_reg_write_nif;
+    }
+#endif
+#if EHLS_MEMS_COUNT > 0
+    if (strcmp("hwstream:memory_read/3", nifname) == 0) {
+        return &hwstream_memory_read_nif;
+    }
+    if (strcmp("hwstream:memory_write/3", nifname) == 0) {
+        return &hwstream_memory_write_nif;
     }
 #endif
     if (strcmp("hwstream:pipe_enable/2", nifname) == 0) {

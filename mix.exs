@@ -1,7 +1,7 @@
 defmodule ElixirHLS.MixProject do
   use Mix.Project
 
-  @version "0.1.0"
+  @version "0.2.0"
   @source_url "https://github.com/elixir-hls/elixir-hls"
 
   def project do
@@ -16,7 +16,7 @@ defmodule ElixirHLS.MixProject do
       homepage_url: @source_url,
       docs: docs(),
       package: package(),
-      description: "High-level synthesis from Elixir: defhls / definstance -> MLIR -> CIRCT -> SystemVerilog",
+      description: "High-level synthesis from Elixir: defhls / definstance -> MLIR -> CIRCT -> SystemVerilog, and Elixir as C on the CPU",
       test_paths: ["test"],
       elixirc_paths: ["lib"]
     ]
@@ -32,7 +32,7 @@ defmodule ElixirHLS.MixProject do
     [
       licenses: ["Apache-2.0"],
       links: %{"GitHub" => @source_url},
-      files: ~w(lib priv docs mix.exs README.md README.ja.md LICENSE),
+      files: ~w(lib priv docs mix.exs README.md README.ja.md CHANGELOG.md LICENSE),
       exclude_patterns: [~r/__pycache__/, ~r/\.pyc$/]
     ]
   end
@@ -54,6 +54,7 @@ defmodule ElixirHLS.MixProject do
         "docs/concepts.ja.md": [title: "Elixir HLS の考え方", filename: "concepts-ja"],
         "docs/vision.ja.md": [title: "構想", filename: "vision-ja"],
         "docs/design.ja.md": [title: "設計", filename: "design-ja"],
+        "CHANGELOG.md": [title: "Changelog"],
         "LICENSE": [title: "License"]
       ],
       groups_for_extras: [
@@ -61,8 +62,10 @@ defmodule ElixirHLS.MixProject do
         "ガイド（日本語）": ~r{\.ja\.md$}
       ],
       groups_for_modules: [
-        "Writing circuits": [EHLS, EHLS.Pipeline, EHLS.Stream, EHLS.Agent, EHLS.PubSub, EHLS.GPIO, EHLS.Server],
-        Blocks: [EHLS.Blocks, EHLS.SoC.LiteX.Blocks],
+        "Writing circuits": [EHLS, EHLS.Pipeline, EHLS.Stream, EHLS.Agent, EHLS.PubSub, EHLS.GPIO, EHLS.Server, EHLS.Data],
+        "On the CPU": [EHLS.NIF.Module, EHLS.CpuLoop, EHLS.Memory],
+        Blocks: [EHLS.Blocks, EHLS.Blocks.Own, EHLS.SoC.LiteX.Blocks],
+        "Building for a board": [EHLS.Target, EHLS.Project, EHLS.Machine, EHLS.Build, EHLS.Flash],
         Backends: [
           EHLS.Backend,
           EHLS.Device,

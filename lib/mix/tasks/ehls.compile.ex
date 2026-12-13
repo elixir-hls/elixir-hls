@@ -8,8 +8,8 @@ defmodule Mix.Tasks.Ehls.Compile do
       mix ehls.compile --out build --with blocks.ex app.ex   # --with: compiled along (e.g.
                                                             # EHLS.Blocks modules of packages)
 
-  Writes to `<out>/hw`: per kernel `<kernel>.sv` (a CIRCT handshake module; with tables /
-  memories also `<kernel>_space.v`), `<kernel>.sig` (JSON: types, state, the arguments after the first, memories),
+  Writes to `<out>/hw`: per kernel `<kernel>.sv` (a fixed-schedule module, its memories inside, or a
+  CIRCT handshake module; with tables / memories also `<kernel>_space.v`), `<kernel>.sig` (JSON: types, state, the arguments after the first, memories),
   the simulation files; for the SoC backend `kernels.json`, `pipelines.json`,
   `peripherals.json`, `packages.json`; and, with a runtime backend, what it generates (e.g.
   `<out>/gen/hw_kernels.erl`: the indices for the generated runtime calls).
@@ -18,7 +18,8 @@ defmodule Mix.Tasks.Ehls.Compile do
   against the Elixir functions with the host's C compiler; it needs no CIRCT, python3 or iverilog.
 
   Options: `--target` (`circuit`, default, or `cpu`), `--out` (default `build`), `--with FILE` (repeatable), `--vectors N` (random
-  vectors per kernel, default 2000). Environment: `CIRCT_BIN` (required: the directory of the
+  vectors per kernel, default 2000), `--nif-slice-ms N` (`--target cpu`: how long the C of a loop instance or a placed
+  module runs before it gives its place back, in ms, 1 to 1000; default `config :elixir_hls, nif_slice_ms:`, else 2). Environment: `CIRCT_BIN` (required: the directory of the
   CIRCT 1.160 release binaries, hlstool + mlir-opt), `EHLS_DEVICE` / `EHLS_SOC` / `EHLS_RUNTIME`
   (the backends, `EHLS.Backend`), `PIPE_BUDGET` (ns; default: the device's). Needs python3
   and iverilog.
@@ -43,7 +44,7 @@ defmodule Mix.Tasks.Ehls.Compile do
     * **A kernel with state:** behind its state adapter, as in the SoC. The inputs go in two
       halves, each from the initial state, so a restart is checked too. The testbench leaves
       random gaps between the inputs it gives and between the outputs it takes, as data does not
-      come every clock in a real circuit and whoever takes the output can make it wait. With a list as the output (`{[y], s}` / `{[], s}`), an input that gives nothing must give nothing.
+      come every clock in a real circuit and whoever takes the output can make it wait. With a list as the output (`{[y], s}` / `{[], s}`, `list(t, n)`), an input must give the elements the list has, in order.
       `clocks/word` is clocks per element.
     * **Levels** (a function's arguments besides the stream) are 0, or the integer they are placed with;
       tables and memories are in the simulation with their kernel.
@@ -59,11 +60,16 @@ defmodule Mix.Tasks.Ehls.Compile do
   """
   use Mix.Task
 
-  @switches [out: :string, with: :keep, vectors: :integer, target: :string]
+  @switches [out: :string, with: :keep, vectors: :integer, target: :string, nif_slice_ms: :integer]
 
   @impl true
   def run(args) do
-    {opts, files, _} = OptionParser.parse(args, strict: @switches)
+    {opts, files, invalid} = OptionParser.parse(args, strict: @switches)
+
+    # (a value that does not parse, such as --nif-slice-ms 0.5, is an error, not left out)
+    for {switch, value} <- invalid,
+        do: Mix.raise("#{switch}#{if value, do: " #{value}"}: not an option of mix ehls.compile, or not its value")
+
     if files == [], do: Mix.raise("usage: mix ehls.compile [--out DIR] [--with FILE]... FILE.ex...")
     Mix.Task.run("compile")
 
@@ -71,6 +77,15 @@ defmodule Mix.Tasks.Ehls.Compile do
       t when t in [nil, "circuit"] -> circuit(opts, files)
       "cpu" -> cpu(opts, files)
       t -> Mix.raise("--target #{t}: circuit or cpu")
+    end
+  end
+
+  # the C's slice (ms): --nif-slice-ms, else `config :elixir_hls, nif_slice_ms:`, else 2; 1 to 1000, as the loop
+  # instances' C takes it (EHLS.Compiler), and so that the slice in CPU cycles fits 32 bits
+  defp slice_ms(opts) do
+    case opts[:nif_slice_ms] || Application.get_env(:elixir_hls, :nif_slice_ms, 2) do
+      n when is_integer(n) and n in 1..1000 -> n
+      n -> Mix.raise("nif_slice_ms #{inspect(n)}: 1 to 1000 (milliseconds)")
     end
   end
 
@@ -85,14 +100,34 @@ defmodule Mix.Tasks.Ehls.Compile do
     File.mkdir_p!(hostc)
     pa = Enum.flat_map(String.split(ebin_paths(), ":"), &["-pa", &1])
 
-    case System.cmd("elixirc", pa ++ ["-o", hostc | srcs], env: [{"EHLS_OUT_DIR", out}, {"EHLS_TARGET", "cpu"}, {"EHLS_PLACEMENT", to_string(EHLS.placement())}, {"EHLS_CPU", to_string(EHLS.cpu_code())}], stderr_to_stdout: true) do
+    # Erlang files (a package's Erlang front, such as :usb_host): compiled along with their Core, so that a placed
+    # module's C reaches them too
+    {erls, srcs} = Enum.split_with(srcs, &(Path.extname(&1) == ".erl"))
+
+    if erls != [] do
+      case System.cmd("erlc", ["+debug_info", "-o", hostc | erls], stderr_to_stdout: true) do
+        {_, 0} -> :ok
+        {log, _} -> Mix.raise("erlc failed:\n" <> log)
+      end
+    end
+
+    case System.cmd("elixirc", pa ++ ["-o", hostc | srcs], env: [{"EHLS_OUT_DIR", out}, {"EHLS_TARGET", "cpu"}, {"EHLS_PLACEMENT", to_string(EHLS.placement())}, {"EHLS_CPU", to_string(EHLS.cpu_code())}, {"EHLS_NIF_SLICE_MS", to_string(slice_ms(opts))}, EHLS.Blocks.options_env()], stderr_to_stdout: true) do
       {_, 0} -> :ok
       {log, _} -> Mix.raise("elixirc failed:\n" <> log)
     end
 
     Code.prepend_path(hostc)
     results = EHLS.NIF.check(out, opts[:vectors] || 2000)
-    if results == [], do: Mix.raise("ehls.compile --target cpu: no defhls function in #{Enum.join(files, ", ")}")
+    # the modules placed with use EHLS, on: :nif: their C from the .beam, and where it leaves for the BEAM
+    natives = EHLS.NIF.Module.Gen.generate(out, hostc, slice_ms(opts) * 1000)
+
+    for {_mod, [summary | rest]} <- natives do
+      IO.puts("NIF MODULE #{summary}")
+      for line <- rest, do: IO.puts("  #{line}")
+    end
+
+    if results == [] and natives == [],
+      do: Mix.raise("ehls.compile --target cpu: no defhls function or module on: :nif in #{Enum.join(files, ", ")}")
 
     for {k, v, e} <- results, do: IO.puts("RESULT #{k}: vectors=#{v} errors=#{e} (cpu)")
     if Enum.any?(results, fn {_, _, e} -> e > 0 end), do: Mix.raise("ehls.compile --target cpu: a kernel differs from its function")
@@ -121,6 +156,11 @@ defmodule Mix.Tasks.Ehls.Compile do
       # being made, so the FPGA unless one of them says otherwise
       {"EHLS_PLACEMENT", to_string(EHLS.placement(:fpga))},
       {"EHLS_CPU", to_string(EHLS.cpu_code())},
+      # nor its block options (config :elixir_hls, block_options:), nor whether registers are shared
+      # the loop instances' C on the CPU (a runtime with NIFs) takes the same slice
+      {"EHLS_NIF_SLICE_MS", to_string(slice_ms(opts))},
+      EHLS.Blocks.options_env(),
+      {"EHLS_MERGE_REGISTERS", if(EHLS.merge_registers?(), do: "1", else: "0")},
       {"DELAY_MODEL", JSON.encode!(device.delay_model())}
     ]
 
@@ -139,6 +179,9 @@ defmodule Mix.Tasks.Ehls.Compile do
   defp check_sources!(srcs, out) do
     packages = Path.join([out, "hw", "packages.json"])
     packages = if File.exists?(packages), do: packages |> File.read!() |> JSON.decode!(), else: []
+    # every file compiled, the circuits of the packages written in elixir-hls too (priv/hls_compile.sh)
+    compiled = Path.join([out, "hw", "sources.txt"])
+    srcs = if File.exists?(compiled), do: Enum.uniq(srcs ++ String.split(File.read!(compiled), "\n", trim: true)), else: srcs
 
     errors =
       for p <- packages,
@@ -171,10 +214,12 @@ defmodule Mix.Tasks.Ehls.Compile do
   # from another directory, e.g. `mix -C`), else the current directory
   defp caller_dir, do: System.get_env("EHLS_CALLER_DIR") || File.cwd!()
 
-  # where elixir_hls' and the project's compiled modules are, ':'-separated: as a dependency the
-  # project's compile path holds only the project's
+  # where elixir_hls', the project's and its dependencies' compiled modules are (the block packages a module
+  # uses), ':'-separated: as a dependency the project's compile path holds only the project's
   defp ebin_paths do
-    [Path.join(to_string(:code.lib_dir(:elixir_hls)), "ebin"), Mix.Project.compile_path()]
+    deps = Path.wildcard(Path.join(Mix.Project.build_path(), "lib/*/ebin"))
+
+    ([Path.join(to_string(:code.lib_dir(:elixir_hls)), "ebin"), Mix.Project.compile_path()] ++ deps)
     |> Enum.map(&Path.expand/1)
     |> Enum.uniq()
     |> Enum.join(":")

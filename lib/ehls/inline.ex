@@ -11,7 +11,7 @@ defmodule EHLS.Inline do
 
   @doc """
   `body` with the calls of `fns` (name => `describe/3`) replaced. `self`: the function being defined,
-  `others`: the defhls functions that cannot be called, having state, a memory, a param or emit.
+  `others`: the defhls functions that cannot be called, having state, a memory, a param or an output list.
   """
   def calls(body, self, fns, others) do
     Macro.prewalk(body, fn
@@ -55,8 +55,8 @@ defmodule EHLS.Inline do
 
   # the value wrapped to the type: a tuple taken apart first
   defp wrapped(ast, {w, s}) when is_integer(w), do: {if(s, do: :signed, else: :unsigned), [], [ast, w]}
-  # an output that may be missing (emit / skip): cut where the kernel gives it, at its port
-  defp wrapped(ast, {:emit, _}), do: ast
+  # an output list: cut where the kernel gives it, at its port
+  defp wrapped(ast, {:list, _, _}), do: ast
 
   defp wrapped(ast, {:tuple, specs}) do
     vars = for {_, i} <- Enum.with_index(specs), do: var_ast(:"hw__t#{System.unique_integer([:positive])}_#{i}")

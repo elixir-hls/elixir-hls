@@ -201,9 +201,8 @@ defmodule Mix.Tasks.Ehls.Sim do
     List.to_tuple(items)
   end
 
-  # a list: an output that may be missing ([] / [y]); a result is as wide as its type, here as a 64-bit word
-  defp flat([]), do: []
-  defp flat([y]), do: flat(y)
+  # a list: the output list's elements, one after the other; a result is as wide as its type, here as a 64-bit word
+  defp flat(ys) when is_list(ys), do: Enum.flat_map(ys, &flat/1)
   defp flat(y) when is_tuple(y), do: y |> Tuple.to_list() |> Enum.flat_map(&flat/1)
   defp flat(y), do: [y &&& 0xFFFFFFFFFFFFFFFF]
 end

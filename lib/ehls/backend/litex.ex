@@ -9,9 +9,9 @@ defmodule EHLS.SoC.LiteX do
 
   which adds `soc.hwstream`:
 
-    * each instance its stages linked by registered streams, running from reset (a CSR bit
-      stops it), its ends towards the CPU a LiteDRAM DMA engine each; a kernel's
-      level arguments wired to instances of levels or pins; instances of levels; the state of named stages
+    * each instance its stages linked by streams (valid / data registered, ready on at least every
+      other link), running from reset (a CSR bit stops it), its ends towards the CPU a LiteDRAM
+      DMA engine each; a kernel's level arguments wired to instances of levels or pins; instances of levels; the state of named stages
       readable word by word;
     * the blocks and peripherals of the block packages (their `gateware/` Python modules,
       `EHLS.Blocks`), configured with the application's options.
@@ -28,6 +28,15 @@ defmodule EHLS.SoC.LiteX do
   `add_to_soc(soc)`, adding a circuit that is no pipeline stage. Its registers
   (`c:EHLS.Blocks.registers/0`) are the CSRs `<gateware>_<name>`: the module added as
   `soc.<gateware>`. `EHLS.GPIO` is such a package, in this backend (`priv/backend/litex/ehls_gpio.py`).
+  Value ports are declared through `c:EHLS.Blocks.level_ports/1`. Each logical
+  endpoint maps to a provider, a direction, a total width and a list of provider
+  ports in least-significant-first order. The optional `:clock` field can be
+  `:sys` for an already synchronized level. The gateware provider implements
+  `level_input(soc, name)` for a readable Migen value and
+  `level_output(soc, name)` for a writable Migen signal or slice. When a provider
+  owns value outputs, `add_to_soc(soc, level_outputs=[...])` receives their names.
+  Register those signals as the output drivers when building the device.
+
   """
   @behaviour EHLS.SoC
 
@@ -54,6 +63,9 @@ defmodule EHLS.SoC.LiteX.Blocks do
     * `EHLS.PubSub.subscribe(topic)`: a source giving the events of the topic, every one of each publisher in
       its order; a source that cannot wait (what does not fit while it stands still is counted), so a
       stream from it to the CPU says `overflow: :drop`.
+
+  The blocks of the language itself (`latest/1`, `EHLS.Blocks.Own`) are made by the SoC backend too
+  (`hls_litex.py`), as joins and forks are.
   """
   @behaviour EHLS.Blocks
 
@@ -61,13 +73,13 @@ defmodule EHLS.SoC.LiteX.Blocks do
   def soc, do: :litex
 
   @impl true
-  def blocks, do: %{ticks: {:source, 1}, run: {:sink, 0}, hold: {:level, 1}, broadcast: {:sink, 1}, subscribe: {:source, 1}}
+  def blocks, do: %{ticks: {:source, 1}, level_changes: {:source, 2}, run: {:sink, 0}, hold: {:level, 1}, broadcast: {:sink, 1}, subscribe: {:source, 1}}
 
   @impl true
   def waits, do: [:ticks]
 
   @impl true
-  def types, do: %{ticks: {nil, :u32}, hold: {:any, nil}, run: {:any, nil}, broadcast: {:any, nil}, subscribe: {nil, nil}}
+  def types, do: %{ticks: {nil, :u32}, level_changes: {nil, :u1}, hold: {:any, nil}, run: {:any, nil}, broadcast: {:any, nil}, subscribe: {nil, nil}}
 
   @impl true
   def peripherals, do: []

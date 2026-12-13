@@ -42,7 +42,7 @@ def _pull(soc, pull):
 class GPIO(LiteXModule):
     """pads: name -> the pin's signal; pins as in configure. A test gives Records with o, oe, i
     for the inouts instead of inout pads."""
-    def __init__(self, pins, pads):
+    def __init__(self, pins, pads, level_outputs=()):
         n = len(pins)
         self.out_set = CSR(n)
         self.out_clr = CSR(n)
@@ -59,16 +59,23 @@ class GPIO(LiteXModule):
             If(self.oe_clr.re, oe.eq(oe & ~self.oe_clr.r)),
         ]
         levels = []
+        self.raw_inputs = {}
+        self.wired_outputs = {}
         for p in pins:
             bit, pad = p["bit"], pads[p["name"]]
             invert = (lambda v: ~v) if p["active_low"] else (lambda v: v)
             if p["dir"] == "out":
-                self.comb += pad.eq(invert(o[bit]))
-                levels.append(o[bit])
+                level = o[bit]
+                if p["name"] in level_outputs:
+                    level = Signal()
+                    self.wired_outputs[p["name"]] = level
+                self.comb += pad.eq(invert(level))
+                levels.append(level)
                 continue
             raw = Signal()
             if p["dir"] == "in":
                 self.comb += raw.eq(pad)
+                self.raw_inputs[p["name"]] = invert(raw)
             elif hasattr(pad, "oe"):
                 self.comb += [pad.o.eq(invert(o[bit])), pad.oe.eq(oe[bit]), raw.eq(pad.i)]
             else:
@@ -133,7 +140,7 @@ class PinOut(LiteXModule):
         ]
 
 
-def add_to_soc(soc):
+def add_to_soc(soc, level_outputs=()):
     if not PINS:
         return
     ext = []
@@ -142,7 +149,15 @@ def add_to_soc(soc):
                     *([] if p["dir"] == "out" else _pull(soc, p["pull"]))))
     soc.platform.add_extension(ext)
     pads = {p["name"]: soc.platform.request(f"ehls_gpio_{p['name']}") for p in PINS}
-    soc.ehls_gpio = GPIO(PINS, pads)
+    soc.ehls_gpio = GPIO(PINS, pads, level_outputs)
+
+
+def level_input(soc, name):
+    return soc.ehls_gpio.raw_inputs[name]
+
+
+def level_output(soc, name):
+    return soc.ehls_gpio.wired_outputs[name]
 
 
 BLOCKS = {"changes": Changes, "sample": Sample, "pin_out": PinOut}

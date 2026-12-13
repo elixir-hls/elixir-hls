@@ -7,6 +7,7 @@ defmodule Mix.Tasks.Ehls.Flash do
       mix ehls.flash --standalone       # also the bitstream and the application: power on -> the application
       mix ehls.flash vm lib             # these parts, whatever the board holds
       mix ehls.flash --forget           # forget what the board holds (after writing it another way)
+      mix ehls.flash --start MyApp.Demo # another module's start/0 than config :elixir_hls, start:
 
   The parts are the target's (`c:EHLS.Target.flash_images/1`; on the Tang Primer 25K `bitstream`, `vm`, `lib`,
   `app`). What was written is recorded (`EHLS.Flash`), for `mix ehls.run` and the next `mix ehls.flash`.
@@ -14,12 +15,12 @@ defmodule Mix.Tasks.Ehls.Flash do
   """
   use Mix.Task
 
-  @switches [standalone: :boolean, build: :boolean, forget: :boolean]
+  @switches [start: :string, standalone: :boolean, build: :boolean, forget: :boolean]
 
   @impl true
   def run(argv) do
     {opts, parts} = OptionParser.parse!(argv, strict: @switches)
-    project = EHLS.Project.load!()
+    project = EHLS.Project.load!(start: opts[:start])
 
     if opts[:forget] do
       EHLS.Flash.forget(project)

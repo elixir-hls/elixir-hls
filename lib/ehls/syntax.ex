@@ -4,11 +4,56 @@ defmodule EHLS.Syntax do
   # several clauses of a function into one `case`. A circuit gives a value for every input, so the last clause must
   # match everything: `_ ->`, a variable, or `true ->` in a `cond`.
 
+  # Merged function clauses and explicit cases share the same patterns.
+  def resolve_pattern_attributes(body, module) do
+    Macro.prewalk(body, fn
+      {:case, m, [scrutinee, [do: clauses]]} ->
+        clauses =
+          Enum.map(clauses, fn {:->, meta, [heads, result]} ->
+            {:->, meta, [Enum.map(heads, &resolve_pattern(&1, module)), result]}
+          end)
+
+        {:case, m, [scrutinee, [do: clauses]]}
+
+      node ->
+        node
+    end)
+  end
+
+  defp resolve_pattern({:when, m, [pattern, guard]}, module) do
+    {:when, m, [resolve_pattern(pattern, module), guard]}
+  end
+
+  # a pattern's attribute is read when the module ends, as everywhere in a defhls: an attribute set twice has its last value
+  defp resolve_pattern(pattern, module) do
+    Macro.prewalk(pattern, fn
+      {:@, m, [{name, _, context}]} when is_atom(name) and is_atom(context) ->
+        EHLS.Error.at(m[:line], fn ->
+          value = Module.get_attribute(module, name)
+
+          cond do
+            not Module.has_attribute?(module, name) -> raise ArgumentError, "a pattern's @#{name} is not defined"
+            pattern_literal?(value) -> Macro.escape(value)
+            true -> raise ArgumentError, "a pattern cannot match @#{name} (#{inspect(value)}): an integer, a boolean or a tuple of them"
+          end
+        end)
+
+      node ->
+        node
+    end)
+  end
+
+  defp pattern_literal?(value) when is_integer(value) or is_boolean(value), do: true
+  defp pattern_literal?(value) when is_tuple(value), do: Enum.all?(Tuple.to_list(value), &pattern_literal?/1)
+  defp pattern_literal?(_), do: false
+
   @doc "`body` with `case` and `cond` replaced by `if`s (the CPU function keeps them as written)."
   def lower(body) do
     Macro.prewalk(body, fn
       {:case, m, [scrutinee, [do: clauses]]} -> EHLS.Error.at(m[:line], fn -> lower_case(scrutinee, clauses) end)
       {:cond, m, [[do: clauses]]} -> EHLS.Error.at(m[:line], fn -> lower_cond(clauses) end)
+      {name, meta, args} = node when is_atom(name) and is_list(meta) and is_list(args) ->
+        if meta[:ehls_bitwise], do: {{:., [], [Bitwise, name]}, meta, args}, else: node
       node -> node
     end)
   end
@@ -85,20 +130,26 @@ defmodule EHLS.Syntax do
   defp own_names(pattern, guard, body) do
     names = bound(pattern)
     id = System.unique_integer([:positive])
-    rename = fn ast ->
-      Macro.prewalk(ast, fn
-        {v, m, ctx} = n when is_atom(v) and is_atom(ctx) -> if(v in names, do: {:"hw__c#{id}_#{v}", m, ctx}, else: n)
-        n -> n
-      end)
-    end
-
+    rename = &rename(&1, names, id)
     {rename.(pattern), rename.(guard), rename.(body)}
   end
+
+  # the variables in names, not a module attribute of the same name (@k reads the attribute)
+  defp rename({:@, _, _} = n, _names, _id), do: n
+
+  defp rename({v, m, ctx} = n, names, id) when is_atom(v) and is_atom(ctx),
+    do: if(v in names, do: {:"hw__c#{id}_#{v}", m, ctx}, else: n)
+
+  defp rename({a, m, args}, names, id), do: {rename(a, names, id), m, rename(args, names, id)}
+  defp rename({a, b}, names, id), do: {rename(a, names, id), rename(b, names, id)}
+  defp rename(l, names, id) when is_list(l), do: Enum.map(l, &rename(&1, names, id))
+  defp rename(x, _names, _id), do: x
 
   defp bound(pattern) do
     {_, names} =
       Macro.prewalk(pattern, [], fn
         {:^, _, _}, acc -> {nil, acc}
+        {:@, _, _}, acc -> {nil, acc}
         {:_, _, ctx} = n, acc when is_atom(ctx) -> {n, acc}
         {v, _, ctx} = n, acc when is_atom(v) and is_atom(ctx) -> {n, [v | acc]}
         n, acc -> {n, acc}
@@ -114,7 +165,13 @@ defmodule EHLS.Syntax do
   to `{head, body}`. Each clause repeats the types, and they must be the same.
   """
   def merge([{head, body, _line}] = clauses) do
-    if plain?(head), do: {head, body}, else: merge_clauses(clauses)
+    {lifted, lifted_body} = lift_tuple_patterns(head, body)
+
+    cond do
+      plain?(head) -> {head, body}
+      plain?(lifted) -> {lifted, lifted_body}
+      true -> merge_clauses(clauses)
+    end
   end
 
   def merge(clauses), do: merge_clauses(clauses)
@@ -127,6 +184,74 @@ defmodule EHLS.Syntax do
   # a state holding a tuple(t, n), written as its parts: EHLS.TupleState takes it as it is
   defp plain_param?({:"::", _, [pat, type]}), do: tuple_state?(type) and vars?(pat)
   defp plain_param?(_), do: false
+
+  # A function with a tuple(t, n) in its state has one plain head (EHLS.TupleState). A tuple of variables in
+  # another parameter (`{a, b} :: {u8, u8}`, nested too) is the same as a match of it first thing in the body: the
+  # parameter becomes a variable, and the match the body's first expression. Only where no name repeats, in the
+  # patterns or with the other parameters (a repeated name in a head asks for equal values, a match in the body
+  # would rebind it; only `_` matches anything), with a default or not, and not a parameter holding a tuple(t, n)
+  # that is the state (the second, as a transform's step has it) or written as its parts (EHLS.TupleState's own
+  # rules take those).
+  defp lift_tuple_patterns({:"::", meta, [{name, name_meta, params}, ret]} = head, body) when is_list(params) do
+    typed = Enum.map(params, &typed_param/1)
+    names = for {pattern, _, _} <- typed, {v, _, c} <- pattern_vars(pattern), v != :_, do: {v, c}
+
+    if names == Enum.uniq(names) and Enum.any?(typed, fn {_, type, _} -> tuple_state?(type) end) do
+      {params, matches} =
+        typed
+        |> Enum.with_index()
+        |> Enum.map_reduce([], fn {{pattern, type, rebuild}, k}, acc ->
+          if var_tuple?(pattern) and not (tuple_state?(type) and (k == 1 or vars?(pattern))) do
+            var = fresh("param")
+            {rebuild.(var), [{:=, [], [pattern, var]} | acc]}
+          else
+            {rebuild.(pattern), acc}
+          end
+        end)
+
+      body =
+        case {Enum.reverse(matches), body} do
+          {[], body} -> body
+          {matches, {:__block__, block_meta, exprs}} -> {:__block__, block_meta, matches ++ exprs}
+          {matches, body} -> {:__block__, [], matches ++ [body]}
+        end
+
+      {{:"::", meta, [{name, name_meta, params}, ret]}, body}
+    else
+      {head, body}
+    end
+  end
+
+  defp lift_tuple_patterns(head, body), do: {head, body}
+
+  # a parameter as {pattern, type, a function giving it back with another pattern}
+  defp typed_param({:\\, default_meta, [param, default]}) do
+    {pattern, type, rebuild} = typed_param(param)
+    {pattern, type, &{:\\, default_meta, [rebuild.(&1), default]}}
+  end
+
+  defp typed_param({:"::", meta, [pattern, type]}), do: {pattern, type, &{:"::", meta, [&1, type]}}
+  defp typed_param(param), do: {param, nil, fn _ -> param end}
+
+  defp pattern_vars(pattern) do
+    {_, vars} =
+      Macro.prewalk(pattern, [], fn
+        {v, _, c} = n, acc when is_atom(v) and is_atom(c) -> {n, [n | acc]}
+        n, acc -> {n, acc}
+      end)
+
+    vars
+  end
+
+  # a tuple whose elements are variables or such tuples
+  defp var_tuple?({a, b}), do: var_tuple?({:{}, [], [a, b]})
+  defp var_tuple?({:{}, _, ps}) when is_list(ps), do: ps != [] and Enum.all?(ps, &(var_tuple?(&1) or var?(&1)))
+  defp var_tuple?(_), do: false
+
+  # (__MODULE__ and the like look like variables but are values)
+  defp var?({v, _, c}) when is_atom(v) and is_atom(c),
+    do: v not in [:__MODULE__, :__ENV__, :__DIR__, :__CALLER__, :__STACKTRACE__]
+  defp var?(_), do: false
 
   defp tuple_state?(type), do: elem(Macro.prewalk(type, false, fn {:tuple, _, [_, _]} = n, _ -> {n, true}; n, a -> {n, a} end), 1)
 

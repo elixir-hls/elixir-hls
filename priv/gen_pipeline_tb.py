@@ -75,11 +75,11 @@ def stage(i, st):
     """A kernel behind its adapter: ports p<i>_s_* in, p<i>_m_* out (hls_litex.py Kernel)."""
     k = kernels[st["kernel"]]
     p = f"p{i}"
-    ns, emit, np_ = len(k["state"]), int(k.get("emit", False)), len(k.get("args", []))
+    ns, nl, np_ = len(k["state"]), k.get("list", 0), len(k.get("args", []))
     ni, ny, space = k.get("in_words", 1), k.get("out_words", 1), k.get("space")
     W = lane(k)
     L.append(f"  wire {p}_s_valid, {p}_s_ready, {p}_m_valid, {p}_m_ready; wire [{ni * W - 1}:0] {p}_s_data; wire [{ny * W - 1}:0] {p}_m_data;")
-    n, no = ni + ns, emit + ny + ns
+    n, no = ni + ns, (1 + nl * ny if nl else ny) + ns     # [the count, the places,] y, the state
     L.append(f"  wire [{n * W - 1}:0] {p}_ki; wire [{no * W - 1}:0] {p}_ko;")
     L.append(f"  wire [{n}:0] {p}_kiv, {p}_kir; wire [{no}:0] {p}_kov, {p}_kor;")
     stream = (f".clk(clk), .rst(rst), .engaged(), .s_valid({p}_s_valid), .s_ready({p}_s_ready), .s_data({p}_s_data), "
@@ -94,7 +94,7 @@ def stage(i, st):
         init = st.get("init", k["init"])
         assert len(init) == ns, f"{k['kernel']}: {len(init)} initial words for {ns} state words"
         hexinit = "".join(f"{w:0{W // 4}x}" for w in reversed(init))
-        L.append(f"  hls_state_adapter #(.W({W}), .NS({ns}), .INIT({ns * W}'h{hexinit}), .EMIT({emit}), .NI({ni}), .NY({ny})) "
+        L.append(f"  hls_state_adapter #(.W({W}), .NS({ns}), .INIT({ns * W}'h{hexinit}), .L({nl}), .NI({ni}), .NY({ny}), .STATIC({int(k.get('schedule') == 'static')})) "
                  f"{p}_adapter ({stream}, .restart(restart), .state_out(), "
                  f".k_in_data({p}_ki), .k_in_valid({p}_kiv), .k_in_ready({p}_kir), "
                  f".k_out_data({p}_ko), .k_out_valid({p}_kov), .k_out_ready({p}_kor));")
@@ -126,6 +126,9 @@ def stage(i, st):
                 sp.append(f".st{j}{s}({p}_st{j}{s})")
         sp.append(".cpu_addr('0), .cpu_req(1'b0), .cpu_q(), .cpu_done()")
         L.append(f"  {space['module']} {p}_space ({', '.join(sp)});")
+    if k.get("static_mem"):
+        # a fixed-schedule kernel's memories are inside it (static_hw.py)
+        ports.append(".restart(restart), .cpu_addr('0), .cpu_req(1'b0), .cpu_q(), .cpu_done()")
     L.append(f"  {k['kernel']} {p}_kernel ({', '.join(ports)});")
 
 
@@ -231,7 +234,7 @@ def link(name, s, m, flds, depth, ws, wm):
 
 
 def depth(st):
-    return FIFO_DEPTH if kernels[st["kernel"]].get("space") else 2
+    return FIFO_DEPTH if (kernels[st["kernel"]].get("space") or kernels[st["kernel"]].get("loops")) else 2
 
 
 link("link_in", "in", "p0_s", [(w_first, False)] * ni_first, depth(stages[0]), w_first, w_first)

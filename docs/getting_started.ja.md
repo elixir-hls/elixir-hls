@@ -181,6 +181,12 @@ mix ehls.run         # 回路（mix ehls.compile と同じく確かめる）、S
 `deps/atomvm_tang25k_hls/scripts/sweep_soc.sh` で配置の設定を探します。ボードの電源を入れた直後や書き込みの直後に
 実行が失敗したときは、もう一度実行します。
 
+```sh
+mix ehls.console              # ビルドせずにボードのコンソールをもう一度見る（次の mix ehls.run の前に閉じる）
+mix ehls.flash --standalone   # SoC とアプリをフラッシュに書く。電源を入れるとアプリが動く
+mix ehls.clean                # build/ を消す。次のビルドはすべてを作り直す
+```
+
 ## 7. たくさんの値: ストリーム
 
 値が次々に来るとき（音のサンプル、一定の間隔で読むセンサー）は、回路はそれをストリームとして受け取ります。値は
@@ -231,12 +237,16 @@ binary を渡すこともでき、そのときは binary が返ります。
 
 ## 次に読むもの
 
+- [FPGA 内の配線](concepts.ja.md#fpga-connections)で、値、クロック同期信号、イベント、ストリームの使い分けと GPIO の通し例を確認できます。
 - [Elixir HLS の考え方](concepts.ja.md): `defhls` と `definstance`、値、ハードウェアにできる書き方、ストリーム（2 つの合流、
   1 つを 2 か所で使う分岐、インスタンスの中のインスタンス）、CPU とのやり取り、イベント、FPGA か CPU か（インスタンスの
   置き場所、インスタンスの関数を 1 つ CPU で動かす）。
 - リファレンス（英語。HexDocs のモジュールの説明）: `EHLS.defhls/2`（関数に書けるもの: 型、式、状態を持つ関数、メモリ、
   レベル）、`EHLS.Pipeline`（インスタンスと CPU からの呼び出し）、`EHLS.Stream`（インスタンスがつなぐ関数）、`EHLS.Agent`、
-  `EHLS.PubSub`（イベント）、`EHLS.Server`、`EHLS.GPIO`、`EHLS.Backend`。
+  `EHLS.PubSub`（イベント）、`EHLS.Server`、`EHLS.GPIO`、`EHLS.Backend`、`EHLS.NIF.Module`（CPU の上で C として動く
+  `GenServer`）、Mix タスク。
+- ほかのツールの流れに回路を渡す: `mix ehls.verilog --instance NAME` は、FPGA に置いたインスタンス 1 つを単体の Verilog
+  モジュールとして書き出します。`mix ehls.verilog --soc` は、設計全体を CPU を除いた SoC として書き出し、テストベンチで使えます。
 - [atomvm-tang25k-hls](https://github.com/elixir-hls/atomvm-tang25k-hls): ボードのスクリプト、タイミング、サンプル。ピンの小さな例は
   [`gpio_demo.ex`](https://github.com/elixir-hls/atomvm-tang25k-hls/blob/main/examples/lib/gpio_demo.ex)（ボードの LED とボタン）。
 - [atomvm-fm-radio](https://github.com/elixir-hls/atomvm-fm-radio): 動く例。FM ステレオ放送の復調をすべて Elixir で書き、FPGA で

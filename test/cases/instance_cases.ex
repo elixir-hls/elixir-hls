@@ -34,6 +34,17 @@ defmodule InstanceCases do
     {{last, n}, {x, n + 1}}
   end
 
+  # two words out, a state, two branches returning different ones: the words kept while the stream waits
+  defhls pair_branch(x :: s16, st :: {s16, u8}) :: {{s16, u8}, {s16, u8}} do
+    {last, n} = st
+    if x > last do
+      {{x, n}, {x, n + 1}}
+    else
+      m = Enum.reduce(0..3, n, fn k, a -> (a + k * x) &&& 0xFF end)
+      {{last - x, m}, {last - 1, n + 3}}
+    end
+  end
+
   defhls sum2(p :: {s16, u8}) :: s32 do
     {a, b} = p
     a + b
@@ -60,6 +71,20 @@ defmodule InstanceCases do
   # a frame of two words from a state, taken by a function, a rate of 1/2
   definstance frames(x) do
     x |> transform({-5, 200}, &pair/2) |> map(&sum2/1) |> transform(1, &every_other/2)
+  end
+
+  # an output list: up to three elements for one, to another function and to the end
+  defhls thrice_odd(x :: s32, n :: u8) :: {list(s32, 3), u8} do
+    if (x &&& 1) == 1, do: {[x, n, -x], n + 1}, else: {[], n}
+  end
+
+  definstance lists(x) do
+    x |> transform(0, &thrice_odd/2) |> map(&scale(&1, 3)) |> transform(5, &thrice_odd/2)
+  end
+
+  # several words out of a fixed-schedule kernel with branches
+  definstance branch_pairs(x) do
+    x |> transform({0, 0}, &pair_branch/2) |> map(&sum2/1)
   end
 
   # chunks with a rate, with stages on both sides

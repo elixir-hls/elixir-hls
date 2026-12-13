@@ -173,7 +173,8 @@ defmodule EHLS.MemoryTest do
     assert m1.i([1, 3, 7, 2]) == [0, 0, 3, 7]
     assert m1.i(:state, :s) == {{0, 1, 2, 7}}
 
-    assert_raise CompileError, ~r/levels with a memory are not there yet/, fn ->
+    # a level (here an integer) after the state, with a memory
+    [{ml, _}] =
       one.("""
       defhls l(x :: u8, {pos, h} :: {u2, tuple(u8, 4)}, k :: u8) :: {u8, {u2, tuple(u8, 4)}} do
         {elem(h, pos) + k, {pos + 1, put_elem(h, pos, x)}}
@@ -182,7 +183,43 @@ defmodule EHLS.MemoryTest do
         w |> transform({0, Tuple.duplicate(0, 4)}, &l(&1, &2, 3), memory: [:h])
       end
       """)
-    end
+
+    assert ml.i([1, 2, 3, 4, 5, 6]) == [3, 3, 3, 3, 4, 5]
+
+    # an integer given is cut to the argument's type (k :: u8: 300 is 44), as a call of the function cuts it
+    [{mw, _}] =
+      one.("""
+      defhls l(x :: u8, {pos, h} :: {u2, tuple(u8, 4)}, k :: u8) :: {u8, {u2, tuple(u8, 4)}} do
+        {elem(h, pos) + k, {pos + 1, put_elem(h, pos, x)}}
+      end
+      definstance i(w), on: :cpu do
+        w |> transform({0, Tuple.duplicate(0, 4)}, &l(&1, &2, 300), memory: [:h])
+      end
+      """)
+
+    assert mw.i([1, 2]) == [44, 44]
+
+    # an integer attribute given to a stream function's level (the expansion does not walk what it put in), and as
+    # an instance's initial:
+    [{ma, _}] =
+      one.("""
+      @k 3
+      defhls l(x :: u8, {pos, h} :: {u2, tuple(u8, 4)}, k :: u8) :: {u8, {u2, tuple(u8, 4)}} do
+        {elem(h, pos) + k, {pos + 1, put_elem(h, pos, x)}}
+      end
+      defhls chain(x :: stream(u8), k :: u8) :: stream(u8) do
+        x |> transform({0, Tuple.duplicate(0, 4)}, &l(&1, &2, k), memory: [:h])
+      end
+      definstance i(w), on: :cpu do
+        w |> chain(@k)
+      end
+      definstance k_hw(k :: u8), initial: @k, on: :cpu do
+        k
+      end
+      """)
+
+    assert ma.i([1, 2, 3, 4, 5, 6]) == [3, 3, 3, 3, 4, 5]
+    assert ma.k_hw(:value) == 3
 
     assert_raise CompileError, ~r/test its parts in the body/, fn ->
       one.("""

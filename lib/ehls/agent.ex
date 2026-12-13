@@ -45,8 +45,8 @@ defmodule EHLS.Agent do
 
   @doc """
   Each element through `f(x, state)`, as `Agent.get_and_update/3` does for one call: the state becomes the next state, and
-  the output goes on in the pipe. The output is the element itself, `{y, s}`, or a list of at most one, `{[y], s}` /
-  `{[], s}`.
+  the output goes on in the pipe. The output is the element itself, `{y, s}`, or a list, `{[y], s}` /
+  `{[], s}` (`{list(t, n), s}`: up to n elements).
   """
   def get_and_update(enum, agent, f) when is_function(f, 2) do
     Stream.flat_map(enum, fn x ->

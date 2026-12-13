@@ -4,7 +4,7 @@
       table (HWSTREAM_ENDS: base, length, enable, finished of end i)
   <out_dir>/ehls_regs.h : the addresses of the packages' registers, by their numbers (the
       LiteX CSR <gateware>_<name>, from packages.json next to the application's kernels:
-      <out_dir>/../hw); empty without any
+      <out_dir>/../hw), and of their memories (EHLS_MEMS: in the window <gateware>_mem); empty without any
   and, for the block packages (their roots as arguments), the headers their
   csr_headers.json asks for:
       {"usbh_csr.h": "usbh_", "lcd_csr.h": "lcd_"}
@@ -37,6 +37,10 @@ with open(os.path.join(out, "hwstream_csr.h"), "w") as f:
     f.write(f"#define HWSTREAM_SYS_CLK_FREQ {csr['constants']['config_clock_frequency']}u\n")
     if "hwstream_interrupt" in csr["constants"]:
         f.write(f"#define HWSTREAM_INTERRUPT {csr['constants']['hwstream_interrupt']}\n")
+    if "hwstream_pipelines" in csr["constants"]:
+        f.write(f"#define HWSTREAM_PIPELINES {csr['constants']['hwstream_pipelines']}\n")
+    if "hwstream_peek_stages" in csr["constants"]:
+        f.write(f"#define HWSTREAM_PEEK_STAGES {csr['constants']['hwstream_peek_stages']}\n")
     n = 0
     while f"hwstream_end{n}_base" in regs:
         n += 1
@@ -61,6 +65,20 @@ with open(os.path.join(out, "ehls_regs.h"), "w") as f:
     f.write("#define EHLS_REGS { \\\n")
     for i in sorted(addrs):
         f.write(f"    0x{addrs[i][1]:08x}u, /* {i}: {addrs[i][0]} */ \\\n")
+    f.write("}\n")
+    # the packages' memories by number: their windows <gateware>_mem (csr.json memories) and offsets
+    mems = {}
+    for p in json.load(open(pj)) if os.path.exists(pj) else []:
+        for m in p.get("memories", []):
+            window = csr["memories"].get(f"{p['gateware']}_mem")
+            if window is None:
+                sys.exit(f"gen_csr_header: no memory region {p['gateware']}_mem in {sys.argv[1]}: an old SoC?")
+            mems[m["index"]] = (f"{p['gateware']}.{m['name']}", window["base"] + m["offset"], m["bytes"], m["mode"] == "w")
+    f.write(f"#define EHLS_MEMS_COUNT {len(mems)}\n")
+    f.write("#define EHLS_MEMS { \\\n")
+    for i in sorted(mems):
+        name, base, size, writable = mems[i]
+        f.write(f"    {{ 0x{base:08x}u, {size}u, {'true' if writable else 'false'} }}, /* {i}: {name} */ \\\n")
     f.write("}\n")
 
 for pkg in packages:

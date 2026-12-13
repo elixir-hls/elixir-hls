@@ -22,7 +22,7 @@ defmodule Mix.Tasks.Ehls.NewTest do
     mix = File.read!(Path.join(path, "mix.exs"))
     assert mix =~ "defmodule MyApp.MixProject"
     assert mix =~ "app: :my_app,"
-    assert mix =~ ~s({:atomvm_tang25k_hls, "~> 0.1"})
+    assert mix =~ ~s({:atomvm_tang25k_hls, "~> 0.2"})
     lib = File.read!(Path.join(path, "lib/my_app.ex"))
     assert lib =~ "defmodule MyApp do"
     # what runs on the board: only what AtomVM's libraries have (IO.inspect/2 is not there)

@@ -99,7 +99,7 @@ defmodule EHLS.Pipeline do
   - **Types at the links:** the output of a function in the pipe and the input of the next one must agree. A widening that keeps the value (`u8` to `u16`, `u8` to `s16`, `s16` to `s18`)
     goes as it is; narrowing or changing the sign would change the value and stops the compile. If you mean it, put a function in between (`map(&low/1)`). Blocks' types
     are declared by their packages (`usb_bulk_in()` gives `u8`, `sample(pin)` `u1`, `ticks(rate)` `u32`; `hold` and `run` take any type).
-  - **Generated functions:** `tone(:value, name)` (the level of a `hold(name)`), `tone(:stop)`, `tone(:start)` (stop, and go on from the initial state), `tone(:state, n)` (read the state of `transform(.., name: n)`; its words are taken at one clock, so they cannot tear). A value the CPU changes while it runs is an instance of levels wired into it (below).
+  - **Generated functions:** `tone(:value, name)` (the level of a `hold(name)`), `tone(:stop)`, `tone(:start)` (stop, and go on from the initial state, once the stop has finished; `:timeout` instead of `:ok` when that took too long, started all the same), `tone(:state, n)` (read the state of `transform(.., name: n)`: one state, its words never torn; the stage finishes its element and waits while they are read). A value the CPU changes while it runs is an instance of levels wired into it (below).
 
   ## Placement: the CPU or the FPGA
 
@@ -116,7 +116,18 @@ defmodule EHLS.Pipeline do
   the kernels in chunks, the same results. It takes the same calls as one in the FPGA: `radio(list)` (a list out),
   `radio(binary)` (the packed format out), `radio(data, as: :list | :binary, timeout: ms)`, `radio(:start)` (from the
   initial states) and `radio(:stop)` (calls answer `{:error, :stopped}` until the next start). So `mix test` runs an
-  application's instances on the computer, without a board.
+  application's instances on the computer, without a board. `on: :beam` and `on: :nif` place an instance on the CPU as
+  Elixir or as C, whatever `cpu:` says (`:nif` runs as Elixir where there is no runtime with NIFs: `mix test`).
+
+  **An instance that polls registers** (`poll(...)` in its body, `EHLS.CpuLoop`) is no process: `f(x)` runs in the
+  caller, from the initial states, until the instance's value has an element, its answer. `poll({input(:r), now_ms()})`
+  samples registers of the module's packages (and the CPU's time in ms) each round, `[a, b] |> merge()` puts the
+  argument's element and the samples into one stream (of one type), and `output(:r)` / `output([:r1, :r2])` writes
+  each element of a stream into registers (a tuple's fields one each, in order). `f(x, hw: module)` reads and writes
+  through `module.read/1`, `write/2`, `now_ms/0` instead of the runtime (a model in tests). The stages keep their own
+  deadlines on the polled time: the call has none. With `on: :nif` and the runtime's NIFs, the whole loop runs as C,
+  one NIF call for up to the build's slice of rounds (`mix ehls.compile --nif-slice-ms N`, else `config :elixir_hls,
+  nif_slice_ms:`, else 2 ms), again until the answer.
 
   Its stream comes from its argument or from `ticks(rate)` (a timer in the process, from its start; then
   `radio(:out, n)` waits for the next n elements, `radio(:request, :out, n)` sends `{radio, :out, binary}`; with
@@ -179,9 +190,10 @@ defmodule EHLS.Pipeline do
   | Kind | What it is | Examples |
   |---|---|---|
   | device | a block with physical pins: the real thing is behind them, and the CPU cannot run it | `i2s_out()`, `usb_bulk_in()`, `changes(pin, edge)`, `sample(pin)`, `pin_out(pin)` |
-  | built-in block | no pins, but tied to the circuit's time or to the exchange with the CPU | `ticks(rate)`, `hold(name)`, `run()` |
+  | built-in block | no pins, but tied to the circuit's time or to the exchange with the CPU | `ticks(rate)`, `hold(name)`, `run()`, `latest(n)` |
 
-  Built-in blocks belong to the SoC backend and come without being named. Devices come in packages: modules implementing `EHLS.Blocks`
+  Built-in blocks come without being named: `latest(n)` is the language's own (`EHLS.Blocks.Own`), there with or
+  without a SoC backend, the others belong to the SoC backend. Devices come in packages: modules implementing `EHLS.Blocks`
   (`soc/0`, `blocks/0`, `peripherals/0`, `gateware/0`; if needed `waits/0`, `types/0`, `registers/0`, `options/1`, `table/1`), each for one SoC backend.
 
   ```elixir
@@ -212,8 +224,10 @@ defmodule EHLS.Pipeline do
   EHLS.GPIO.read(:button0)     # device -> CPU
   ```
 
-  A state of several words is taken at one clock, so its words always belong together, even while the
-  instance runs.
+  A state of several words is read as one: the stage finishes the element it has begun and takes no next one
+  while its words are read (a few clocks; the links before it keep the stream's words), so they always belong
+  together, even while the instance runs. A stage whose output is not taken does not get through its element:
+  its words are then read until two readings agree, else `:timeout` is raised.
 
   ## Events
 
@@ -562,7 +576,7 @@ defmodule EHLS.Pipeline do
 
     * `f(:stop)`, `f(:start)`: stops it; starts it, from the initial state and clean links;
     * `f(:value, h)`: the latest value that reached a `hold(h)`;
-    * `f(:state, k)`: the state of `transform(init, &g/2, name: k)`, its words taken at one clock;
+    * `f(:state, k)`: the state of `transform(init, &g/2, name: k)`, its words one state (above);
     * with two arguments `a`, `b` (a join): `f(data_a, data_b)`, `f(data_a, data_b, opts)`, and
       `f(:send, :a, data)` per input, answered by `{:f, :a, :sent}`, and `f(:send, :a, value)` (one element);
     * with an argument `x`: `f(data)`, `f(data, opts)`, `f(:in, data)`, `f(:in, data, opts)`, and
@@ -657,7 +671,8 @@ defmodule EHLS.Pipeline do
         args = if is_list(args), do: args, else: []
         # its level arguments are what is given here: a level, an integer, or a level argument of the caller
         given = Map.new(Enum.zip(levels, args))
-        inner = Macro.prewalk(inner, fn {k, _, c} = n when is_atom(k) and is_atom(c) -> Map.get(given, k, n); n -> n end)
+        # postwalk: what is given (@k, g(:value)) is not walked again, a level named as what is given to it stays
+        inner = Macro.postwalk(inner, fn {k, _, c} = n when is_atom(k) and is_atom(c) -> Map.get(given, k, n); n -> n end)
         stages = for {a, im, b} <- unpipe_ast(inner, []), do: {a, Keyword.put(im, :line, m[:line]), b}
         stages = List.update_at(stages, 0, &declare(&1, :ehls_in, in_spec))
         List.update_at(stages, -1, &declare(&1, :ehls_out, out_spec))
@@ -679,8 +694,8 @@ defmodule EHLS.Pipeline do
 
   @doc false
   # `filter(&f/1)`, as Enum.filter: the elements for which f gives non-zero. Each becomes
-  # `transform(0, &<f>__filter/2)`, a generated function with a state of one bit that emits the element
-  # or skips it. Returns {chain, [{name, head, body}]}; fns: the functions that can be called (EHLS.Inline).
+  # `transform(0, &<f>__filter/2)`, a generated function with a state of one bit that gives the element
+  # or nothing ([x] / []). Returns {chain, [{name, head, body}]}; fns: the functions that can be called (EHLS.Inline).
   def filters(chain, fns, spec_ast) do
     {stages, defs} =
       chain
@@ -706,9 +721,15 @@ defmodule EHLS.Pipeline do
 
             head =
               {:"::", [], [{gname, [], [{:"::", [], [x, spec_ast.(t)]}, {:"::", [], [on, {:state, [], [{:u1, [], nil}]}]}]},
-                           {:emit, [], [spec_ast.(t)]}]}
+                           {:list, [], [spec_ast.(t), 1]}]}
 
-            body = quote(do: if(unquote(f)(unquote(x)) != 0, do: {emit(unquote(x)), 0}, else: {skip(), 0}))
+            # the state, a bit that stays 0, is not used (`_ = on`: no circuit, no warning)
+            body =
+              quote do
+                _ = unquote(on)
+                if unquote(f)(unquote(x)) != 0, do: {[unquote(x)], 0}, else: {[], 0}
+              end
+
             stage = {:transform, m, [0, {:&, [], [{:/, [], [{gname, [], nil}, 2]}]}]}
             {stage, [{gname, head, body} | defs]}
           end)
@@ -1037,16 +1058,16 @@ defmodule EHLS.Pipeline do
 
     quote do
       defhls unquote(gname)(unquote(x) :: unquote(et), unquote(st) :: state({unquote(pt), unquote(ct)}),
-              unquote_splicing(mem_params)) :: emit(unquote(w.ret)) do
+              unquote_splicing(mem_params)) :: list(unquote(w.ret), 1) do
         {unquote(pos), unquote(cnt)} = unquote(st)
         unquote_splicing(split_x)
         unquote_splicing(writes)
 
         unquote(out) =
           if unquote(cnt) == unquote(last) do
-            {emit(unquote(body)), unquote(after_out)}
+            {[unquote(body)], unquote(after_out)}
           else
-            {skip(), unquote(next)}
+            {[], unquote(next)}
           end
 
         {unquote(y), unquote(cnt2)} = unquote(out)
@@ -1104,25 +1125,50 @@ defmodule EHLS.Pipeline do
   @doc false
   # Each stage's {input type, output type}, every link checked. A link may widen a value keeping it (the
   # consumer's argument does the same on the CPU); what would change a value stops the compile.
-  def types!(stages, fn_types, block_types) do
-    types =
-      for st <- stages do
-        if Map.has_key?(st, :kernel),
-          do: Map.fetch!(fn_types, st.name),
-          # a block that declares nothing works on 32-bit words
-          else: Map.get(block_types, st.name, {{32, false}, {32, false}})
-      end
+  def types!(stages, fn_types, block_types, incoming \\ nil) do
+    # a block that gives what comes in (:same) has the type of the stage before it, first in the pipe the type
+    # coming in (after a join, an instance called)
+    {types, _} =
+      Enum.map_reduce(stages, incoming, fn st, before ->
+        t =
+          if Map.has_key?(st, :kernel),
+            do: Map.fetch!(fn_types, st.name),
+            # a block that declares nothing works on 32-bit words
+            else: Map.get(block_types, st.name, {{32, false}, {32, false}})
+
+        t =
+          with {in_, :same} <- t do
+            if before in [nil, :any] do
+              EHLS.Error.at(st[:line], fn ->
+                raise ArgumentError,
+                      "definstance: #{st.name} gives what comes into it, whose type is not known here (the instance's input, a source of no type): put a function before it"
+              end)
+            end
+
+            {in_, before}
+          end
+
+        {t, elem(t, 1)}
+      end)
 
     pairs = Enum.zip(stages, types)
 
     for {{a, {_, out}}, {b, {in_, _}}} <- Enum.zip(pairs, tl(pairs)) do
       EHLS.Error.at(b[:line], fn ->
-        check_link_type!(a.name, Map.get(a, :declared_out, out), b.name, Map.get(b, :declared_in, in_))
+        given = Map.get(a, :declared_out, out)
+        check_stream_hold_type!(b.name, given)
+        check_link_type!(a.name, given, b.name, Map.get(b, :declared_in, in_))
       end)
     end
 
     types
   end
+
+  @doc false
+  def check_stream_hold_type!(:hw__stream_hold, type) when type in [nil, :any],
+    do: raise(ArgumentError, "stream conversion requires a known input type; add a typed map before it")
+
+  def check_stream_hold_type!(_stage, _type), do: :ok
 
   defp check_link_type!(_a, _out, _b, :any), do: :ok
   defp check_link_type!(_a, nil, _b, _in), do: :ok
@@ -1216,6 +1262,8 @@ defmodule EHLS.Pipeline do
 
         Map.has_key?(blocks, name) ->
           {kind, arity, gateware} = Map.fetch!(blocks, name)
+          # (-1 is quoted as -(1))
+          args = Enum.map(args, fn {:-, _, [n]} when is_integer(n) -> -n; a -> a end)
           if length(args) != arity, do: raise(ArgumentError, "definstance: #{name} takes #{arity} argument(s)")
           unless Enum.all?(args, &(is_integer(&1) or is_atom(&1))),
             do: raise(ArgumentError, "definstance: #{name}: integers and atoms only as arguments")

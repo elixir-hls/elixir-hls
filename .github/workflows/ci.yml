@@ -35,18 +35,26 @@ jobs:
         with:
           elixir-version: ${{ env.ELIXIR_VERSION }}
           otp-version: ${{ env.OTP_VERSION }}
+      # the block RAM test and the package circuits test build their wiring with LevelWiring
+      # (test/sim_table_rom.py, test/sim_package_circuits.py)
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: test/requirements.txt
+      - run: pip install -r test/requirements.txt
       - run: sudo apt-get update && sudo apt-get install -y iverilog libz3-4
       - uses: actions/cache@v4
         id: circt
         with:
           path: .circt/bin
-          key: circt-${{ env.CIRCT_VERSION }}-ubuntu-24.04
-      # the release is over 1 GB: only the two tools this project runs
+          key: circt-${{ env.CIRCT_VERSION }}-ubuntu-24.04-comb
+      # Extract only the tools the tests run
       - if: steps.circt.outputs.cache-hit != 'true'
         run: |
           mkdir -p "$CIRCT_BIN"
           curl -fsSL "https://github.com/llvm/circt/releases/download/firtool-$CIRCT_VERSION/circt-full-static-linux-x64.tar.gz" |
-            tar -xz -C "$CIRCT_BIN" --strip-components=2 --wildcards '*/bin/hlstool' '*/bin/mlir-opt'
+            tar -xz -C "$CIRCT_BIN" --strip-components=2 --wildcards '*/bin/hlstool' '*/bin/mlir-opt' '*/bin/circt-opt' '*/bin/firtool'
       - run: EHLS_TEST_CIRCT=1 mix test --only circt
 
   # the circuits around the kernels, in Migen
@@ -59,8 +67,19 @@ jobs:
           python-version: "3.13"
           cache: pip
           cache-dependency-path: test/requirements.txt
+      - run: sudo apt-get update && sudo apt-get install -y iverilog
       - run: pip install -r test/requirements.txt
       - run: python3 test/sim_cpu_ends.py
       - run: python3 test/sim_zip.py
+      - run: python3 test/sim_latest.py
       - run: python3 test/sim_events.py
       - run: python3 test/sim_ehls_gpio.py
+      - run: python3 test/sim_links.py
+      - run: python3 test/sim_level_wiring.py
+      - run: python3 test/sim_clocked_startup.py
+      - run: python3 test/sim_comb_transform.py
+      - run: python3 test/sim_clock_domains.py
+      - run: python3 test/sim_cdc_ratios.py
+      - run: python3 test/sim_rom_convert.py
+      - run: python3 test/sim_register_merge.py
+      - run: python3 test/sim_package_memory_mode.py

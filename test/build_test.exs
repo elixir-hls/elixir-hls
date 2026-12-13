@@ -92,6 +92,34 @@ defmodule EHLS.BuildTest do
     assert EHLS.Build.run(p, steps) == [:soc]
   end
 
+  test "the block options: an input of the steps, and EHLS_BLOCK_OPTIONS for their compiles", %{project: p, root: root} do
+    File.mkdir_p!(Path.join(root, "lib"))
+    File.write!(Path.join(root, "lib/a.ex"), "a")
+    steps = [step(root, :kernels, ["lib/*.ex"], "build/hw/k.json")]
+    saved = System.get_env("EHLS_BLOCK_OPTIONS")
+    System.delete_env("EHLS_BLOCK_OPTIONS")
+
+    try do
+      assert EHLS.Build.run(p, steps) == [:kernels]
+      # none: the hash as before, so nothing runs again
+      assert EHLS.Build.run(p, steps) == []
+
+      Application.put_env(:elixir_hls, :block_options, [{EHLS.GPIO, out: [l: "x:9"]}])
+      assert EHLS.Build.run(p, steps) == [:kernels]
+      assert {"EHLS_BLOCK_OPTIONS", v} = EHLS.Blocks.options_env()
+      assert v |> Base.decode64!() |> :erlang.binary_to_term() == [{EHLS.GPIO, out: [l: "x:9"]}]
+      assert EHLS.Build.run(p, steps) == []
+      # the build leaves the VM's environment as it was: the options go to the steps' commands only
+      assert System.get_env("EHLS_BLOCK_OPTIONS") == nil
+      out = Path.join(root, "seen")
+      EHLS.Build.cmd!("sh", ["-c", ~s(printf %s "$EHLS_BLOCK_OPTIONS" > "#{out}")])
+      assert File.read!(out) == v
+    after
+      Application.delete_env(:elixir_hls, :block_options)
+      if saved, do: System.put_env("EHLS_BLOCK_OPTIONS", saved), else: System.delete_env("EHLS_BLOCK_OPTIONS")
+    end
+  end
+
   test "--only, --force and --dry-run", %{project: p, root: root} do
     File.mkdir_p!(Path.join(root, "lib"))
     File.write!(Path.join(root, "lib/a.ex"), "a")
@@ -154,6 +182,25 @@ defmodule EHLS.BuildTest do
 
     Mix.Tasks.Ehls.Setup.setup(p, [])
     assert_received {:mix_shell, :info, ["the target :fake has nothing to set up"]}
+  end
+
+  test "--start: another module's start/0 than the configured one", %{project: p} do
+    assert EHLS.Project.with_start(p, nil).start == Demo
+    assert EHLS.Project.with_start(p, "Demo.Scripted").start == Demo.Scripted
+    assert EHLS.Project.with_start(p, "Elixir.FMDemo").start == FMDemo
+    assert_raise Mix.Error, ~r/not a module's name/, fn -> EHLS.Project.with_start(p, "fm_demo") end
+  end
+
+  test "mix ehls.clean: build/ removed, then nothing to remove", %{project: p, root: root} do
+    File.mkdir_p!(Path.join(p.build, ".ehls"))
+    File.write!(Path.join([p.build, ".ehls", "soc.sha256"]), "x")
+    File.write!(Path.join(root, "keep"), "x")
+    Mix.Tasks.Ehls.Clean.clean(p)
+    refute File.exists?(p.build)
+    assert File.exists?(Path.join(root, "keep"))
+    assert_received {:mix_shell, :info, ["removed " <> _]}
+    Mix.Tasks.Ehls.Clean.clean(p)
+    assert_received {:mix_shell, :info, ["nothing to remove" <> _]}
   end
 
   test "the user's cache: EHLS_CACHE_DIR, else the platform's", %{root: root} do

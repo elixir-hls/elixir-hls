@@ -8,8 +8,9 @@ into a LiteX SoC with LiteDRAM:
 
 adds `soc.hwstream` (CSRs hwstream_*):
 
-  * each instance its stages linked by registered streams, running from reset, stopped by a bit of
-    hwstream_pipe_enable, which holds its links and buffer empty, so that a start begins on clean data; a kernel's levels
+  * each instance its stages linked by streams (valid / data registered on every link, ready on
+    at least every other), running from reset, stopped by a bit of hwstream_pipe_enable, which
+    holds its links and buffer empty, so that a start begins on clean data; a kernel's levels
     wired to instances of levels or pins; instances of levels (hwstream_level_*); the
     state of named stages and hold stages' words read as a whole (hwstream_peek_stage / _sel / _value).
   * an instance's ends towards the CPU, a DMA engine each (no Wishbone on the data path), the
@@ -31,7 +32,7 @@ import sys
 from functools import reduce
 from operator import and_, or_
 
-from migen import Array, Cat, ClockSignal, Constant, If, Instance, Mux, Replicate, ResetInserter, ResetSignal, Signal
+from migen import Array, Case, Cat, ClockSignal, Constant, If, Instance, Memory, Mux, Replicate, ResetInserter, ResetSignal, Signal
 from litex.gen import LiteXModule
 from litex.soc.interconnect import stream
 from litex.soc.interconnect.csr import CSRStatus, CSRStorage
@@ -41,15 +42,24 @@ from migen.genlib.roundrobin import SP_CE, RoundRobin
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)                 # the built-in blocks (hls_litex_blocks)
 from hls_litex_blocks import CPUIn, CPUOut, SharedPort
+from hls_wiring import EventStream
+import ehls_package
+from hls_wiring import LevelChanges as WiredLevelChanges, LevelWiring, StreamHold
 from litedram.common import LiteDRAMNativePort
 
 # the stream adapters around the kernels: elixir-hls priv/verilog
 VERILOG_DIR = os.path.join(HERE, "..", "..", "verilog")
 
 
+# the packages written in elixir-hls (EHLS.Blocks circuits/0), by their gateware name: their provider is made
+# from their description (ehls_package.py), they have no Python module of their own
+_PACKAGES = {}
+
+
 def _provider(name):
-    """The Python module of a block package (EHLS.Blocks gateware/0)."""
-    return importlib.import_module(name)
+    """The Python module of a block package (EHLS.Blocks gateware/0), or the provider of one written in
+    elixir-hls."""
+    return _PACKAGES[name] if name in _PACKAGES else importlib.import_module(name)
 
 
 class Kernel(LiteXModule):
@@ -68,7 +78,7 @@ class Kernel(LiteXModule):
         # an agent's (k["shared"]): the state comes in and its next value goes out (Agent)
         self.shared = bool(k.get("shared"))
         self.state_in, self.state_next, self.state_we = Signal(max(1, W * ns)), Signal(max(1, W * ns)), Signal()
-        emit = int(k.get("emit", False))
+        nl = k.get("list", 0)            # an output list of at most nl: a count, then nl places
         self.args = [Signal(32, name=f"arg_{a['name']}") for a in k.get("args", [])]
         self.state = Signal(max(1, 32 * ns))
         state_lanes = Signal(max(1, W * ns))
@@ -78,7 +88,7 @@ class Kernel(LiteXModule):
         na = len(self.args)
 
         n = ni + ns                      # data inputs (x and the state)
-        no = emit + ny + ns              # data outputs ([flag,] y and the state)
+        no = (1 + nl * ny if nl else ny) + ns   # data outputs ([the count, the places,] y, the state)
         k_in_data, k_out_data = Signal(W * n), Signal(W * no)
         k_in_valid, k_in_ready = Signal(n + 1), Signal(n + 1)          # + start token
         k_out_valid, k_out_ready = Signal(no + 1), Signal(no + 1)      # + done token
@@ -117,6 +127,13 @@ class Kernel(LiteXModule):
                            f"o_st{j}_done_valid": dv, f"i_st{j}_done_ready": dr})
             self.specials += Instance(space["module"], **sp)
             platform.add_source(space["file"])
+        elif k.get("static_mem"):
+            # a fixed-schedule kernel's memories are inside it (priv/static_hw.py), with the same CPU read
+            # and restart as a memory space
+            aw = k["static_mem"]["aw"]
+            self.mem_addr, self.mem_req, self.mem_q, self.mem_done = Signal(aw), Signal(), Signal(32), Signal()
+            ports.update(i_restart=self.restart, i_cpu_addr=self.mem_addr, i_cpu_req=self.mem_req,
+                         o_cpu_q=self.mem_q, o_cpu_done=self.mem_done)
         for i in range(no + 1):
             if i < no:
                 ports[f"o_out{i}"] = k_out_data[W * i:W * (i + 1)]
@@ -125,6 +142,16 @@ class Kernel(LiteXModule):
         self.specials += Instance(k["kernel"], **ports)
         platform.add_source(k["sv"])
 
+        # in_flight: elements taken and not yet given. A kernel without a state gives one output per input, and a
+        # handshake kernel may hold several between them once its adapter is no longer engaged
+        self.in_flight = Signal()
+        if ns == 0:
+            # taken minus given, modulo 2^16: a kernel may give its output before the stream's handshake of the
+            # input (both its tokens) completes, so either may lead; not equal, an element is in flight
+            count = Signal(16)
+            took, gave = self.s_valid & self.s_ready, self.m_valid & self.m_ready
+            self.sync += If(took & ~gave, count.eq(count + 1)).Elif(gave & ~took, count.eq(count - 1))
+            self.comb += self.in_flight.eq(count != 0)
         stream = dict(
             i_clk=ClockSignal(), i_rst=ResetSignal(), o_engaged=self.engaged,
             i_s_valid=self.s_valid, o_s_ready=self.s_ready, i_s_data=self.s_data,
@@ -142,8 +169,8 @@ class Kernel(LiteXModule):
             for i, w in enumerate(k["init"]):
                 init |= w << (W * i)
             self.specials += Instance("hls_state_adapter",
-                p_W=W, p_NS=ns, p_INIT=Constant(init, W * ns), p_EMIT=emit, p_NI=ni, p_NY=ny,
-                p_SHARED=int(self.shared),
+                p_W=W, p_NS=ns, p_INIT=Constant(init, W * ns), p_L=nl, p_NI=ni, p_NY=ny,
+                p_SHARED=int(self.shared), p_STATIC=int(k.get("schedule") == "static"),
                 i_restart=self.restart, **stream,
                 o_k_in_data=k_in_data, o_k_in_valid=k_in_valid, i_k_in_ready=k_in_ready,
                 i_k_out_data=k_out_data, i_k_out_valid=k_out_valid, o_k_out_ready=k_out_ready,
@@ -163,9 +190,17 @@ class KernelStage(LiteXModule):
         self.source = stream.Endpoint([("data", W * k.get("out_words", 1))])
         self.kernel = kernel = Kernel(platform, {**k, "shared": agent is not None})
         self.args, self.state, self.engaged = kernel.args, kernel.state, kernel.engaged
+        self.agent = agent
+        # the CPU reads the state (peek): the stage finishes its element and takes no next one
+        self.hold = Signal()
         enable_d = Signal()
         self.sync += enable_d.eq(enable)
-        taking = enable | kernel.engaged
+        # An element offered to the kernel stays offered until the kernel takes it (the stream's rule): a
+        # fixed-schedule kernel computes with its inputs untaken, its adapter not engaged meanwhile, so a
+        # stop or a hold only keeps the next element from starting. busy: an element in the stage.
+        offered = Signal()
+        self.busy = Signal()
+        taking = (enable & ~self.hold) | kernel.engaged | offered
         # an agent's function takes an element only when the agent lets it (one at a time)
         turn = agent.port(kernel, self.sink.valid & taking) if agent is not None else 1
         self.comb += [
@@ -174,7 +209,10 @@ class KernelStage(LiteXModule):
             kernel.s_data.eq(self.sink.data),
             self.source.valid.eq(kernel.m_valid & enable), kernel.m_ready.eq(self.source.ready | ~enable),
             self.source.data.eq(kernel.m_data),
+            self.busy.eq(kernel.engaged | offered | kernel.in_flight),
         ]
+        # offered and not taken in the last clock (a valid that drops, as an agent's turn moving on, clears it)
+        self.sync += offered.eq(kernel.s_valid & ~kernel.s_ready)
 
 
 class Agent(LiteXModule):
@@ -280,6 +318,76 @@ class Fork(LiteXModule):
             self.comb += [src.valid.eq(self.sink.valid & ~taken[i]), src.data.eq(self.sink.data)]
         self.comb += self.sink.ready.eq(all_done)
         self.sync += If(self.sink.valid, If(all_done, taken.eq(0)).Else(taken.eq(Cat(*done))))
+
+
+class Latest(LiteXModule):
+    """latest(n) (elixir-hls): whole frames of n elements between a part that cannot wait and one that takes its
+    time. Three frames in block RAM: the one written, the last complete one (waiting) and the one read. The input
+    is always taken; when the output has given a whole frame it goes on with the newest complete one (the one
+    completing in that very clock, or the waiting one), else it waits; a frame complete while another waits takes
+    its place (`replaced` counts those). A frame follows the one before with no clock between: the word given is
+    copied out of the RAM the clock after its read, so a frame's place may be written again at once. `fields`: (bits, signed) of the element's values, `lane` bits each at the
+    links; each value is kept in its own bits. `frames_in` / `frames_out`: the frames written and begun."""
+    def __init__(self, fields, n):
+        L = self.lane = 64 if any(b > 32 for b, _ in fields) else 32
+        k = len(fields)
+        self.sink = stream.Endpoint([("data", L * k)])
+        self.source = stream.Endpoint([("data", L * k)])
+        bits = sum(b for b, _ in fields)
+        aw = max(1, (n - 1).bit_length())
+        mem = Memory(bits, 3 << aw)            # frame f at f << aw
+        wp = mem.get_port(write_capable=True)
+        rp = mem.get_port(has_re=True)
+        self.specials += mem, wp, rp
+
+        w, m, r = Signal(2, reset=0), Signal(2, reset=1), Signal(2, reset=2)
+        fresh = Signal()         # m holds a complete frame not read yet
+        active = Signal()        # r is being read
+        out_valid = Signal()     # the word read is offered
+        wi, ri = Signal(aw), Signal(aw)
+        self.frames_in, self.frames_out, self.replaced = Signal(32), Signal(32), Signal(32)
+
+        done = self.sink.valid & (wi == n - 1)          # the frame written completes in this clock
+        issue = active & (~out_valid | self.source.ready)
+        ending = issue & (ri == n - 1)                  # the last word's read: the next frame may start with it
+        take = (~active | ending) & (fresh | done)      # the output starts the newest complete frame
+        fresh_rd = Signal()                             # the read port has the word read in the clock before
+        held = Signal(bits)                             # the word given, once out of the RAM
+        self.comb += [
+            self.sink.ready.eq(1),
+            wp.adr.eq(Cat(wi, w)), wp.we.eq(self.sink.valid),
+            wp.dat_w.eq(Cat(*[self.sink.data[L * i:L * i + b] for i, (b, _) in enumerate(fields)])),
+            rp.adr.eq(Cat(ri, r)), rp.re.eq(issue),
+            self.source.valid.eq(out_valid),
+        ]
+        word = Signal(bits)
+        self.comb += word.eq(Mux(fresh_rd, rp.dat_r, held))
+        off, outs = 0, []
+        for b, sg in fields:
+            v = word[off:off + b]
+            off += b
+            outs.append(v if b >= L else Cat(v, Replicate(v[b - 1], L - b) if sg else Constant(0, L - b)))
+        self.comb += self.source.data.eq(Cat(*outs))
+
+        self.sync += [
+            If(self.sink.valid, wi.eq(Mux(wi == n - 1, 0, wi + 1))),
+            If(issue, out_valid.eq(1)).Elif(self.source.ready, out_valid.eq(0)),
+            fresh_rd.eq(issue),
+            If(fresh_rd, held.eq(rp.dat_r)),
+            # (a take below sets active again: the next frame right after the last word's read)
+            If(issue, ri.eq(Mux(ri == n - 1, 0, ri + 1)), If(ri == n - 1, active.eq(0))),
+            If(done, self.frames_in.eq(self.frames_in + 1)),
+            If(take, self.frames_out.eq(self.frames_out + 1)),
+            If(done & fresh, self.replaced.eq(self.replaced + 1)),
+            If(done & take,
+                # the frame just written is read; the reader's old one is written; the waiting one, if any, is dropped
+                r.eq(w), w.eq(r), fresh.eq(0), active.eq(1),
+            ).Elif(done,
+                w.eq(m), m.eq(w), fresh.eq(1),
+            ).Elif(take,
+                r.eq(m), m.eq(r), fresh.eq(0), active.eq(1),
+            ),
+        ]
 
 
 class Publisher(LiteXModule):
@@ -494,10 +602,48 @@ class _ToCPU(LiteXModule):
         ]
 
 
+def _ready_links(p):
+    """{(from, from_port, to, port): bool} for the links between an instance's stages: whether the link
+    registers ready backward. On at least every other link along every path: a stage at an even depth
+    (longest path from the start) registers it on its outputs, one at an odd depth on its inputs, so a
+    link without (odd -> even) never meets another at a stage. Kept on the links between a fork and a
+    join (a branch holds two elements, not one, as the other one's latency needs; also on a trunk
+    between two such, for simplicity), in an instance called from another, and next to an agent's
+    functions (one waits for its turn while the other holds it)."""
+    n, links = len(p["stages"]), p["links"]
+    depth = [0] * n
+    for _ in range(n):
+        for link in links:
+            depth[link["to"]] = max(depth[link["to"]], depth[link["from"]] + 1)
+
+    def reach(start, forward):
+        seen, todo = set(start), list(start)
+        while todo:
+            m = todo.pop()
+            for link in links:
+                a, b = (link["from"], link["to"]) if forward else (link["to"], link["from"])
+                if a == m and b not in seen:
+                    seen.add(b)
+                    todo.append(b)
+        return seen
+
+    kinds = [st.get("block") for st in p["stages"]]
+    after_fork = reach([i for i, k in enumerate(kinds) if k == "hw__fork"], True)
+    before_join = reach([i for i, k in enumerate(kinds) if k == "hw__zip"], False)
+    agent_stages = {i for i, st in enumerate(p["stages"]) if st.get("agent")}
+    called = bool(p.get("wired"))
+    out = {}
+    for link in links:
+        i, to = link["from"], link["to"]
+        keep = called or (i in after_fork and to in before_join) or i in agent_stages or to in agent_stages
+        out[(i, link.get("from_port", 0), to, link.get("port", 0))] = depth[i] % 2 == 0 or depth[to] % 2 == 1 or keep
+    return out
+
+
 class Pipeline(LiteXModule):
-    """A definstance: its stages (blocks / kernels) linked by registered streams. A link carries
-    one element per clock, as wide as the values of its producer's type (a kernel's result from
-    its .sig; a block's `source_width` / `source_signed`, else 32 bits), and hands the consumer each
+    """A definstance: its stages (blocks / kernels) linked by streams, valid / data registered on
+    every link and ready on at least every other one (_ready_links). A link carries one element per
+    clock, as wide as the values of its producer's type (a kernel's result from its .sig; a block's `source_width` / `source_signed`, else 32 bits), and hands the consumer each
     value in 32 bits, sign- or zero-extended as the producer's type is. `ends` are the DMA engines of
     its input and output, by the CPU end's description, on the native ports `port(mode)` gives; the CPU sees elements packed (CPUIn, CPUOut): each
     value in 1, 2 or 4 bytes, a tuple left to right."""
@@ -516,15 +662,34 @@ class Pipeline(LiteXModule):
         for i, st in enumerate(p["stages"]):
             if "call" in st:
                 stage = _CallStage(wires.get((st["call"], "in")), wires.get((st["call"], "out")))
+            elif "block" in st and st.get("gateware") in _PACKAGES and st["block"] in _PACKAGES[st["gateware"]].BLOCKS:
+                # a source or a sink of a package written in elixir-hls, whatever its name (before the built-ins
+                # named alike)
+                stage = _PACKAGES[st["gateware"]].BLOCKS[st["block"]](soc, enable, *st["args"])
             elif st.get("block") == "broadcast":
                 stage = events.publisher(st["topic_id"])
             elif st.get("block") == "subscribe":
                 stage = events.subscriber(st["topic_id"])
+            elif st.get("block") == "hw__stream_hold":
+                value, accepted, fields = soc.ehls_stream_holds[st["args"][0]]
+                stage = StreamHold(value, self._reset, accepted, fields)
+            elif st.get("block") == "hw__event_stream":
+                tap, depth, signed = st["args"]
+                payload, occurs = soc.ehls_level_taps[tap]
+                stage = EventStream(payload, occurs, enable, self._reset, depth, signed, st.get("fields"))
+            elif st.get("block") == "level_changes":
+                tap, edge = st["args"]
+                level, observed = soc.ehls_level_taps[tap]
+                stage = WiredLevelChanges(level, observed, enable, edge)
             elif st.get("block") == "hw__changes":
                 stage = LevelChanges()
                 self.level_inputs.append((stage.level, st["from"]))
             elif st.get("block") == "hw__zip":
                 stage = Zip(*st["args"])
+            elif st.get("block") == "latest":
+                # the frames dropped when the instance stops, as the links' contents
+                stage = ResetInserter()(Latest([tuple(f) for f in st.get("fields", [[32, False]])], *st["args"]))
+                self.comb += stage.reset.eq(self._reset)
             elif st.get("block") == "hw__fork":
                 # what the outputs took is forgotten when the instance stops, as the links' contents
                 stage = ResetInserter()(Fork(*st["args"]))
@@ -559,13 +724,15 @@ class Pipeline(LiteXModule):
         for name, a in agents.items():
             a.build()
             setattr(self, f"agent_{name}", a)
-        # stopped, once no kernel still needs the word before it
-        engaged = [st.engaged for st in stages if isinstance(st, KernelStage)]
+        # stopped, once no kernel still needs the word before it (and a source crossing clocks is drained: EventStream)
+        engaged = [st.busy for st in stages if isinstance(st, (KernelStage, EventStream)) and hasattr(st, "busy")]
         self.sync += self._reset.eq(~enable & ~reduce(or_, engaged, 0))
+        ready = _ready_links(p)
         for link in p["links"]:
             i = link["from"]
             fp, to, tp = link.get("from_port", 0), link["to"], link.get("port", 0)
-            self._link(f"link{i}_{fp}_{to}_{tp}", stages[i], stages[to], p["stages"][to], widths[i], tp, fp)
+            self._link(f"link{i}_{fp}_{to}_{tp}", stages[i], stages[to], p["stages"][to], widths[i], tp, fp,
+                       ready=ready[(i, fp, to, tp)])
         inputs = {inp["name"]: inp for inp in p.get("inputs", [])}
         # this instance called in another: its input / output wired there instead of a DMA engine
         wired = p.get("wired", {})
@@ -606,9 +773,9 @@ class Pipeline(LiteXModule):
                 self._link("link_out", stages[last], self.to_cpu, {}, widths[last], 0, p.get("output_port") or 0)
             self.ends.append((e["index"], end))
 
-    def _link(self, name, a, b, to, fields, port=0, from_port=0):
+    def _link(self, name, a, b, to, fields, port=0, from_port=0, ready=True):
         w = sum(bits for bits, _ in fields)
-        if "kernel" in to and self._kernels[to["kernel"]].get("space"):
+        if "kernel" in to and (self._kernels[to["kernel"]].get("space") or self._kernels[to["kernel"]].get("loops")):
             # before a time-multiplexed kernel (a loop over its memory): a FIFO, so that
             # the stage before it keeps working while it computes (with a single register
             # two such kernels in a row add up their compute times). A few words cover
@@ -616,9 +783,10 @@ class Pipeline(LiteXModule):
             # (16 deep cost ~2500 flip-flops for the FM radio's five, for nothing).
             buf = stream.SyncFIFO([("data", w)], self.FIFO_DEPTH, buffered=True)
         else:
-            # registers on every link, valid / data forward and ready backward: otherwise
-            # ready runs through every stage in one clock (back from the sink)
-            buf = stream.Buffer([("data", w)], pipe_valid=True, pipe_ready=True)
+            # valid / data registered forward on every link; ready registered backward (a second copy of
+            # the data) where `ready` (every other link between stages, Pipeline; always at the CPU ends
+            # and the wires to a calling instance): ready runs through at most two stages in a clock
+            buf = stream.Buffer([("data", w)], pipe_valid=True, pipe_ready=ready)
         buf = ResetInserter()(buf)
         self.comb += buf.reset.eq(self._reset)
         setattr(self, name, buf)
@@ -670,6 +838,12 @@ class HWStream(LiteXModule):
     def __init__(self, platform, soc, kernels, pipelines):
         self.pipe_enable = CSRStorage(32, reset=(1 << len(pipelines)) - 1,
                                       description="Instances running (bit i: instance i), from reset.")
+        # a start waits for this (the NIF's pipe_enable): an element begun before the stop would otherwise come
+        # out after the start, and the links' reset clear what the CPU sends after it
+        soc.add_constant("hwstream_pipelines", len(pipelines))
+        if pipelines:
+            self.pipe_stopped = CSRStatus(32, description="Bit i: instance i stopped, no stage with an element, its links "
+                                          "empty (an instance of levels: stopped).")
         by_name = {k["kernel"]: k for k in kernels}
         # the DMA engines of the CPU ends: one crossbar port to read and one to write, shared
         shared, wanted = {}, {"read": [], "write": []}
@@ -729,6 +903,9 @@ class HWStream(LiteXModule):
                         self.pipe_enable.storage[i], lwr & (lsel == n), lws, lwd, lstart & (lsel == n)))
             else:
                 setattr(self, f"pipe{i}", Pipeline(soc, p, by_name, self.pipe_enable.storage[i], port, wires, events, pushes))
+        if pipelines:
+            self.comb += self.pipe_stopped.status.eq(Cat(*[getattr(getattr(self, f"pipe{i}"), "_reset", ~self.pipe_enable.storage[i])
+                                                           for i in range(len(pipelines))]))
         if pushes is not None:
             rooms = dict(r for i in range(len(pipelines)) for r in getattr(getattr(self, f"pipe{i}"), "rooms", []))
             # no room at an end that is no input of an instance of streams, also past the last end
@@ -775,25 +952,51 @@ class HWStream(LiteXModule):
                     # the pin's level, synchronised by the GPIO block (an out pin: what is written to it)
                     self.sync += reg.eq(soc.ehls_gpio.levels[prm["pin"]])
                 self.comb += m.args[j].eq(reg)
-        # the state of the pipelines' stages for the CPU (gen_manifest: peek): a stage's words copied
-        # at one clock into one register, read from there, so that they cannot tear
-        self.peek_stage = CSRStorage(8, description="Write: take the state of this stage.")
-        self.peek_sel = CSRStorage(8, description="Word of the state taken.")
+        # the state of the pipelines' stages for the CPU (gen_manifest: peek), read word by word without
+        # tearing. A kernel's stage is held (peek_hold): it finishes the element it has begun and takes no
+        # next one; once it is not engaged its state stays, read straight through the mux. Levels' count
+        # and result and stages without a kernel are copied at one clock into one register (as wide as
+        # the widest of them) and read from there.
+        self.peek_stage = CSRStorage(8, description="Write: the stage whose state is read.")
+        self.peek_sel = CSRStorage(8, description="Word of the state read.")
         self.peek_value = CSRStatus(32, description="The selected word.")
+        self.peek_hold = CSRStorage(1, description="1: hold the stage of peek_stage to read its state; 0: release it.")
+        self.peek_done = CSRStatus(1, description="1 once the state of peek_stage can be read.")
         # by their numbers (gen_manifest: peek): the named states and holds, the levels' count and result
-        states = sorted([(st["peek"], getattr(self, f"pipe{i}").stages[j].state, st["state_words"])
+        states = sorted([(st["peek"], getattr(self, f"pipe{i}").stages[j].state, st["state_words"],
+                          getattr(self, f"pipe{i}").stages[j])
                          for i, p in enumerate(pipelines) if "level" not in p
                          for j, st in enumerate(p["stages"]) if "peek" in st] +
-                        [(p["level"]["peek"], getattr(self, f"pipe{i}").peek, p["level"]["peek_words"])
+                        [(p["level"]["peek"], getattr(self, f"pipe{i}").peek, p["level"]["peek_words"], None)
                          for i, p in enumerate(pipelines) if "level" in p], key=lambda e: e[0])
-        states = [(s, w) for _, s, w in states]
+        # read in place: a kernel's own state; an agent's (its other functions write it) is copied too
+        states = [(s, w, st if isinstance(st, KernelStage) and st.agent is None else None) for _, s, w, st in states]
+        # the NIF's peek tells a stage number without a state (badarg) from one that does not get done
+        soc.add_constant("hwstream_peek_stages", len(states))
         if states:
-            n = max(w for _, w in states)
-            taken = Signal(32 * n)
-            take, stage = Signal(), Signal(8)
-            self.sync += [take.eq(self.peek_stage.re), stage.eq(self.peek_stage.storage)]
-            self.sync += If(take, taken.eq(Array(s[:32 * w] for s, w in states)[stage]))
-            self.sync += self.peek_value.status.eq(Array(taken[32 * w:32 * (w + 1)] for w in range(n))[self.peek_sel.storage])
+            stage = Signal(8)
+            self.sync += stage.eq(self.peek_stage.storage)
+            copied = [(k, s, w) for k, (s, w, st) in enumerate(states) if st is None]
+            n = max([w for _, _, w in copied] + [1])
+            taken, take, got = Signal(32 * n), Signal(), Signal()
+            self.sync += take.eq(self.peek_stage.re)
+            if copied:
+                self.sync += If(take, Case(stage, {**{k: taken.eq(s[:32 * w]) for k, s, w in copied}, "default": taken.eq(0)}))
+            self.sync += If(self.peek_stage.re, got.eq(0)).Elif(take, got.eq(1))
+            for k, (s, w, st) in enumerate(states):
+                if st is not None:
+                    self.comb += st.hold.eq(self.peek_hold.storage & (self.peek_stage.storage == k))
+            engaged = Array(st.busy if st is not None else Constant(0, 1) for _, _, st in states)[stage]
+            direct = Array(Constant(int(st is not None), 1) for _, _, st in states)[stage]
+            known = stage < len(states)     # a stage number with no state: nothing read, never done
+            self.sync += self.peek_done.status.eq(known & Mux(direct, self.peek_hold.storage & ~engaged & ~self.peek_stage.re, got))
+            words = {k: self.peek_value.status.eq(
+                # past the state's words: 0 (an Array gives its last entry for an index beyond it)
+                Mux(self.peek_sel.storage < w, Array(s[32 * j:32 * (j + 1)] for j in range(w))[self.peek_sel.storage], 0)
+                if st is not None else
+                Array(taken[32 * j:32 * (j + 1)] for j in range(n))[self.peek_sel.storage])
+                for k, (s, w, st) in enumerate(states)}
+            self.sync += Case(stage, {**words, "default": self.peek_value.status.eq(0)})
 
         # a named state's memories (EHLS.TupleState): a word read by its address in the stage's memory space,
         # the stage chosen by peek_stage; mem_done 1 once the word is in mem_data
@@ -818,33 +1021,55 @@ class HWStream(LiteXModule):
         platform.toolchain.options["verilog_std"] = "sysv2017"
 
 
-def add_hls(soc, hw_dir, package_dirs=(), pin_pull=None):
+def add_hls(soc, hw_dir, package_dirs=(), pin_pull=None, device=None):
     """Adds the circuits of hw_dir (an application's build/hw) to soc as soc.hwstream, with
-    the blocks and peripherals of the block packages in package_dirs (their roots). pin_pull:
-    the device backend's pin constraints for a pull (e.g. gowin_litex.pin_pull)."""
-    soc.ehls_pin_pull = pin_pull
+    the blocks and peripherals of the block packages in package_dirs (their roots). device: the
+    device backend (e.g. gowin_litex): its pin_pull (the pin constraints for a pull) and
+    pad_constraints (a package's pads: drive, the bank's VCCIO, the differential termination);
+    pin_pull: the former alone (when no device is given)."""
+    soc.ehls_pin_pull = pin_pull if pin_pull is not None else getattr(device, "pin_pull", None)
+    soc.ehls_pad_constraints = getattr(device, "pad_constraints", None)
     for pkg in package_dirs:
         sys.path.insert(0, os.path.join(os.path.abspath(pkg), "gateware"))
     load = lambda name: json.load(open(os.path.join(hw_dir, name)))
     has = lambda name: os.path.exists(os.path.join(hw_dir, name))
     kernels, pipelines = load("kernels.json"), load("pipelines.json")
     packages = load("packages.json") if has("packages.json") else []
+    wirings = load("wirings.json") if has("wirings.json") else []
     if not kernels and not pipelines and not packages:
         raise SystemExit(f"nothing in {hw_dir} (mix ehls.compile)")
+    _PACKAGES.clear()
+    for p in packages:
+        if "circuits" in p:
+            _PACKAGES[p["gateware"]] = ehls_package.Package(p)
     # the application's options to its block packages (use EHLS, blocks: [{Pkg, opts}]),
     # before any of their blocks / peripherals is built
     for p in packages:
         mod = _provider(p["gateware"])
         if hasattr(mod, "configure"):
             mod.configure(p["options"] or {})
-        elif p["options"]:
+        elif p["options"] and "circuits" not in p:
+            # (a package written in elixir-hls used its options in Elixir, its endpoints/1)
             raise SystemExit(f"{p['gateware']}: takes no options ({p['options']})")
     # the packages' circuits that are no pipeline stage and no peripheral asked for by name
     # (first: a pipeline's stages may use them)
     for p in packages:
         mod = _provider(p["gateware"])
         if hasattr(mod, "add_to_soc"):
-            mod.add_to_soc(soc)
+            if p.get("level_outputs"):
+                mod.add_to_soc(soc, level_outputs=p["level_outputs"])
+            else:
+                mod.add_to_soc(soc)
+    providers = {p["gateware"]: _provider(p["gateware"]) for p in packages}
+    soc.ehls_level_taps = {}
+    soc.ehls_level_tap_domains = {}
+    soc.ehls_stream_holds = {}
+    for index, wiring in enumerate(wirings):
+        circuit = LevelWiring(soc, wiring, providers, hw_dir)
+        setattr(soc, f"level_wiring{index}", circuit)
+        soc.ehls_level_taps.update(circuit.taps)
+        soc.ehls_level_tap_domains.update(circuit.tap_domains)
+        soc.ehls_stream_holds.update(circuit.stream_holds)
     soc.hwstream = HWStream(soc.platform, soc, kernels, pipelines)
     if hasattr(soc.hwstream, "ev"):
         soc.irq.add("hwstream", use_loc_if_exists=True)

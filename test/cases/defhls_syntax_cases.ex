@@ -48,6 +48,44 @@ defmodule DefhlsSyntaxCases do
     classify(x &&& 0xFF) + 1
   end
 
+  # integer attributes are constants, as in Elixir; a bit reversal with a shift by 8 - j (two constants)
+  @low 16
+  @span 480
+
+  @squares [0, 1, 4, 9, 16, 25, 36, 49]
+  @off 2
+
+  # an attribute in a table's index
+  defhls square_off(x :: u3) :: u8 do
+    Enum.at(@squares, x + @off &&& 7) + Enum.at(@squares, @off)
+  end
+
+  defhls in_span(p :: u9) :: u1 do
+    r = Enum.reduce(0..8, 0, fn j, acc -> acc ||| (p >>> j &&& 1) <<< (8 - j) end)
+    if r >= @low and r < @low + @span, do: 1, else: 0
+  end
+
+  # shifts by the value's width or more (#70): 0, or a signed value's sign, as Elixir's >>>
+  defhls sh_var(p :: {u1, u3}) :: u2 do
+    {x, k} = p
+    x >>> k
+  end
+
+  defhls sh_var_signed(p :: {s4, u4}) :: s4 do
+    {x, k} = p
+    x >>> k
+  end
+
+  defhls sh_loop(x :: u1) :: u2 do
+    for k <- 2..4, reduce: 0 do
+      acc -> acc ||| x >>> k
+    end
+  end
+
+  defhls sh_const(x :: u8) :: u8, do: x + (1 >>> 4)
+  defhls shr_small(x :: u2) :: u8, do: x >>> 8
+  defhls sar_small(x :: s2) :: s8, do: x >>> 8
+
   # several clauses, with patterns and guards
   defhls classify(0 :: u8) :: u8 do
     200
@@ -73,13 +111,35 @@ defmodule DefhlsSyntaxCases do
     pair_sum({x &&& 0xFFFF, x >>> 16})
   end
 
-  # a step function with clauses: state and emit
+  # a step function with clauses: state and an output list
   defhls every_third(x :: u32, 2 :: u2) :: {[u32], u2} do
     {[x], 0}
   end
 
   defhls every_third(_x :: u32, n :: u2) :: {[u32], u2} do
     {[], n + 1}
+  end
+
+  # an output list of up to 4: branches of different lengths, [h | t], ++ after a list of a length known only in
+  # the circuit (its count selects where the second one's elements go)
+  defhls spread(x :: u16, n :: u8) :: {list(u16, 4), u8} do
+    k = x &&& 3
+    tail = if k == 3, do: [x + 2], else: []
+
+    ys =
+      cond do
+        k == 0 -> []
+        k == 1 -> [x]
+        true -> [x, x + 1 | tail]
+      end
+
+    {ys ++ if(x >>> 15 == 1, do: [n], else: []), n + 1}
+  end
+
+  # an output list of tuples: none or three
+  defhls halves(x :: u32, on :: u1) :: {list({u16, u16}, 3), u1} do
+    a = {x &&& 0xFFFF, x >>> 16}
+    if on == 1, do: {[a, {x >>> 16, x &&& 0xFFFF}, a], 0}, else: {[], 1}
   end
 
   # wider than a port: only inside. A 48-bit product of which the kernel keeps the high word

@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Generate an iverilog testbench for a stateful defhls kernel behind hls_state_adapter.v.
 
-usage: gen_stream_tb.py <top> <ns> <init words, comma separated hex> <vectors> <out_tb.sv> [emit] [sig]
+usage: gen_stream_tb.py <top> <ns> <init words, comma separated hex> <vectors> <out_tb.sv> [list] [sig]
+(list: the bound n of an output list, list(t, n), 0 for none)
 (sig: the kernel's .sig; with a memory space, its module <top>_space is wired to the kernel)
 
-Vectors: one line per stream element "<x hex> <y hex>" ("<x hex> -": no output, an emit
-kernel skipping; a tuple element is its values joined by ","), or "R" = restart the
+Vectors: one line per stream element "<x hex> <y hex>" (with an output list its elements joined by ";",
+"<x hex> -" for none; a tuple element is its values joined by ","), or "R" = restart the
 state before the next element (the testbench waits for all earlier outputs first), or
 "M <memory> <words hex, joined by ,>": the memory as the state holds it after the elements so
 far, read through the memory space's CPU port once their outputs are out. Input and output are stalled at random. Prints
@@ -14,7 +15,7 @@ far, read through the memory space's CPU port once their outputs are out. Input 
 import sys
 
 top, ns, init, vec_path, out = sys.argv[1:6]
-emit = int(sys.argv[6]) if len(sys.argv) > 6 else 0
+nl = int(sys.argv[6]) if len(sys.argv) > 6 else 0
 import json
 sig = json.load(open(sys.argv[7])) if len(sys.argv) > 7 else {}
 space = sig.get("space")
@@ -26,7 +27,9 @@ assert len(init) == ns
 
 xs, ys, marks, before = [], [], [], []      # before[i]: outputs expected before word i
 mchecks = []                                  # (elements before, outputs before, address, word, width)
-regions = {r["name"]: r for r in (space or {}).get("regions", [])}
+# a fixed-schedule kernel's memories are inside it, with the space's CPU read and restart ports (static_hw.py)
+smem = sig.get("static_mem")
+regions = {r["name"]: r for r in (space or smem or {}).get("regions", [])}
 restart_next = False
 for line in open(vec_path):
     f = line.split()
@@ -37,23 +40,26 @@ for line in open(vec_path):
         continue
     if f[0] == "M":
         r = regions.get(f[1]) or regions[f"hw__m_{f[1]}"]   # a tuple of the state: its memory, hw__m_<name>
-        mask = (1 << r["width"]) - 1
+        # the CPU reads a memory's words in 32 bits (the low bits of a wider one)
+        width = min(r["width"], 32)
+        mask = (1 << width) - 1
         for i, v in enumerate(f[2].split(",")):
-            mchecks.append((len(xs), len(ys), r["base"] + i, int(v, 16) & mask, r["width"]))
+            mchecks.append((len(xs), len(ys), r["base"] + i, int(v, 16) & mask, width))
         continue
     before.append(len(ys))
     xw = [int(v, 16) for v in f[0].split(",")]
     assert len(xw) == ni
     xs.append(sum(v << (W * i) for i, v in enumerate(xw)))
     if f[1] != "-":
-        yw = [int(v, 16) for v in f[1].split(",")]
-        ys.append(sum(v << (W * i) for i, v in enumerate(yw)))
+        for y in f[1].split(";"):
+            yw = [int(v, 16) for v in y.split(",")]
+            ys.append(sum(v << (W * i) for i, v in enumerate(yw)))
     marks.append(1 if restart_next else 0)
     restart_next = False
 n = len(xs)                    # elements
 ny = len(ys)
 nin = ni + ns                  # kernel data inputs
-no = emit + nyw + ns           # kernel data outputs
+no = (1 + nl * nyw if nl else nyw) + ns   # kernel data outputs: [the count, the places,] y, the state
 init_param = "".join(f"{w:0{W // 4}x}" for w in reversed(init))   # {s_NS, .., s_1}
 
 L = []
@@ -67,7 +73,7 @@ L.append(f"  wire [{nin * W - 1}:0] k_in_data;")
 L.append(f"  wire [{no * W - 1}:0] k_out_data;")
 L.append(f"  wire [{nin}:0] k_in_valid, k_in_ready;")
 L.append(f"  wire [{no}:0] k_out_valid, k_out_ready;")
-L.append(f"  hls_state_adapter #(.W({W}), .NS({ns}), .INIT({ns * W}'h{init_param}), .EMIT({emit}), .NI({ni}), .NY({nyw})) adapter (")
+L.append(f"  hls_state_adapter #(.W({W}), .NS({ns}), .INIT({ns * W}'h{init_param}), .L({nl}), .NI({ni}), .NY({nyw}), .STATIC({int(sig.get('schedule') == 'static')})) adapter (")
 L.append("    .clk(clk), .rst(rst), .restart(restart),")
 L.append("    .s_valid(s_valid), .s_ready(s_ready), .s_data(s_data),")
 L.append("    .m_valid(m_valid), .m_ready(m_ready), .m_data(m_data),")
@@ -104,6 +110,9 @@ if space:
     L.append(f"  {space['module']} space (")
     L.append(",\n".join(sp))
     L.append("  );")
+if smem:
+    L.append(f"  reg [{smem['aw']-1}:0] cpu_addr = 0; reg cpu_req = 0; wire [31:0] cpu_q; wire cpu_done;")
+    ports.append("    .restart(restart), .cpu_addr(cpu_addr), .cpu_req(cpu_req), .cpu_q(cpu_q), .cpu_done(cpu_done)")
 ports.append(f"    .out{no}_valid(k_out_valid[{no}]), .out{no}_ready(k_out_ready[{no}])")
 L.append(f"  {top} kernel (")
 L.append(",\n".join(ports))

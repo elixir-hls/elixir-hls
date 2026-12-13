@@ -2,7 +2,8 @@ defmodule EHLS.NIF do
   @moduledoc """
   A `defhls` function as a NIF: its C, built into the runtime and run on the CPU as machine code, outside the VM,
   instead of as a circuit or as Elixir in the VM (`cpu: :nif`; NIF: a Native Implemented Function, as Erlang calls a
-  function the VM calls but does not run itself). The C is checked on the host before it becomes one.
+  function the VM calls but does not run itself). The C is checked on the host before it becomes one. A whole module
+  of ordinary Elixir as a NIF: `EHLS.NIF.Module`.
 
   `EHLS.MLIR`'s output (`func` / `arith` / `cf` / `memref`) is written as C: every SSA value is a
   `uint64_t` holding its value cut to its width (zero-extended), so an `iN` of up to 64 bits needs no
@@ -10,7 +11,7 @@ defmodule EHLS.NIF do
   (each scalar in 1, 2, 4 or 8 bytes, little-endian, a tuple left to right), so a binary from
   the FPGA's CPU end is read in place, with nothing converted:
 
-      typedef struct { uint64_t s[..]; uint32_t mem[..]; } <kernel>_t;   // the state and the memory space
+      typedef struct { uint64_t s[..]; uint32_t mem[..]; } <kernel>_t;   // the state and the memory space (uint64_t words when a memory is wider)
       void   <kernel>_init(<kernel>_t *st);                              // the initial state
       size_t <kernel>_run(<kernel>_t *st, const uint8_t *in, size_t n,  // n elements in, bytes out
                           uint8_t *out, const uint64_t *levels);
@@ -34,20 +35,21 @@ defmodule EHLS.NIF do
     outs = flat_types(sig["ret"])
     state = Enum.map(sig["state"], &type!/1)
     levels = sig["args"]
-    emit? = sig["emit"] == true
-    {mem_arg, scalars} = Enum.split_with(f.args, fn {_, t} -> match?({:memref, _}, t) end)
+    # an output list of at most nl elements: the count, then nl places of the element's words
+    nl = sig["list"] || 0
+    {mem_arg, scalars} = Enum.split_with(f.args, fn {_, t} -> match?({:memref, _, _}, t) end)
 
     if length(scalars) != length(ins) + length(state) + length(levels),
       do: raise(ArgumentError, "#{k}: #{length(scalars)} scalar arguments, the signature says #{length(ins) + length(state) + length(levels)}")
 
-    nres = (if emit?, do: 1, else: 0) + length(outs) + length(state)
+    nres = if(nl > 0, do: 1 + nl * length(outs), else: length(outs)) + length(state)
     if length(f.results) != nres and not (state == [] and length(f.results) == length(outs)),
       do: raise(ArgumentError, "#{k}: #{length(f.results)} results, expected #{nres}")
 
     [
       header(k),
       step(k, f, mem_arg),
-      wrapper(k, sig, ins, outs, state, levels, emit?, mem_arg),
+      wrapper(k, sig, ins, outs, state, levels, nl, mem_arg),
       if(opts[:test], do: harness(k, ins, outs, levels), else: "")
     ]
     |> IO.iodata_to_binary()
@@ -90,10 +92,15 @@ defmodule EHLS.NIF do
     w
   end
 
+  # a memory space: its words and their width (32, or a memory's elements' when wider)
   defp mtype("memref<" <> rest) do
-    [size, _] = String.split(rest, "x")
-    {:memref, String.to_integer(size)}
+    [size, "i" <> w] = String.split(String.trim_trailing(rest, ">"), "x")
+    {:memref, String.to_integer(size), String.to_integer(w)}
   end
+
+  # the C type of a memory space's words
+  defp mem_ctype(w) when w > 32, do: "uint64_t"
+  defp mem_ctype(_w), do: "uint32_t"
 
   defp v("%" <> n), do: String.replace(n, ~r/\W/, "_")
 
@@ -118,7 +125,7 @@ defmodule EHLS.NIF do
   defp step(k, f, mem_arg) do
     params =
       Enum.map(f.args, fn
-        {n, {:memref, _}} -> "uint32_t *#{v(n)}"
+        {n, {:memref, _, w}} -> "#{mem_ctype(w)} *#{v(n)}"
         {n, _} -> "uint64_t #{v(n)}"
       end) ++ ["uint64_t *r"]
 
@@ -211,9 +218,10 @@ defmodule EHLS.NIF do
         [_, d, mem, i, size] = m
         "  #{v(d)} = #{v(mem)}[#{v(i)} & #{String.to_integer(size) - 1}];"
 
-      m = Regex.run(~r/^memref\.store (%\w+), (%\w+)\[(%\w+)\] : memref<(\d+)x\w+>$/, l) ->
-        [_, x, mem, i, size] = m
-        "  #{v(mem)}[#{v(i)} & #{String.to_integer(size) - 1}] = (uint32_t)#{v(x)};"
+      m = Regex.run(~r/^memref\.store (%\w+), (%\w+)\[(%\w+)\] : memref<(\d+)xi(\d+)>$/, l) ->
+        [_, x, mem, i, size, w] = m
+        w = String.to_integer(w)
+        "  #{v(mem)}[#{v(i)} & #{String.to_integer(size) - 1}] = (#{mem_ctype(w)})(#{v(x)} & #{hex(mask(w))});"
 
       m = Regex.run(~r/^cf\.br \^(\w+)(?:\((.*) : .*\))?$/, l) ->
         [_, label | vals] = m
@@ -250,11 +258,13 @@ defmodule EHLS.NIF do
 
   # ---- the batch function on the packed format
 
-  defp wrapper(k, sig, ins, outs, state, levels, emit?, mem_arg) do
-    mem_size = with [{_, {:memref, n}}] <- mem_arg, do: n, else: (_ -> 0)
+  defp wrapper(k, sig, ins, outs, state, levels, nl, mem_arg) do
+    mem_size = with [{_, {:memref, n, _}}] <- mem_arg, do: n, else: (_ -> 0)
+    mem_w = with [{_, {:memref, _, w}}] <- mem_arg, do: w, else: (_ -> 32)
     in_bytes = ins |> Enum.map(&EHLS.packed_size/1) |> Enum.sum()
     out_bytes = outs |> Enum.map(&EHLS.packed_size/1) |> Enum.sum()
-    e = if emit?, do: 1, else: 0
+    # the results: [the count, the places,] y, the next state
+    ny = if nl > 0, do: 1 + nl * length(outs), else: length(outs)
 
     init_state = for {w, i} <- Enum.with_index(sig["init"]), do: "  st->s[#{i}] = #{hex(w &&& 0xFFFFFFFF)};\n"
     roms = rom_init(sig["space"])
@@ -270,20 +280,27 @@ defmodule EHLS.NIF do
         Enum.map(0..(length(levels) - 1)//1, &"lv[#{&1}]") ++
         if(mem_size > 0, do: ["st->mem"], else: [])
 
-    writes =
+    writes = fn y ->
       outs
       |> Enum.with_index()
-      |> Enum.map_join("", fn {t, i} -> "      #{k}_wr(o, r[#{e + i}], #{EHLS.packed_size(t)}); o += #{EHLS.packed_size(t)};\n" end)
+      |> Enum.map_join("", fn {t, i} -> "      #{k}_wr(o, #{y}[#{i}], #{EHLS.packed_size(t)}); o += #{EHLS.packed_size(t)};\n" end)
+    end
 
-    next_state = Enum.map_join(0..(length(state) - 1)//1, "", &"    st->s[#{&1}] = r[#{e + length(outs) + &1}];\n")
-    body_write = if emit?, do: "    if (r[0]) {\n#{writes}    }\n", else: writes
+    next_state = Enum.map_join(0..(length(state) - 1)//1, "", &"    st->s[#{&1}] = r[#{ny + &1}];\n")
+
+    # a list: the first r[0] places
+    body_write =
+      if nl > 0,
+        do: "    for (uint64_t j = 0; j < r[0] && j < #{nl}; j++) {\n      const uint64_t *y = r + 1 + j * #{length(outs)};\n#{writes.("y")}    }\n",
+        else: writes.("r")
 
     """
     #define #{String.upcase(k)}_IN_BYTES #{in_bytes}
     #define #{String.upcase(k)}_OUT_BYTES #{out_bytes}
+    #define #{String.upcase(k)}_OUT_MAX #{max(nl, 1)}
     #define #{String.upcase(k)}_LEVELS #{length(levels)}
 
-    typedef struct { uint64_t s[#{max(length(state), 1)}]; uint32_t mem[#{max(mem_size, 1)}]; } #{k}_t;
+    typedef struct { uint64_t s[#{max(length(state), 1)}]; #{mem_ctype(mem_w)} mem[#{max(mem_size, 1)}]; } #{k}_t;
 
     static inline uint64_t #{k}_rd(const uint8_t *p, int n) {
       uint64_t x = 0;
@@ -300,14 +317,14 @@ defmodule EHLS.NIF do
     #{init_state}#{if mem_size > 0, do: "  for (int i = 0; i < #{mem_size}; i++) st->mem[i] = 0;\n", else: ""}#{roms}}
 
     /* n elements from `in` (#{in_bytes} bytes each) through the kernel; the bytes written to `out` are returned
-       (#{out_bytes} per element#{if emit?, do: ", fewer where the kernel skips", else: ""}); `lv`: the levels, as the circuit has them wired. */
+       (#{out_bytes} per element, #{if nl > 0, do: "up to #{nl} elements an input", else: "one an input"}); `lv`: the levels, as the circuit has them wired. */
     size_t #{k}_run(#{k}_t *st, const uint8_t *in, size_t n, uint8_t *out, const uint64_t *lv) {
       const uint8_t *p = in;
       uint8_t *o = out;
       (void)lv;
       (void)st;
       for (size_t i = 0; i < n; i++) {
-        uint64_t r[#{length(outs) + length(state) + e + 1}];
+        uint64_t r[#{ny + length(state) + 1}];
     #{reads}    #{k}_step(#{Enum.join(call_args, ", ")}, r);
     #{next_state}#{body_write}  }
       return (size_t)(o - out);
@@ -343,7 +360,7 @@ defmodule EHLS.NIF do
       long size = ftell(f);
       fseek(f, 0, SEEK_SET);
       uint8_t *in = malloc(size + 1);
-      uint8_t *out = malloc(size / #{n}_IN_BYTES * #{n}_OUT_BYTES + 16);
+      uint8_t *out = malloc(size / #{n}_IN_BYTES * #{n}_OUT_BYTES * #{n}_OUT_MAX + 16);
       if (fread(in, 1, size, f) != (size_t)size) return 2;
       fclose(f);
       size_t chunk = strtoul(argv[3], 0, 10), count = size / #{n}_IN_BYTES, got = 0;
@@ -399,7 +416,7 @@ defmodule EHLS.NIF do
         k = sig["kernel"]
         n = String.upcase(k)
 
-        "  { \"#{name(sig)}\", #{n}_IN_BYTES, #{n}_OUT_BYTES, #{n}_LEVELS, #{length(sig["state"])}, sizeof(#{k}_t), #{if sig["emit"], do: 1, else: 0}, #{k}_init_v, #{k}_run_v },\n"
+        "  { \"#{name(sig)}\", #{n}_IN_BYTES, #{n}_OUT_BYTES, #{n}_LEVELS, #{length(sig["state"])}, sizeof(#{k}_t), #{n}_OUT_MAX, #{k}_init_v, #{k}_run_v },\n"
       end
 
     wrappers =
@@ -410,6 +427,15 @@ defmodule EHLS.NIF do
           "static size_t #{k}_run_v(void *st, const uint8_t *in, size_t n, uint8_t *out, const uint64_t *lv) { return #{k}_run((#{k}_t *)st, in, n, out, lv); }\n"
       end
 
+    index = Map.new(Enum.with_index(sigs), fn {sig, i} -> {name(sig), i} end)
+
+    loops =
+      dir
+      |> Path.join("*.loop")
+      |> Path.wildcard()
+      |> Enum.map(&(&1 |> File.read!() |> JSON.decode!()))
+      |> Enum.sort_by(& &1["name"])
+
     c =
       IO.iodata_to_binary([
         "/* Generated by `mix ehls.compile --target cpu` (EHLS.NIF.registry/1). Do not edit. */\n",
@@ -419,18 +445,30 @@ defmodule EHLS.NIF do
         wrappers,
         "\nconst struct ehls_nif_kernel ehls_nif_kernels[] = {\n",
         rows,
-        "  { 0 }\n};\nconst int ehls_nif_count = #{length(sigs)};\n"
+        "  { 0 }\n};\nconst int ehls_nif_count = #{length(sigs)};\n",
+        loops_c(loops, index, sigs),
+        # the modules placed with use EHLS, on: :nif (EHLS.NIF.Module.Gen), else their tables empty; only with the
+        # AtomVM runtime (ehls_nif.c), whose terms they hold
+        "\n#ifdef EHLS_NIF_MODULE_H\n",
+        case File.read(Path.join(dir, "ehls_nif_module.c")) do
+          {:ok, c} -> c
+          _ -> EHLS.NIF.Module.C.empty()
+        end,
+        "#endif\n"
       ])
 
     kernels = for {sig, i} <- Enum.with_index(sigs), do: "kernel('#{name(sig)}') -> #{i};\n"
+    loop_rows = for {l, i} <- Enum.with_index(loops), do: "loop('#{l["name"]}') -> #{i};\n"
     layouts = for sig <- sigs, do: "layouts('#{name(sig)}') -> {#{inspect(layout(sig["arg"]))}, #{inspect(layout(sig["ret"]))}};\n"
 
     erl =
       IO.iodata_to_binary([
         "%% Generated by `mix ehls.compile --target cpu` (EHLS.NIF.registry/1): the numbers of the NIF kernels.\n",
-        "-module(hw_nif).\n-export([kernel/1, layouts/1]).\n\n",
+        "-module(hw_nif).\n-export([kernel/1, layouts/1, loop/1]).\n\n",
         kernels,
         "kernel(K) -> erlang:error({no_nif_kernel, K}).\n\n",
+        loop_rows,
+        "loop(L) -> erlang:error({no_nif_loop, L}).\n\n",
         layouts,
         "layouts(K) -> erlang:error({no_nif_kernel, K}).\n"
       ])
@@ -439,6 +477,99 @@ defmodule EHLS.NIF do
   end
 
   defp name(sig), do: sig["module"] <> "." <> sig["function"]
+
+  # what the C's tables hold (ehls_nif.h): the counts in their fields, and each variable's elements in one round within
+  # EHLS_LOOP_MAXE (16), from the kernels' output bounds (an output list's)
+  defp loop_bounds!(l, stage_list, index, sigs) do
+    bad = fn what -> raise ArgumentError, "the loop #{l["name"]} as C: #{what}" end
+    if length(l["vars"]) > 32, do: bad.("#{length(l["vars"])} streams, at most 32")
+    if length(l["ops"]) > 255, do: bad.("#{length(l["ops"])} operations, at most 255")
+    if length(stage_list) > 64, do: bad.("#{length(stage_list)} stages, at most 64")
+    if length(l["regs"]) > 64, do: bad.("#{length(l["regs"])} registers, at most 64")
+    if length(l["poll_fields"]) > 255, do: bad.("a poll of #{length(l["poll_fields"])} fields, at most 255")
+    if Enum.any?(l["vars"], &(&1 == 0)), do: bad.("a stream of empty elements ({}), which the C cannot count")
+    if Enum.any?(l["vars"], &(&1 > 65535)), do: bad.("an element of more than 65535 bytes")
+    sig_of = Map.new(sigs, fn sig -> {name(sig), sig} end)
+
+    bounds =
+      Enum.reduce(l["ops"], %{l["arg"] => 1, l["poll"] => 1}, fn
+        %{"op" => "stages", "in" => a, "out" => o, "kernels" => ks}, b ->
+          n = Enum.reduce(ks, Map.get(b, a, 0), fn k, n -> n * ((sig_of[k["kernel"]] || %{})["list"] || 1) end)
+          Map.put(b, o, n)
+
+        %{"op" => "merge", "ins" => ins, "out" => o}, b ->
+          Map.put(b, o, Enum.sum(Enum.map(ins, &Map.get(b, &1, 0))))
+
+        _, b ->
+          b
+      end)
+
+    for {v, n} <- bounds, n > 16, do: bad.("a stream of up to #{n} elements in one round (variable #{v}), at most 16")
+    _ = index
+    :ok
+  end
+
+  # the loop instances' descriptions (struct ehls_nif_loop of ehls_nif.h), each from its .loop
+  defp loops_c(loops, index, sigs) do
+    defs =
+      for {l, i} <- Enum.with_index(loops) do
+        p = "ehls_loop#{i}"
+        stage_list = for %{"op" => "stages", "kernels" => ks} <- l["ops"], k <- ks, do: k
+        merge_ins = for %{"op" => "merge", "ins" => ins} <- l["ops"], v <- ins, do: v
+        sink_fields = for %{"op" => "sink", "fields" => fs} <- l["ops"], f <- fs, do: f
+
+        {ops, _} =
+          Enum.map_reduce(l["ops"], {0, 0, 0}, fn
+            %{"op" => "stages", "in" => a, "out" => o, "kernels" => ks}, {st, mi, sf} ->
+              {"{EHLS_LOOP_STAGES, #{a}, #{o}, #{st}, #{length(ks)}}", {st + length(ks), mi, sf}}
+
+            %{"op" => "merge", "ins" => ins, "out" => o}, {st, mi, sf} ->
+              {"{EHLS_LOOP_MERGE, 0, #{o}, #{mi}, #{length(ins)}}", {st, mi + length(ins), sf}}
+
+            %{"op" => "sink", "var" => v, "fields" => fs}, {st, mi, sf} ->
+              {"{EHLS_LOOP_SINK, #{v}, 0, #{sf}, #{length(fs)}}", {st, mi, sf + length(fs)}}
+          end)
+
+        words =
+          for {k, j} <- Enum.with_index(stage_list), k["words"] not in [nil, []] do
+            "static const uint64_t #{p}_w#{j}[] = {#{Enum.map_join(k["words"], ", ", &"#{&1}ULL")}};\n"
+          end
+
+        stages =
+          for {k, j} <- Enum.with_index(stage_list) do
+            ki = Map.get(index, k["kernel"]) || raise ArgumentError, "the loop #{l["name"]}: no kernel #{k["kernel"]} written"
+            ws = k["words"] || []
+            "{#{ki}, #{length(ws)}, #{if ws == [], do: "NULL", else: "#{p}_w#{j}"}}"
+          end
+
+        field = fn f -> "{#{f["off"]}, #{f["bytes"]}, #{f["width"]}, #{f["reg"]}, #{f["sbits"] || 0}}" end
+        loop_bounds!(l, stage_list, index, sigs)
+        arr = fn items -> if items == [], do: "{0}", else: "{" <> Enum.join(items, ", ") <> "}" end
+
+        [
+          words,
+          "static const uint16_t #{p}_vars[] = #{arr.(Enum.map(l["vars"], &to_string/1))};\n",
+          "static const struct ehls_loop_field #{p}_poll[] = #{arr.(Enum.map(l["poll_fields"], field))};\n",
+          "static const struct ehls_loop_stage #{p}_stages[] = #{arr.(stages)};\n",
+          "static const uint8_t #{p}_ins[] = #{arr.(Enum.map(merge_ins, &to_string/1))};\n",
+          "static const struct ehls_loop_field #{p}_sink[] = #{arr.(Enum.map(sink_fields, field))};\n",
+          "static const struct ehls_loop_op #{p}_ops[] = #{arr.(ops)};\n"
+        ]
+      end
+
+    rows =
+      for {l, i} <- Enum.with_index(loops) do
+        p = "ehls_loop#{i}"
+        nstages = length(for %{"op" => "stages", "kernels" => ks} <- l["ops"], _ <- ks, do: 1)
+
+        "  { \"#{l["name"]}\", #{length(l["vars"])}, #{p}_vars, #{l["arg"]}, #{l["poll"]}, #{l["value"]}, " <>
+          "#{length(l["poll_fields"])}, #{p}_poll, #{length(l["ops"])}, #{p}_ops, #{nstages}, #{p}_stages, #{p}_ins, " <>
+          "#{p}_sink, #{length(l["regs"])} },\n"
+      end
+
+    ["\n", defs, "\nconst struct ehls_nif_loop ehls_nif_loops[] = {\n", rows, "  { 0 }\n};\n",
+     "const int ehls_nif_loop_count = #{length(loops)};\n"]
+  end
 
   # ---- the check
 
@@ -503,8 +634,7 @@ defmodule EHLS.NIF do
             if stateful? do
               Enum.reduce(part, {apply(mod, fun, [:zero]), []}, fn x, {st, acc} ->
                 case apply(mod, fun, [x, st | levels]) do
-                  {[], st} -> {st, acc}
-                  {[y], st} -> {st, [EHLS.pack([y], out_layout) | acc]}
+                  {ys, st} when is_list(ys) -> {st, [EHLS.pack(ys, out_layout) | acc]}
                   {y, st} -> {st, [EHLS.pack([y], out_layout) | acc]}
                 end
               end)

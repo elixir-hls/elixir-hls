@@ -21,10 +21,14 @@ Elixir HLS では、元になる言語が Elixir です。`defhls` で定義し�
 
 ## 現状
 
-Elixir HLS 0.1.0 は最初のリリースで、まだ初期の段階です。整数の関数（状態、表、メモリ、回数の決まったループを含む）と、それらをストリーム、
-レベル、イベントでつなぐインスタンスを合成し、FPGA でも CPU でも動かせます。最初のターゲットは Sipeed Tang Primer 25K と
+Elixir HLS 0.2.0 は、まだ初期の段階のリリースです。整数の関数（状態、表、メモリ、回数の決まったループを含む）と、それらをストリーム、
+レベル、イベントでつなぐインスタンスを合成し、FPGA でも CPU でも動かせます。FPGA の中では、回路どうしを直接配線し、
+独自のクロックで動かし、ピンにつなぐこともできます。CPU の上では、インスタンスや `GenServer` のモジュール全体を、
+その Elixir から生成した C として動かせます。FPGA に置いたインスタンスや、CPU を除いた設計全体を Verilog として書き出し、
+ほかのツールの流れに渡すこともできます。最初のターゲットは Sipeed Tang Primer 25K と
 AtomVM で、動く例は FM ラジオ（[atomvm-fm-radio](https://github.com/elixir-hls/atomvm-fm-radio)）です。復調のすべてが
 FPGA で動きます。まだないものは、割り算、浮動小数点数、再帰、Elixir のストリームのうち全体がそろう必要があるもの、などです。
+リリースごとの変更は [CHANGELOG](CHANGELOG.md)（英語）にあります。
 
 ## 例
 
@@ -139,6 +143,18 @@ Elixir の書き方と並べます。✗ は書けないものです。詳しく
   `mix ehls.sim` は、各回路を元の関数と照合します。
 - **GenServer としてのインスタンス:** `EHLS.Server` で包むと、インスタンスを GenServer と同じに扱えます（監視ツリーに入り、
   アプリケーションと一緒に起動し、呼び出しは順番を待つ）。`GenServer` との違いは `EHLS.Server` を参照。
+- **Elixir を CPU の上で C として:** ふつうの Elixir のモジュール（`GenServer` と、そこから呼ぶ関数）に `use EHLS, on: :nif`
+  と書くと、その Elixir から書いた C として動きます。定義は Elixir のままで、`mix test` では Elixir として動きます。CPU に置いた
+  インスタンスにも `on: :nif` を指定できます。詳しくは `EHLS.NIF.Module` を参照。
+- **ほかのツールの流れに Verilog で:** `mix ehls.verilog --instance NAME` は、FPGA に置いたインスタンス 1 つを単体の Verilog
+  モジュールとして書き出します。`mix ehls.verilog --soc` は、設計全体を CPU を除いたボードの SoC として書き出し、
+  テストベンチから CPU の代わりに動かせるようにします。
+
+## FPGA 内の配線
+
+`input` と `output` で GPIO や仮想パネルを FPGA 内で直接つなげます。クロック同期の `transform` は各エッジで状態を更新し、ストリームは `valid/ready` で要素を運びます。値、クロック同期信号、FPGA 内イベント、ストリームの間で接続種別を変えるときは `to_value`、`to_clocked`、`to_event`、`to_stream` で明示します。別クロックには `cdc` を使います。
+
+[接続の比較](docs/concepts.ja.md#fpga-connections) · [ストリームから GPIO までの例](docs/concepts.ja.md#stream-acceptance) · [外部クロックの配線と制約](docs/concepts.ja.md#cdc-board) · [SPI の実例](https://github.com/elixir-hls/elixir-hls/blob/main/examples/clocked_spi.ex)
 
 ## 必要なもの
 
@@ -199,13 +215,17 @@ InstanceDemo.demo(:out, 4)                    # 4 つの値を受け取る
 - [はじめに](docs/getting_started.ja.md): 関数を書いてから、ボードの回路で動かすまで
 - リファレンス（英語。HexDocs のモジュールの説明）: `EHLS.defhls/2`（型と式、状態、メモリ、レベル、ループ、
   ストリーム関数）、`EHLS.Pipeline`（インスタンス、レベル・イベント・ストリーム、CPU からの呼び出し）、`EHLS.Stream`（インスタンスがつなぐ関数。`Stream` と同じ名前）、`EHLS.Agent`（複数の行で 1 つの状態）、`EHLS.PubSub`（トピック: イベント）、`EHLS.GPIO`（ピン）、
-  `EHLS.Server`（GenServer としてのインスタンス）、`EHLS.Backend`（バックエンドの選び方、ターゲットに渡すファイル）
-- [Elixir HLS の考え方](docs/concepts.ja.md): `defhls` と `definstance`、値、ハードウェアにできる書き方、ストリーム（合流、分岐、
-  インスタンスの中のインスタンス）、CPU とのやり取り、読むまでの動作
+  `EHLS.Server`（GenServer としてのインスタンス）、`EHLS.NIF.Module`（CPU の上で C として動くモジュール）、
+  `EHLS.Blocks`（ブロックのパッケージ。その回路、ピン、メモリ）、`EHLS.Backend`（バックエンドの選び方、ターゲットに渡すファイル）、
+  Mix タスク（`mix ehls.compile`、`mix ehls.verilog`、`mix ehls.build` など）
+- [Elixir HLS の考え方](docs/concepts.ja.md): `defhls` と `definstance`、値、ハードウェアにできる書き方（FPGA 内の配線、
+  クロックドメイン、パッケージの回路とピン）、ストリーム（合流、分岐、インスタンスの中のインスタンス）、CPU とのやり取り、
+  イベント、FPGA か CPU か（Elixir か C か）、読むまでの動作
 - [用語集](docs/glossary.md)
 - このリポジトリのテスト: `mix test`（MLIR と回路の説明の生成、CPU での計算）、`EHLS_TEST_CIRCT=1 mix test`（すべての例を CIRCT と iverilog にも通す。数分かかります）
 - [構想](docs/vision.ja.md): なぜ作るのか、層の構成、予定
 - [設計](docs/design.ja.md): Elixir の関数が回路になるまでの内部の流れ
+- [CHANGELOG](CHANGELOG.md)（英語）: リリースごとに加わったもの
 
 `mix docs` で、これらの資料とモジュールのドキュメント（上のモジュール、バックエンド、mix タスク）を
 HexDocs と同じ HTML として `doc/` に作ります。

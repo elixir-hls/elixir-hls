@@ -91,6 +91,45 @@ defmodule DefhlsMemCases do
     x |> transform({0, Tuple.duplicate(0, 8)}, &fir4/2)
   end
 
+  # every other sample: it and the one four before (an output list of up to two, with a memory)
+  defhls pairs4(x :: s16, {pos, hist} :: {u8, tuple(s16, 8)}) :: {list(s16, 2), {u8, tuple(s16, 8)}} do
+    ys = if (pos &&& 1) == 1, do: [x, elem(hist, (pos - 4) &&& 7)], else: []
+    {ys, {pos + 1, put_elem(hist, pos &&& 7, x)}}
+  end
+
+  definstance pairs4_m(x) do
+    x |> transform({0, Tuple.duplicate(0, 8)}, &pairs4/2, memory: [:hist])
+  end
+
+  # a level into a function with a memory: the sample and the one `back` before, every other sample
+  defhls pairs_back(x :: s16, {pos, hist} :: {u8, tuple(s16, 8)}, back :: u3) :: {list(s16, 2), {u8, tuple(s16, 8)}} do
+    ys = if (pos &&& 1) == 1, do: [x, elem(hist, (pos - back) &&& 7)], else: []
+    {ys, {pos + 1, put_elem(hist, pos &&& 7, x)}}
+  end
+
+  definstance back_hw(b :: u3), initial: 5 do
+    b
+  end
+
+  definstance pairs_back_l(x) do
+    x |> transform({0, Tuple.duplicate(0, 8)}, &pairs_back(&1, &2, back_hw(:value)), memory: [:hist])
+  end
+
+  definstance pairs_back_c(x) do
+    x |> transform({0, Tuple.duplicate(0, 8)}, &pairs_back(&1, &2, 3), memory: [:hist])
+  end
+
+  # a memory of 36-bit words: two 18-bit values side by side, one block RAM word for both (#116)
+  defhls pair_delay(x :: {s18, s18}, {pos, h} :: {u3, tuple(u36, 8)}) :: {{s18, s18}, {u3, tuple(u36, 8)}} do
+    {a, b} = x
+    w = elem(h, pos)
+    {{signed(w &&& 0x3FFFF, 18), signed(w >>> 18, 18)}, {pos + 1, put_elem(h, pos, (a &&& 0x3FFFF) ||| (b &&& 0x3FFFF) <<< 18)}}
+  end
+
+  definstance pair_delay_m(x) do
+    x |> transform({0, Tuple.duplicate(0, 8)}, &pair_delay/2, memory: [:h])
+  end
+
   definstance dec3_m(x) do
     x |> transform({0, 0, Tuple.duplicate(0, 16)}, &dec3/2, memory: [:hist])
   end
