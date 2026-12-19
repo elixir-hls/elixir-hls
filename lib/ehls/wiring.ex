@@ -1444,7 +1444,7 @@ defmodule EHLS.Wiring do
   # a domain without a reset has no reset to give the other side, nor to take from it
   defp same_resets!(origin, target, ctx) do
     if resets?(origin, ctx) != resets?(target, ctx),
-      do: error(ctx, "cdc #{inspect(origin)} -> #{inspect(target)}: a queue (mode: :snapshot or :fifo) needs both domains with a reset or both without")
+      do: error(ctx, "cdc #{inspect(origin)} -> #{inspect(target)}: a crossing (mode: :snapshot or :fifo) needs both domains with a reset or both without")
   end
 
   # reset: true asks for a reset the domain does not have
@@ -1474,7 +1474,8 @@ defmodule EHLS.Wiring do
       {[mode: :snapshot], {kind, _}} when kind != :event ->
         unless node[:clock], do: error(ctx, "cdc snapshot requires a clocked source")
         same_resets!(origin, target, ctx)
-        add(ctx, %{op: :cdc_queue, source: ref, domain: target, from: origin, depth: 4,
+        # (a handshake, the latest whole word: no queue)
+        add(ctx, %{op: :cdc_snapshot, source: ref, domain: target, from: origin,
                    reset: resets?(target, ctx), clock: target, synchronous: true}, type)
 
       {opts, {:event, payload}} when is_list(opts) ->

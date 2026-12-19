@@ -233,16 +233,18 @@ class LevelWiring(LiteXModule):
                         observed = ready
                     sync += settled.eq(Cat(observed, settled[:-1]))
                     observed = settled[-1]
-                elif op == "cdc_queue":
+                elif op in ("cdc_queue", "cdc_snapshot"):
+                    # cdc_queue: an event FIFO (mode: :fifo); cdc_snapshot: the latest whole word (mode: :snapshot),
+                    # by a handshake, with no queue
                     origin = domains[node["from"]]
                     write_side, read_side = origin, domain_name
                     if node.get("reset"):
-                        # the queue's own domains on the two clocks, both reset when either domain is, so that the
+                        # the crossing's own domains on the two clocks, both reset when either domain is, so that the
                         # domains may reset apart. A side's reset (raw) is asserted at once and released on its clock
-                        # two edges after both domains are out of theirs; its pointer is cleared on those edges. A
-                        # side's queue domain is out of reset once its own and the other side's raw resets are: a
-                        # side whose clock is stopped clears its pointer only when it is back, and until then the
-                        # other side neither reads its old pointer nor writes against it
+                        # two edges after both domains are out of theirs; its pointer (or toggle) is cleared on those
+                        # edges. A side's own domain is out of reset once its own and the other side's raw resets are:
+                        # a side whose clock is stopped clears its state only when it is back, and until then the
+                        # other side neither reads its old state nor writes against it
                         self._queues += 1
                         either = ResetSignal(origin) | ResetSignal(domain_name)
                         sides = {}
@@ -260,34 +262,57 @@ class LevelWiring(LiteXModule):
                             self.specials += MultiReg(sides[other][0].rst, other_in_reset, raw.name, reset=1)
                             self.comb += queue.rst.eq(raw.rst | other_in_reset)
                         write_side, read_side = sides["write"][1].name, sides["read"][1].name
-                    fifo = ClockDomainsRenamer({"write": write_side, "read": read_side})(
-                        AsyncFIFO(node["width"], node["depth"])
-                    )
-                    self.submodules += fifo
-                    # (the FIFO's pointer synchronizers keep their state through a reset: with the queue's own reset
-                    # they are refilled while a side waits for the other's raw reset to fall (two stages, as theirs),
-                    # with pointers cleared before it fell; without a reset, after power-on, the reader waits until
-                    # they hold its pointers)
+                    # (the synchronizers keep their state through a reset: with the crossing's own reset they are
+                    # refilled while a side waits for the other's raw reset to fall (two stages, as theirs), with
+                    # pointers and toggles cleared before it fell; without a reset, after power-on, the reader waits
+                    # until they hold the other side's state)
                     readable = Signal()
                     settled = 1
                     if not node.get("reset"):
                         settling = Signal(3, reset=0b111)
                         sync += settling.eq(settling >> 1)
                         settled = settling == 0
-                    self.comb += [
-                        readable.eq(fifo.readable & settled & ~ResetSignal(read_side, allow_reset_less=True)),
-                        fifo.din.eq(source),
-                        fifo.we.eq(observed & ~ResetSignal(write_side, allow_reset_less=True)),
-                        fifo.re.eq(readable),
-                    ]
                     value = Signal(node["width"])
-                    if node.get("event"):
-                        occurs = Signal()
-                        self._register(domain_name, occurs, readable)
-                        self._register(domain_name, value, fifo.dout, readable)
-                        observed = occurs
+                    if op == "cdc_snapshot":
+                        # The write side takes the source into `hold` and flips `request` when the read side has
+                        # answered the previous word (its `answer` seen equal to `request`); the read side, seeing the
+                        # request differ from its answer two of its clocks later, takes `hold` (still, the write side
+                        # waits for the answer) and flips `answer`, seen by the write side two of its clocks later.
+                        # One word per round trip; a source word in between is skipped
+                        hold = Signal(node["width"])
+                        request, answer = Signal(), Signal()
+                        request_seen, answer_seen = Signal(), Signal()
+                        self.specials += MultiReg(request, request_seen, read_side)
+                        self.specials += MultiReg(answer, answer_seen, write_side)
+                        take = Signal()
+                        self.comb += [
+                            take.eq((request == answer_seen) & observed
+                                    & ~ResetSignal(write_side, allow_reset_less=True)),
+                            readable.eq((request_seen != answer) & settled
+                                        & ~ResetSignal(read_side, allow_reset_less=True)),
+                        ]
+                        write_sync, read_sync = getattr(self.sync, write_side), getattr(self.sync, read_side)
+                        write_sync += If(take, hold.eq(source), request.eq(~request))
+                        read_sync += If(readable, answer.eq(~answer))
+                        observed = self._capture(domain_name, readable, (value, hold))
                     else:
-                        observed = self._capture(domain_name, readable, (value, fifo.dout))
+                        fifo = ClockDomainsRenamer({"write": write_side, "read": read_side})(
+                            AsyncFIFO(node["width"], node["depth"])
+                        )
+                        self.submodules += fifo
+                        self.comb += [
+                            readable.eq(fifo.readable & settled & ~ResetSignal(read_side, allow_reset_less=True)),
+                            fifo.din.eq(source),
+                            fifo.we.eq(observed & ~ResetSignal(write_side, allow_reset_less=True)),
+                            fifo.re.eq(readable),
+                        ]
+                        if node.get("event"):
+                            occurs = Signal()
+                            self._register(domain_name, occurs, readable)
+                            self._register(domain_name, value, fifo.dout, readable)
+                            observed = occurs
+                        else:
+                            observed = self._capture(domain_name, readable, (value, fifo.dout))
                 else:
                     # reset: false, a register outside the domain's reset (initial at power-on only)
                     value = Signal(node["width"], reset=node["initial"],

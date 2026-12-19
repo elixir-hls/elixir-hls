@@ -88,10 +88,13 @@ defmodule EHLS.CdcCommandTest do
     assert {0x02000007, {2, 0x02000007}} = circuits.engine({1, {1, 7}}, {1, 0x01000007})
     [wiring] = Path.wildcard(Path.join(out, "*_control.wiring"))
     nodes = JSON.decode!(File.read!(wiring))["nodes"]
-    queues = for %{"op" => "cdc_queue"} = q <- nodes, do: {q["from"], q["domain"], Map.get(q, "event", false)}
+    crossings =
+      for %{"op" => op} = q <- nodes, op in ["cdc_queue", "cdc_snapshot"], do: {op, q["from"], q["domain"]}
 
-    assert Enum.sort(queues) ==
-             Enum.sort([{"sys", "ulpi", false}, {"ulpi", "sys", false}, {"sys", "ulpi", true}, {"ulpi", "sys", true}])
+    assert Enum.sort(crossings) ==
+             Enum.sort([{"cdc_snapshot", "sys", "ulpi"}, {"cdc_snapshot", "ulpi", "sys"},
+                        {"cdc_queue", "sys", "ulpi"}, {"cdc_queue", "ulpi", "sys"}])
+    assert Enum.all?(nodes, &(&1["op"] != "cdc_queue" or &1["event"] == true))
 
     assert Enum.any?(nodes, &match?(%{"op" => "cdc_bit", "domain" => "sys"}, &1))
     # the command event carries the pulse and the whole register: 33 bits

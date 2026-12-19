@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.1 (2026-12-19)
+
+- `cdc(..., mode: :snapshot)` is a req/ack handshake on a held word instead of a 4-deep asynchronous FIFO:
+  about a third of the registers, no read multiplexers; one word per round trip (#243).
+
 ## 0.2.0 (2026-12-13)
 
 ### Changed behaviour

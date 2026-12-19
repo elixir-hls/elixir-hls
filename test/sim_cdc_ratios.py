@@ -49,7 +49,7 @@ def crossings(source, origin, target, base):
     """Nodes from `base` on: the word's snapshot, its changes as events through a FIFO, the bit."""
     word, bit = source, source + 1
     return [
-        {"op": "cdc_queue", "source": word, "from": origin, "domain": target, "depth": 4, "width": 32, "reset": True},
+        {"op": "cdc_snapshot", "source": word, "from": origin, "domain": target, "width": 32, "reset": True},
         {"op": "to_event", "source": word, "domain": origin, "width": 32, "edge": "change"},
         {"op": "cdc_queue", "source": base + 1, "from": origin, "domain": target, "depth": 8, "width": 32,
          "event": True, "reset": True},

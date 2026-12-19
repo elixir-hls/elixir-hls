@@ -42,7 +42,7 @@ description = {
         input_node("data", 2),
         input_node("bit_input", 1),
         {"op": "cdc_bit", "source": 1, "domain": "sys", "width": 1},
-        {"op": "cdc_queue", "source": 0, "from": "aux", "domain": "sys", "depth": 4, "width": 2, "reset": True},
+        {"op": "cdc_snapshot", "source": 0, "from": "aux", "domain": "sys", "width": 2, "reset": True},
         {"op": "to_event", "source": 0, "domain": "aux", "width": 2, "edge": "change"},
         {"op": "cdc_queue", "source": 4, "from": "aux", "domain": "sys",
          "depth": 4, "width": 2, "event": True, "reset": True},

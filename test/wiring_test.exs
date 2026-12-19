@@ -903,7 +903,7 @@ defmodule EHLS.WiringTest do
     refute Map.has_key?(inside, "reset")
   end
 
-  test "a queue between domains with a reset has its own reset, from either domain (reset: true)", %{dir: dir} do
+  test "a snapshot between domains with a reset has its own reset, from either domain (reset: true)", %{dir: dir} do
     fixture("""
     definstance circuit, on: :fpga do
       clock_domain(:aux, clock: :clk, reset: :reset)
@@ -913,7 +913,7 @@ defmodule EHLS.WiringTest do
 
     assert [wiring] = Path.wildcard(Path.join(dir, "*.wiring"))
     assert [%{"reset" => true, "from" => "aux", "domain" => "sys"}] =
-             Enum.filter(JSON.decode!(File.read!(wiring))["nodes"], &(&1["op"] == "cdc_queue"))
+             Enum.filter(JSON.decode!(File.read!(wiring))["nodes"], &(&1["op"] == "cdc_snapshot"))
   end
 
   test "reports tuples across domains, endpoint lists of other widths and unknown transform outputs" do
@@ -1022,7 +1022,7 @@ defmodule EHLS.WiringTest do
     assert %{"aux" => %{"clock" => %{"name" => "clk"}, "reset" => %{"name" => "reset"}}} =
              circuit["domains"]
     assert Enum.any?(circuit["nodes"], &match?(%{"op" => "cdc_bit", "domain" => "sys"}, &1))
-    assert Enum.any?(circuit["nodes"], &match?(%{"op" => "cdc_queue", "from" => "aux", "width" => 2}, &1))
+    assert Enum.any?(circuit["nodes"], &match?(%{"op" => "cdc_snapshot", "from" => "aux", "width" => 2}, &1))
     assert Enum.any?(circuit["nodes"], &match?(%{"op" => "cdc_queue", "event" => true}, &1))
     assert %{"op" => "clock_event", "initial" => 1} = List.last(circuit["nodes"])
     assert {_, 0} = manifest(dir)
