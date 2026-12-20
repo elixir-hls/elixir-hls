@@ -933,46 +933,21 @@ static const struct Nif hwstream_reg_read_nif = { .base.type = NIFFunctionType, 
 static const struct Nif hwstream_reg_write_nif = { .base.type = NIFFunctionType, .nif_ptr = nif_hwstream_reg_write };
 #endif
 
-/* the registers and the time of a loop instance's C (ehls_nif.c, hwnif:loop/5) */
-static uint32_t loop_read(uint32_t r)
-{
-#if EHLS_REGS_COUNT > 0
-    return sys_read32(ehls_regs[r]);
-#else
-    UNUSED(r);
-    return 0;
-#endif
-}
-
-static void loop_write(uint32_t r, uint32_t v)
-{
-#if EHLS_REGS_COUNT > 0
-    sys_write32(v, ehls_regs[r]);
-#else
-    UNUSED(r);
-    UNUSED(v);
-#endif
-}
-
-static uint32_t loop_now_ms(void)
-{
-    return k_uptime_get_32();
-}
-
-static uint32_t loop_cycles(void)
+/* the cycle counter the C of the modules placed with use EHLS, on: :nif counts its slices with (ehls_nif_module.h) */
+static uint32_t platform_cycles(void)
 {
     return k_cycle_get_32();
 }
 
-static struct ehls_loop_io loop_io = { loop_read, loop_write, loop_now_ms, loop_cycles, 0, EHLS_REGS_COUNT };
+static struct ehls_platform_clock platform_clock = { platform_cycles, 0 };
 
-const struct ehls_loop_io *ehls_loop_platform_io(void)
+const struct ehls_platform_clock *ehls_platform_clock(void)
 {
-    if (loop_io.cycles_per_us == 0) {
+    if (platform_clock.cycles_per_us == 0) {
         uint32_t c = sys_clock_hw_cycles_per_sec() / 1000000;
-        loop_io.cycles_per_us = c ? c : 1;
+        platform_clock.cycles_per_us = c ? c : 1;
     }
-    return &loop_io;
+    return &platform_clock;
 }
 
 #if EHLS_MEMS_COUNT > 0

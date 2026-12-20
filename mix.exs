@@ -1,7 +1,7 @@
 defmodule ElixirHLS.MixProject do
   use Mix.Project
 
-  @version "0.2.1"
+  @version "0.3.0"
   @source_url "https://github.com/elixir-hls/elixir-hls"
 
   def project do
@@ -63,7 +63,7 @@ defmodule ElixirHLS.MixProject do
       ],
       groups_for_modules: [
         "Writing circuits": [EHLS, EHLS.Pipeline, EHLS.Stream, EHLS.Agent, EHLS.PubSub, EHLS.GPIO, EHLS.Server, EHLS.Data],
-        "On the CPU": [EHLS.NIF.Module, EHLS.CpuLoop, EHLS.Memory],
+        "On the CPU": [EHLS.NIF.Module, EHLS.Memory],
         Blocks: [EHLS.Blocks, EHLS.Blocks.Own, EHLS.SoC.LiteX.Blocks],
         "Building for a board": [EHLS.Target, EHLS.Project, EHLS.Machine, EHLS.Build, EHLS.Flash],
         Backends: [

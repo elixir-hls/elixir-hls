@@ -115,6 +115,23 @@ defmodule EHLS.StateWidthTest do
     assert log(node) =~ "field 1: u16 -> 7 bits (values 0..100"
   end
 
+  test "a shift left by a value narrows by its range, the amount's interval and the value's (#257)", %{dir: dir} do
+    node =
+      transform(dir, """
+      defhls step(command :: u8, {count, acc} :: {u8, u32}) :: {u8, {u8, u32}} do
+        count1 = if count == 5, do: 0, else: count + 1
+        {acc &&& 0xFF, {count1, (command &&& 7) <<< (count &&& 7)}}
+      end
+
+      definstance shifter, on: :fpga do
+        input(:command) |> to_clocked(:sys) |> transform({0, 0}, &step/2) |> output(:pins)
+      end
+      """, pins: 8)
+
+    assert node["state_fields"] == [3, 8]
+    assert log(node) =~ "field 1: u32 -> 8 bits (values 0..224"
+  end
+
   test "an address whose outputs read only low bits keeps those; one that is compared keeps all", %{dir: dir} do
     step = fn compare ->
       """

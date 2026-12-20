@@ -362,6 +362,8 @@ defmodule EHLS.Wiring do
       ready_reads: [],
       pending: [],
       domains: %{},
+      # a declared domain's clock endpoint (for cdc mode: :related: the package's related clocks)
+      domain_clocks: %{},
       vars: %{},
       used: MapSet.new(),
       name: name
@@ -1407,7 +1409,9 @@ defmodule EHLS.Wiring do
            true <- timing_clock(reset, ctx) != Map.take(clock_port, [:provider, :name]),
            do: error(ctx, "#{inspect(reset)} has timing against #{inspect(timed)}: it resets a clock_domain of #{inspect(timed)} only")
 
-      put_in(ctx.domains[name], domain)
+      ctx = put_in(ctx.domains[name], domain)
+      # (the endpoint's name, as the ports are keyed: clock: :c or clock: [:c])
+      put_in(ctx.domain_clocks[name], List.first(List.flatten([clock])))
     else
       _ -> error(ctx, "declare a unique clock_domain with a single-bit clock: input and, if it has one, a single-bit reset: input")
     end
@@ -1471,6 +1475,13 @@ defmodule EHLS.Wiring do
       {[mode: :bit], {1, false}} ->
         add(ctx, %{op: :cdc_bit, source: ref, domain: target, clock: target, synchronous: true}, type)
 
+      {[mode: :related], {kind, _}} when kind != :event ->
+        unless related?(origin, target, ctx),
+          do: error(ctx, "cdc mode: :related needs two domains of related clocks (related: in the package's endpoints, {:clock, :module, period, related: c})")
+        # (one register in the receiving domain: the clocks' edges coincide, the paths between them timed, through
+        # any logic before it as within one domain)
+        add(ctx, %{op: :cdc_related, source: ref, domain: target, from: origin, clock: target, synchronous: true}, type)
+
       {[mode: :snapshot], {kind, _}} when kind != :event ->
         unless node[:clock], do: error(ctx, "cdc snapshot requires a clocked source")
         same_resets!(origin, target, ctx)
@@ -1494,8 +1505,19 @@ defmodule EHLS.Wiring do
         end
 
       _ ->
-        error(ctx, "cdc expects a u1 with mode: :bit, a clocked value with mode: :snapshot, or an event FIFO")
+        error(ctx, "cdc expects a u1 with mode: :bit, a clocked value with mode: :snapshot, a value with mode: :related, or an event FIFO")
     end
+  end
+
+  # two domains on related clocks, as the package declares them: one names the other (related: c), or both name the
+  # same one (one PLL's outputs)
+  defp related?(:sys, _target, _ctx), do: false
+  defp related?(_origin, :sys, _ctx), do: false
+
+  defp related?(origin, target, ctx) do
+    {a, b} = {ctx.domain_clocks[origin], ctx.domain_clocks[target]}
+    root = fn c -> ctx.ports[c][:related] || c end
+    a != nil and b != nil and Map.has_key?(ctx.ports, a) and Map.has_key?(ctx.ports, b) and root.(a) == root.(b)
   end
 
   defp add(ctx, node, type) do

@@ -17,8 +17,14 @@ start() ->
              {shift, 1000, 40}, {shift, -1000, 70}, {shift, 1 bsl 26, 31}, {shift, -5, 3}, {shift, 1 bsl 40, 30},
              {wide, 16#DEADBEEF}, {wide, 16#FFFFFFFFFFFFFFFF}, {wide, -1}, {wide, 1 bsl 70}, {wide, 7},
              {either, 3}, {either, a}, {either, "s"}, {hidden, 1}, {native, 16#1234},
-             %% the loop instance: answered at once, after 60 rounds (past a slice), never (its deadline), at once
-             {loop, 41}, {loop, 120}, {loop, 127}, {loop, 1},
+             %% register numbers (elixir-hls-dev#250): literal, by names in terms, a name not of the build, not atoms
+             regc, {regn, lpkg, arg}, {regn, lpkg, stat}, {regn, lpkg, nope}, {regn, other, arg}, {regn, 1, 2},
+             %% typed C (NifKdTyped): values in their types, cut ones (300, -40000, 2^33), a 32-bit leaf boxed, signed
+             %% results, an argument not read (nil). (A value its types do not describe, a tuple of another size, raises
+             %% function_clause in the typed C and badmatch in the Elixir: a design bug either way, not compared.)
+             {typed, {1, -3}, {16#FFFFFFFF, 1}}, {typed, {255, 32767}, {7, 0}}, {typed, {300, -40000}, {1 bsl 33, 3}},
+             {neg, -128}, {neg, 5}, {neg, 200}, {tbig, 16#FFFFFFFF}, {tbig, 16#80000000},
+             {tbig, 1}, {first, 7, nil}, {first, 300, 1},
              {add, notint}, nothing],
     S1 = run(Fixed, S0),
     S1a = run(random(400, 12345, []), S1),
@@ -57,7 +63,7 @@ natives() ->
      %% get/1 with keys equal but not the same term: atoms, integers, a float against an integer, binaries, tuples
      %% with atoms, and nested tuples on both sides of ehls_exact's depth (8)
      {dict2, a, a, 1}, {dict2, a, b, 1}, {dict2, 5, 5, x}, {dict2, 5, 6, x}, {dict2, 1, 1.0, v}, {dict2, 1.0, copy(1.0), v},
-     {dict2, <<"k">>, copy(<<"k">>), v}, {dict2, {ehls_loop, k}, copy({ehls_loop, k}), 1}, {dict2, {ehls_loop, k}, {ehls_loop, j}, 1},
+     {dict2, <<"k">>, copy(<<"k">>), v}, {dict2, {ehls_key, k}, copy({ehls_key, k}), 1}, {dict2, {ehls_key, k}, {ehls_key, j}, 1},
      {dict2, Deep, copy(Deep), d}, {dict2, Deep, nest(12, other), d}, {dict2, Deep5, copy(Deep5), d},
      {dict2, Deep5, nest(5, other), d}, {dict2, {a, 1}, {a, 1.0}, t},
      %% =:= in a match, ===, ==

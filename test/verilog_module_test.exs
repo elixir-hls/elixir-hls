@@ -215,6 +215,161 @@ defmodule EHLS.VerilogModuleTest do
     assert status != 0 and log =~ ~r/the Verilog module div of vmod\d+ reads the wire level \(level\), but no circuit drives it/, log
   end
 
+  # the module: the board's clock halved (fclk, 40 ns) and halved again (hclk, 80 ns, rising on fclk's rising edges): a
+  # count on fclk out, a level taken back on hclk
+  @trel """
+  module trel (
+      input  wire       clk_in,
+      output reg        fclk = 0,
+      output reg        hclk = 0,
+      output reg  [7:0] count = 0,
+      input  wire [7:0] level
+  );
+      always @(posedge clk_in) fclk <= ~fclk;
+      always @(posedge clk_in) if (!fclk) hclk <= ~hclk;   // (on fclk's rising edges)
+      always @(posedge fclk) count <= count + 1;
+  endmodule
+  """
+
+  defp related_package(dir, circuits, hclk \\ "{:clock, :module, 80, related: :fclk}") do
+    source = Path.join(dir, "trel.v")
+    File.write!(source, @trel)
+
+    package(dir, circuits, "%{fclk: {:clock, :module, 40}, hclk: #{hclk}, count: {:wire, 8}, level: {:wire, 8}}", """
+      %{rel: %{module: "trel", sources: [#{inspect(source)}],
+               ports: %{clk_in: {:in, {:clock, :board, 50_000_000}}, fclk: {:out, :fclk}, hclk: {:out, :hclk},
+                        count: {:out, :count, clock: :fclk}, level: {:in, :level}},
+               sdc: ["create_clock -name trel_f -period 40 [get_pins {{instance}/fclk}]",
+                     "create_clock -name trel_h -period 80 [get_pins {{instance}/hclk}]",
+                     "set_clock_groups -asynchronous -group [get_clocks {trel_f trel_h}]"]}}
+    """)
+  end
+
+  test "related clocks: cdc mode: :related between their domains is one register (elixir-hls-dev#237)", %{dir: dir, out: out} do
+    {_pkg, gw, _} =
+      related_package(dir, """
+        definstance follow, on: :fpga do
+          clock_domain(:f, clock: :fclk)
+          clock_domain(:h, clock: :hclk)
+          input(:count, clock: :f) |> to_clocked(:f) |> transform(0, &step/2) |> cdc(:h, mode: :related) |> output(:level)
+        end
+      """)
+
+    compile!(dir, ["pkg.ex", "circuits.ex"])
+    [entry | _] = for f <- Path.wildcard(Path.join(out, "*.packages")), e <- read_json!(f), e["gateware"] == gw, do: e
+    ends = Map.new(entry["endpoints"], &{&1["name"], &1})
+    assert %{"kind" => "clock", "module" => true, "period" => 80, "related" => "fclk"} = ends["hclk"]
+    assert %{"kind" => "clock", "module" => true, "period" => 40} = ends["fclk"]
+    [wiring] = Path.wildcard(Path.join(out, "*.wiring")) |> Enum.filter(&(read_json!(&1)["name"] =~ "follow"))
+    assert [%{"op" => "cdc_related", "from" => "f", "domain" => "h"}] = for n <- read_json!(wiring)["nodes"], n["op"] =~ "cdc", do: n
+    assert {_, 0} = manifest(out)
+  end
+
+  @tag :circt
+  test "--instance: the wires and module clocks the instance uses are its ports, not the others (elixir-hls-dev#258)",
+       %{dir: dir} do
+    related_package(dir, """
+      definstance follow, on: :fpga do
+        clock_domain(:f, clock: :fclk)
+        clock_domain(:h, clock: :hclk)
+        input(:count, clock: :f) |> to_clocked(:f) |> transform(0, &step/2) |> cdc(:h, mode: :related) |> output(:level)
+      end
+    """)
+
+    vout = Path.join(dir, "v")
+    Mix.Tasks.Ehls.Verilog.run(["--instance", "follow", "--out", vout, Path.join(dir, "pkg.ex"), Path.join(dir, "circuits.ex")])
+    v = File.read!(Path.join([vout, "verilog", "follow.v"]))
+    [header] = Regex.run(~r/module follow\((.*?)\);/s, v, capture: :all_but_first)
+    ports = for [d, n] <- Regex.scan(~r/(input|output)\s*(?:\[\d+:0\]\s*)?(\w+)/, header, capture: :all_but_first), do: {d, n}
+    assert Enum.sort(ports) == [{"input", "count"}, {"input", "fclk"}, {"input", "hclk"}, {"output", "level"}]
+
+    # on fclk only: hclk, a module clock of the package it does not use, is not its port
+    fdir = Path.join(dir, "f")
+    File.mkdir_p!(fdir)
+
+    related_package(fdir, """
+      definstance follow_f, on: :fpga do
+        clock_domain(:f, clock: :fclk)
+        input(:count, clock: :f) |> to_clocked(:f) |> transform(0, &step/2) |> output(:level)
+      end
+    """)
+
+    Mix.Tasks.Ehls.Verilog.run(["--instance", "follow_f", "--out", vout, Path.join(fdir, "pkg.ex"), Path.join(fdir, "circuits.ex")])
+    [header_f] = Regex.run(~r/module follow_f\((.*?)\);/s, File.read!(Path.join([vout, "verilog", "follow_f.v"])), capture: :all_but_first)
+    ports_f = for [d, n] <- Regex.scan(~r/(input|output)\s*(?:\[\d+:0\]\s*)?(\w+)/, header_f, capture: :all_but_first), do: {d, n}
+    assert Enum.sort(ports_f) == [{"input", "count"}, {"input", "fclk"}, {"output", "level"}]
+
+    # the count held: the level follows it, the step's +1 and its registers behind
+    File.write!(Path.join(dir, "tb.v"), """
+    `timescale 1ns / 1ps
+    module tb;
+      reg fclk = 1, hclk = 1;
+      reg [7:0] count = 5;
+      wire [7:0] level;
+      always #20 fclk = ~fclk;
+      always #40 hclk = ~hclk;
+      follow dut(.fclk(fclk), .hclk(hclk), .count(count), .level(level));
+      initial begin
+        #1000 if (level !== 8'd6) $display("FAIL %0d", level);
+        count = 9;
+        #1000 if (level !== 8'd10) $display("FAIL %0d", level); else $display("PASS");
+        $finish;
+      end
+    endmodule
+    """)
+
+    vvp = Path.join(dir, "tb.vvp")
+    {log, 0} = System.cmd("iverilog", ["-o", vvp, Path.join(dir, "tb.v"), Path.join([vout, "verilog", "follow.v"])], stderr_to_stdout: true)
+    assert {out, 0} = System.cmd("vvp", ["-n", vvp], stderr_to_stdout: true), log
+    assert out =~ "PASS"
+    refute out =~ "FAIL"
+  end
+
+  test "cdc mode: :related between two clocks related to the same one, a clock given as a list, a value not clocked", %{dir: dir, out: out} do
+    # (fclk and hclk both related to qclk; hclk's domain declared clock: [:hclk]; the count crosses as it comes)
+    source = Path.join(dir, "trel.v")
+    File.write!(source, @trel)
+
+    package(dir, """
+      definstance follow, on: :fpga do
+        clock_domain(:f, clock: :fclk)
+        clock_domain(:h, clock: [:hclk])
+        input(:count, clock: :f) |> cdc(:h, mode: :related) |> output(:level)
+      end
+    """, "%{qclk: {:clock, :module, 20}, fclk: {:clock, :module, 40, related: :qclk}, hclk: {:clock, :module, 80, related: :qclk}, " <>
+           "count: {:wire, 8}, level: {:wire, 8}}", """
+      %{rel: %{module: "trel", sources: [#{inspect(source)}],
+               ports: %{clk_in: {:out, :qclk}, fclk: {:out, :fclk}, hclk: {:out, :hclk},
+                        count: {:out, :count, clock: :fclk}, level: {:in, :level}}}}
+    """)
+
+    compile!(dir, ["pkg.ex", "circuits.ex"])
+    [wiring] = Path.wildcard(Path.join(out, "*.wiring")) |> Enum.filter(&(read_json!(&1)["name"] =~ "follow"))
+    assert [%{"op" => "cdc_related", "from" => "f", "domain" => "h"}] = for n <- read_json!(wiring)["nodes"], n["op"] =~ "cdc", do: n
+  end
+
+  test "cdc mode: :related needs related clocks", %{dir: dir} do
+    for {hclk, circuits, message} <- [
+          {"{:clock, :module, 80}", """
+             definstance follow, on: :fpga do
+               clock_domain(:f, clock: :fclk)
+               clock_domain(:h, clock: :hclk)
+               input(:count, clock: :f) |> to_clocked(:f) |> cdc(:h, mode: :related) |> output(:level)
+             end
+           """, "cdc mode: :related needs two domains of related clocks"},
+          {"{:clock, :module, 80, related: :fclk}", """
+             definstance follow, on: :fpga do
+               clock_domain(:f, clock: :fclk)
+               input(:count, clock: :f) |> to_clocked(:f) |> cdc(:sys, mode: :related) |> output(:level)
+             end
+           """, "cdc mode: :related needs two domains of related clocks"},
+        ] do
+      related_package(dir, circuits, hclk)
+      error = assert_raise CompileError, fn -> compile!(dir, ["pkg.ex", "circuits.ex"]) end
+      assert Exception.message(error) =~ message
+    end
+  end
+
   test "verilog/1 is checked against the endpoints", %{dir: dir} do
     source = Path.join(dir, "tdiv.v")
     File.write!(source, @tdiv)
@@ -248,6 +403,14 @@ defmodule EHLS.VerilogModuleTest do
           {%{p: {:pads, "A1", diff_termination: :on}}, %{}, "p: diff_termination: is :off"},
           {%{p: {:pads, "A1", timing: []}}, %{}, "p: unknown option [:timing] for pads"},
           {%{c: {:clock, :module, 0}}, %{}, "c: a clock's period is in ns"},
+          {%{c: {:clock, :module, 20, other: 1}}, %{}, "c: a module clock's options are [related: clock]"},
+          {%{c: {:clock, :module, 20, related: :c}}, %{}, "c: related: :c is no other clock of the package's modules"},
+          {%{c: {:clock, :module, 20, related: :w}, w: {:wire, 1}}, %{}, "c: related: :w is no other clock of the package's modules"},
+          {%{c: {:clock, :module, 20, related: :p}, p: {:clock, "A1", 10}}, %{}, "c: related: :p is no other clock of the package's modules"},
+          {%{c: {:clock, :module, 25, related: :b}, b: {:clock, :module, 10}}, %{}, "c: related clocks need an integer ratio of periods"},
+          {%{c: {:clock, :module, 5005, related: :b}, b: {:clock, :module, 10}}, %{}, "c: related clocks need an integer ratio of periods"},
+          {%{c: {:clock, :module, 20, related: :b}, b: {:clock, :module, 10, related: :a}, a: {:clock, :module, 5}}, %{},
+           "c: related: :b, which is related to another clock itself"},
           {Map.put(ends, :d, {:pins, :in, "C1", timing: [clock: :bclk, min: 1, max: 2]}), port.(ok),
            "d: timing: clock: :bclk is a clock of a Verilog module; a pin's timing is against a clock pin"}
         ] do

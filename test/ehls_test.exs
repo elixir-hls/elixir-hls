@@ -356,6 +356,45 @@ defmodule EHLSTest do
       assert message =~ "intermediate value wider than 64 bits"
     end
 
+    test "a shift left by a value whose result may pass 64 bits stops the compile, with the amount to narrow (#257)" do
+      message =
+        compile_error(
+          """
+          defmodule WideShiftCase1 do
+            use EHLS
+            defhls f(p :: {u10, u6}) :: u16 do
+              {x, k} = p
+              (x <<< k) &&& 0xFFFF
+            end
+          end
+          """,
+          hw_env()
+        )
+
+      assert message =~ "errors.ex:5:"
+      assert message =~ "<<< by a value of 6 bits makes a value of 73 bits, wider than 64: narrow the amount (k &&& 31)"
+    end
+
+    test "the amount suggested for a shift left by a value is the widest that fits; none for a 64-bit value (#257)" do
+      for {x, k, expected} <- [{"u33", "u6", "narrow the amount (k &&& 31)"}, {"u64", "u2", "narrow the value shifted"}] do
+        message =
+          compile_error(
+            """
+            defmodule WideShiftCase2 do
+              use EHLS
+              defhls f(p :: {#{x}, #{k}}) :: u16 do
+                {x, k} = p
+                (x <<< k) &&& 0xFFFF
+              end
+            end
+            """,
+            hw_env()
+          )
+
+        assert message =~ expected
+      end
+    end
+
     test "an output list longer than its type, in the circuit at its function and on the CPU when it comes" do
       message =
         compile_error(

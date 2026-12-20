@@ -82,6 +82,25 @@ defmodule DefhlsSyntaxCases do
     end
   end
 
+  # shifts left by a value (#257): exact, the width grown by the largest amount
+  defhls shl_var(p :: {u5, u4}) :: u32 do
+    {x, k} = p
+    x <<< k
+  end
+
+  defhls shl_var_signed(p :: {s4, u3}) :: s16 do
+    {x, k} = p
+    x <<< k
+  end
+
+  # bits appended at a counted position, a mask of n bits
+  defhls shl_append(p :: {u16, u5, u4}) :: u16 do
+    {acc, bits, count} = p
+    (acc ||| (bits <<< count)) &&& 0xFFFF
+  end
+
+  defhls shl_mask(k :: u4) :: u16, do: (1 <<< k) - 1
+
   defhls sh_const(x :: u8) :: u8, do: x + (1 >>> 4)
   defhls shr_small(x :: u2) :: u8, do: x >>> 8
   defhls sar_small(x :: s2) :: s8, do: x >>> 8

@@ -79,7 +79,7 @@ defmodule EHLS.NIFModuleTest do
     File.write!(Path.join(dir, "#{mod}.beam"), bin)
     File.write!(Path.join(dir, "NIFModuleTestGen.nif_module"), JSON.encode!(%{module: Atom.to_string(mod)}))
 
-    assert [{^mod, lines}] = EHLS.NIF.Module.Gen.generate(dir, dir, 2000)
+    assert [{^mod, lines}] = EHLS.NIF.Module.Gen.generate(dir, dir)
     c = File.read!(Path.join(dir, "ehls_nif_module.c"))
     assert c =~ "ehls_nif_module_entries[]" and c =~ "ehls_nif_module_slice_us = 2000"
     # the entries: the callbacks (as renamed) and the exported functions
@@ -92,31 +92,20 @@ defmodule EHLS.NIFModuleTest do
 
     # none placed: no C
     File.rm!(Path.join(dir, "NIFModuleTestGen.nif_module"))
-    assert EHLS.NIF.Module.Gen.generate(dir, dir, 2000) == []
+    assert EHLS.NIF.Module.Gen.generate(dir, dir) == []
     refute File.exists?(Path.join(dir, "ehls_nif_module.c"))
   end
 
   @tag :tmp_dir
-  test "mix ehls.compile --target cpu --nif-slice-ms: the slice of the build", %{tmp_dir: dir} do
+  test "mix ehls.compile --target cpu: a module without its own slice runs 2 ms; no build-wide slice", %{tmp_dir: dir} do
     src = Path.join(dir, "slice_mod.ex")
     File.write!(src, "defmodule NIFModuleTestSlice do\n  use EHLS, on: :nif\n  def twice(x), do: x * 2\nend\n")
     out = Path.join(dir, "out")
-    ExUnit.CaptureIO.capture_io(fn ->
+    ExUnit.CaptureIO.capture_io(fn -> Mix.Tasks.Ehls.Compile.run(["--target", "cpu", "--out", out, src]) end)
+    assert File.read!(Path.join([out, "cpu", "ehls_nif_module.c"])) =~ "ehls_nif_module_slice_us = 2000"
+
+    assert_raise Mix.Error, ~r/--nif-slice-ms: not an option/, fn ->
       Mix.Tasks.Ehls.Compile.run(["--target", "cpu", "--out", out, "--nif-slice-ms", "50", src])
-    end)
-    assert File.read!(Path.join([out, "cpu", "ehls_nif_module.c"])) =~ "ehls_nif_module_slice_us = 50000"
-
-    assert_raise Mix.Error, ~r/nif_slice_ms 0: 1 to 1000/, fn ->
-      Mix.Tasks.Ehls.Compile.run(["--target", "cpu", "--out", out, "--nif-slice-ms", "0", src])
-    end
-
-    assert_raise Mix.Error, ~r/nif_slice_ms 5000: 1 to 1000/, fn ->
-      Mix.Tasks.Ehls.Compile.run(["--target", "cpu", "--out", out, "--nif-slice-ms", "5000", src])
-    end
-
-    # a value that does not parse: an error, not the default
-    assert_raise Mix.Error, ~r/--nif-slice-ms 0.5: not an option/, fn ->
-      Mix.Tasks.Ehls.Compile.run(["--target", "cpu", "--out", out, "--nif-slice-ms", "0.5", src])
     end
   end
 
@@ -153,7 +142,7 @@ defmodule EHLS.NIFModuleTest do
 
     for {mod, bin} <- mods, do: File.write!(Path.join(dir, "#{mod}.beam"), bin)
     File.write!(Path.join(dir, "NIFModuleTestStubUser.nif_module"), JSON.encode!(%{module: "Elixir.NIFModuleTestStubUser"}))
-    assert [_ | _] = EHLS.NIF.Module.Gen.generate(dir, dir, 2000)
+    assert [_ | _] = EHLS.NIF.Module.Gen.generate(dir, dir)
     c = File.read!(Path.join(dir, "ehls_nif_module.c"))
     assert c =~ "/* NIFModuleTestStubLib.go/1 */"
     assert c =~ "Elixir.NIFModuleTestStubLib:go_nif/1"
@@ -181,7 +170,7 @@ defmodule EHLS.NIFModuleTest do
     out = Path.join(dir, "out")
     ExUnit.CaptureIO.capture_io(fn -> Mix.Tasks.Ehls.Compile.run(["--target", "cpu", "--out", out, src]) end)
     c = File.read!(Path.join([out, "cpu", "ehls_nif_module.c"]))
-    # the declared module's entries carry 20 ms; the other's 0 (the build's 2 ms)
+    # the declared module's entries carry 20 ms; the other's 0 (the default, 2 ms)
     assert c =~ ~r/\{ \d+, \d+, 1, f_\d+, F\d+_SIZE, 20000 \}/
     assert c =~ ~r/\{ \d+, \d+, 1, f_\d+, F\d+_SIZE, 0 \}/
     assert c =~ "ehls_nif_module_slice_us = 2000"
@@ -247,7 +236,7 @@ defmodule EHLS.NIFModuleTest do
     marker = fn m, on -> File.write!(Path.join(dir, "#{inspect(m)}.nif_module"), JSON.encode!(%{module: Atom.to_string(m), on: on})) end
     marker.(NIFModuleTestReacher, "nif")
 
-    out = EHLS.NIF.Module.Gen.generate(dir, dir, 2000)
+    out = EHLS.NIF.Module.Gen.generate(dir, dir)
     assert [{NIFModuleTestReacher, placed} | _] = out
     refute Enum.join(placed, "\n") =~ "a call-out (NIFModuleTestReach"
     # s.work(): NIFModuleTestTarget, loaded later in the walk, is one of its candidates (C, not listed)
@@ -264,8 +253,136 @@ defmodule EHLS.NIFModuleTest do
 
     # kept in the BEAM: a call-out again
     marker.(NIFModuleTestReach, "beam")
-    assert [{NIFModuleTestReacher, placed} | _] = EHLS.NIF.Module.Gen.generate(dir, dir, 2000)
+    assert [{NIFModuleTestReacher, placed} | _] = EHLS.NIF.Module.Gen.generate(dir, dir)
     assert Enum.join(placed, "\n") =~ "a call-out (NIFModuleTestReach.twice/1)"
+  end
+
+  @regs_packages [
+    %{"module" => "PkgA", "gateware" => "pa", "registers" => [%{"name" => "stat", "index" => 0}, %{"name" => "cmd", "index" => 1}]},
+    %{"module" => "PkgB", "gateware" => "pb", "registers" => [%{"name" => "stat", "index" => 2}]}
+  ]
+
+  defp regs_compile(dir, src, packages) do
+    if packages, do: (File.mkdir_p!(Path.join(dir, "hw")); File.write!(Path.join([dir, "hw", "packages.json"]), JSON.encode!(packages)))
+    file = Path.join(dir, "regs.ex")
+    File.write!(file, src)
+
+    with_env(@rt, fn ->
+      ExUnit.CaptureIO.capture_io(fn -> Mix.Tasks.Ehls.Compile.run(["--target", "cpu", "--out", dir, "--vectors", "10", file]) end)
+    end)
+  end
+
+  @regs_src """
+  defmodule NIFModuleTestRegs do
+    use EHLS, on: :nif
+    @compile {:no_warn_undefined, :hw_kernels}
+
+    def a_stat, do: :hw_kernels.reg(:pa, :stat)
+    def b_stat, do: :hw_kernels.reg(:pb, :stat)
+    def by_name(p, n), do: :hw_kernels.reg(p, n)
+  end
+  """
+
+  @tag :tmp_dir
+  test "a register's number from the build's packages: literal names a number, names in terms a lookup in the C (#250)",
+       %{tmp_dir: dir} do
+    out = regs_compile(dir, @regs_src, @regs_packages)
+    assert out =~ ~r/NIFModuleTestRegs: \d+ functions as C, 0 in the BEAM; registers: 2 by number, 1 looked up in the C/
+    assert out =~ "by_name/2: :hw_kernels.reg/2 on names in terms: looked up in the C"
+    c = File.read!(Path.join(dir, "cpu/ehls_nif_module.c"))
+    # the same name in two packages: two numbers; no call of hw_kernels:reg/2 left
+    assert c =~ "= term_from_int(0);"
+    assert c =~ "= term_from_int(2);"
+    refute c =~ "hw_kernels"
+    assert c =~ "ehls_reg_number("
+    # the table keyed by both names (atoms of the C), and the contract with ehls_regs.h of the same map
+    assert length(Regex.scan(~r/^  \{ \d+, \d+, [012] \},$/m, c)) == 3
+    id = EHLS.NIF.Module.Gen.regs(Path.join(dir, "cpu")).id
+    assert c =~ "#define EHLS_NIF_MODULE_REGS_MAP 0x#{id}u"
+    assert c =~ "#if !defined(EHLS_REGS_MAP) || EHLS_REGS_MAP != EHLS_NIF_MODULE_REGS_MAP"
+    assert c =~ "no_register"
+  end
+
+  @tag :tmp_dir
+  test "a register name the build does not have stops the build at its line (#250)", %{tmp_dir: dir} do
+    src = String.replace(@regs_src, ":hw_kernels.reg(:pb, :stat)", ":hw_kernels.reg(:pb, :cmd)")
+    e = assert_raise CompileError, fn -> regs_compile(dir, src, @regs_packages) end
+    assert Exception.message(e) =~ ":hw_kernels.reg(:pb, :cmd): no such register"
+    assert Exception.message(e) =~ "regs.ex:6"
+  end
+
+  @tag :tmp_dir
+  test "a literal register name that is not an atom stops the build too (#250)", %{tmp_dir: dir} do
+    src = String.replace(@regs_src, ":hw_kernels.reg(:pb, :stat)", ":hw_kernels.reg(:pb, 42)")
+    e = assert_raise CompileError, fn -> regs_compile(dir, src, @regs_packages) end
+    assert Exception.message(e) =~ ":hw_kernels.reg(:pb, 42): no such register"
+  end
+
+  @tag :tmp_dir
+  test "a build without registers: a lookup by names in terms finds none (#250)", %{tmp_dir: dir} do
+    out = regs_compile(dir, String.replace(@regs_src, ~r/  def [ab]_stat.*\n/, ""), [%{"module" => "PkgC", "gateware" => "pc"}])
+    assert out =~ "registers: 0 by number, 1 looked up in the C"
+    c = File.read!(Path.join(dir, "cpu/ehls_nif_module.c"))
+    refute c =~ "ehls_reg_names"
+    assert c =~ "return -1;"
+  end
+
+  @tag :tmp_dir
+  test "without the build's packages the registers are looked up as before (#250)", %{tmp_dir: dir} do
+    out = regs_compile(dir, @regs_src, nil)
+    refute out =~ "registers:"
+    c = File.read!(Path.join(dir, "cpu/ehls_nif_module.c"))
+    assert c =~ "hw_kernels:reg/2"
+    refute c =~ "EHLS_NIF_MODULE_REGS_MAP"
+  end
+
+  @tag :tmp_dir
+  test "a defhls a placed module reaches runs as its typed C (#247)", %{tmp_dir: dir} do
+    src = Path.join(dir, "typed.ex")
+
+    File.write!(src, """
+    defmodule NIFModuleTestTyped do
+      use EHLS
+
+      defhls step({a, b} :: {u8, s16}, {c, d} :: {u32, u1}) :: {{s16, u8}, u32} do
+        {{b - 1, a + 1}, c + d}
+      end
+
+      defhls neg(x :: s8) :: s8 do
+        0 - x
+      end
+
+      defhls first(x :: u8, _y :: u8) :: u8 do
+        x
+      end
+
+      defhls wide(x :: u64, y :: u8) :: u64 do
+        x + y
+      end
+    end
+
+    defmodule NIFModuleTestTypedUser do
+      use EHLS, on: :nif
+
+      def go(p, q, x), do: {NIFModuleTestTyped.step(p, q), NIFModuleTestTyped.neg(x), NIFModuleTestTyped.first(x, nil)}
+      def big(x), do: NIFModuleTestTyped.wide(x, 1)
+    end
+    """)
+
+    out =
+      with_env(@rt, fn ->
+        ExUnit.CaptureIO.capture_io(fn -> Mix.Tasks.Ehls.Compile.run(["--target", "cpu", "--out", dir, "--vectors", "50", src]) end)
+      end)
+
+    # step, neg and first as typed C, checked against their Elixir; wide stays term-level (a u64), and says why
+    assert out =~ ~r/NIFModuleTestTyped \(reached\): \d+ functions as C \(3 typed\)/
+    assert length(Regex.scan(~r/^RESULT nif_module_test_typed_\w+: vectors=\d+ errors=0 \(typed C\)/m, out)) == 3
+    assert out =~ "wide/2: term-level C, not typed (a u64 value"
+    c = File.read!(Path.join(dir, "cpu/ehls_nif_module.c"))
+    assert c =~ ~r/static void nif_module_test_typed_step__c2_[0-9a-f]{8}_step\(/
+    assert c =~ ~r/nif_module_test_typed_step__c2_[0-9a-f]{8}_step\(a\[0\], a\[1\], a\[2\], a\[3\], rr\);/
+    # first's _y is not checked: read where it is an integer, else 0
+    assert c =~ "a[1] = ehls_int64_of(SL(fo, 2), &x) ? ((uint64_t) x & 0xFFULL) : 0;"
   end
 
   @direct """
@@ -379,7 +496,7 @@ defmodule EHLS.NIFModuleTest do
       File.write!(Path.join(dir, "#{inspect(m)}.nif_module"), JSON.encode!(%{module: Atom.to_string(m), on: "nif", direct: m == NIFModuleTestDev}))
     end
 
-    out = EHLS.NIF.Module.Gen.generate(dir, dir, 2000)
+    out = EHLS.NIF.Module.Gen.generate(dir, dir)
     dev = Enum.join(elem(List.keyfind(out, NIFModuleTestDev, 0), 1), "\n")
     # call/1's GenServer.call with :infinity: direct; other/1's (a timeout of 5000): by message; Process.whereis: native
     assert dev =~ "call/1: GenServer.call(NIFModuleTestDev, _, :infinity) as a direct call of its handle_call/3"
@@ -418,7 +535,7 @@ defmodule EHLS.NIFModuleTest do
       File.write!(Path.join(dir, "#{inspect(m)}.nif_module"), JSON.encode!(%{module: Atom.to_string(m), on: "nif", direct: direct}))
     end
 
-    EHLS.NIF.Module.Gen.generate(dir, dir, 2000)
+    EHLS.NIF.Module.Gen.generate(dir, dir)
   end
 
   defp late(dev, caller, direct) do

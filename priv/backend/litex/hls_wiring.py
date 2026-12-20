@@ -233,6 +233,15 @@ class LevelWiring(LiteXModule):
                         observed = ready
                     sync += settled.eq(Cat(observed, settled[:-1]))
                     observed = settled[-1]
+                elif op == "cdc_related":
+                    # between domains of related clocks (one source, edges coinciding; the paths between them
+                    # timed): one register in the receiving domain, and the source's readiness through one the same way
+                    value = Signal(node["width"])
+                    sync += value.eq(source)
+                    if not isinstance(observed, int):
+                        ready = Signal()
+                        sync += ready.eq(observed)
+                        observed = ready
                 elif op in ("cdc_queue", "cdc_snapshot"):
                     # cdc_queue: an event FIFO (mode: :fifo); cdc_snapshot: the latest whole word (mode: :snapshot),
                     # by a handshake, with no queue

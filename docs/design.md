@@ -231,16 +231,6 @@ An instance placed on the CPU (`on: :cpu`, or no FPGA) is not a circuit:
   VM's other processes keep running between calls.
 - **`on: :beam` / `on: :nif`:** an instance on the CPU as Elixir or as C, whatever `cpu:` says; `:nif` runs as Elixir
   where no runtime has the NIFs (`mix test`).
-- **An instance that polls registers (lib/ehls/cpu_loop.ex):** `poll(...)` in its body makes it a loop in the caller
-  instead of a process: `EHLS.CpuLoop`'s call puts the argument and the first sample through the stages' step, then a
-  sample each round, writes the sinks' registers (`output`) after each round, and answers the value's first element.
-  The registers come from the module's packages (`registers/0`, widths from `endpoints/1`), checked at compile time.
-  As C (`on: :nif` with the runtime's NIFs): `--target cpu` writes the loop's description (`<module>_<name>.loop`: its
-  kernels in order, the poll's and the sinks' fields), `EHLS.NIF.registry/1` makes it a table, and `hwnif:loop/5`
-  (src/ehls_nif.c) runs the rounds over the kernels' C, reading and writing the registers through the platform's
-  `ehls_loop_platform_io()` (src/hwstream_nif.c), for the build's slice at a time (`mix ehls.compile --nif-slice-ms N`,
-  else `config :elixir_hls, nif_slice_ms:`, else 2 ms): the call is made again with the state it gives back, and
-  AtomVM runs its other processes between.
 - **One function of an instance on the CPU (`map(&f/1, on: :cpu)`, lib/ehls/cpu_stage.ex):** the instance is cut there:
   the part before becomes `<name>__pre`, a circuit ending in a CPU end, the part after `<name>__post`, a circuit
   starting at one, and `EHLS.CpuDriver` (a process) takes the stream from the one, through the function's NIF, to the
@@ -253,8 +243,7 @@ An instance placed on the CPU (`on: :cpu`, or no FPGA) is not a circuit:
   build's .beams and elixir-hls' own, unless `on: :beam`), the runtime's BIFs / NIFs. Elixir's and OTP's modules (AtomVM's
   own on the board) and what must run in the BEAM are call-outs: the C stops with its frames on the process's stack, the call runs as Elixir, and `hwnif:server_resume/2`
   goes on with its value, as after a slice. `<module>.callouts` lists every place the C leaves. A run gives its place
-  back after the slice of the module it entered at: `use EHLS, on: :nif, slice_ms: n`, else the build's (as for a
-  loop instance). A server declared `direct: true` and registered by its module's name is called from a placed
+  back after the slice of the module it entered at: `use EHLS, on: :nif, slice_ms: n`, else 2 ms. A server declared `direct: true` and registered by its module's name is called from a placed
   caller's C without a message: `GenServer.call/3` there runs its `handle_call/3` in the caller's process, on the
   state the runtime holds for it, under the caller's slice; the build refuses a `handle_call/3` that needs the server's
   own process (`:noreply`, `self()`, ...), and its report lists each direct call. Details: `EHLS.NIF.Module`.

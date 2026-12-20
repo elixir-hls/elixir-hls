@@ -19,7 +19,7 @@ function is the circuit's specification. Why it is built this way: [vision](docs
 
 ## Status
 
-Elixir HLS 0.2.1 is an early release: it synthesizes integer functions, with state, tables, memories and fixed loops,
+Elixir HLS 0.3.0 is an early release: it synthesizes integer functions, with state, tables, memories and fixed loops,
 and instances joining them with streams, levels and events, in the FPGA or on the CPU. In the FPGA, circuits can also
 be wired directly, on clocks of their own, to pins; on the CPU, an instance or a whole `GenServer` module can run as C
 generated from its Elixir; a placed instance, or the whole design without its CPU, can be written out as Verilog for

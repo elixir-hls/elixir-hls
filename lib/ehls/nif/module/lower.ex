@@ -17,6 +17,8 @@ defmodule EHLS.NIF.Module.Lower do
   #   {:ext, d, m, f, [op], p, exc}       a BIF / NIF of the runtime, else a call-out
   #   {:ext_var, d, mop, f, [op], p, exc} the same on a module held in a term (a module placed too: its C)
   #   {:callout, d, m, f, [op], p}        always a call-out
+  #   {:typed, d, kernel, args, used, ret} a callable's step function (elixir-hls-dev#247), its arguments in slots 1..
+  #   {:reg_index, d, [pkg, name]}        :hw_kernels.reg/2 on names in terms: the build's number (elixir-hls-dev#250)
 #   {:direct, d, mod, name, fid, lreq, ls, lf, p}
 #                                       GenServer.call(name, slot lreq, :infinity) on mod, a server placed too: its
 #                                       handle_call/3 (fid) run here on its state held by the runtime (EHLS.NIF.Module),
@@ -33,11 +35,16 @@ defmodule EHLS.NIF.Module.Lower do
 
   # modules: [{module, core}] placed; load: module -> core | nil, the Core of a module they reach (EHLS.NIF.Module.Gen:
   # a module of the build, not kept in the BEAM). -> {[function], index %{{mod, name, arity} => id}, [module loaded]}
-  def lower_modules(modules, entries, load \\ fn _ -> nil end, direct \\ MapSet.new()) do
+  # typed: the callables (a defhls as typed C, elixir-hls-dev#247), {mod, name, arity} => their description: such a
+  # function reached is a call of its step function, its Core not lowered (nor walked)
+  # regs: the build's register numbers (hw/packages.json, elixir-hls-dev#250), %{gateware => %{name => number}}, or nil
+  # when there is none: :hw_kernels.reg/2 with a literal package and name is the number, with names in terms a lookup
+  # in the C (EHLS.NIF.Module.C)
+  def lower_modules(modules, entries, load \\ fn _ -> nil end, direct \\ MapSet.new(), typed \\ %{}, regs \\ nil) do
     placed = MapSet.new(modules, &elem(&1, 0))
 
     st0 = %{defs: %{}, exported: MapSet.new(), mods: MapSet.new(), loaded: [], load: load, var_fas: MapSet.new(),
-            placed: placed}
+            placed: placed, typed: typed}
 
     st = Enum.reduce(modules, st0, &add_module/2)
 
@@ -47,11 +54,15 @@ defmodule EHLS.NIF.Module.Lower do
     # the modules with a dispatcher of their own (__ehls_local__): the placed ones, not those reached; the servers among
     # them (a handle_call/3 of their own), which a placed caller's GenServer.call reaches directly
     {servers, by_message} = servers(st.defs, placed, direct)
-    ctx = %{defs: st.defs, index: index, exported: st.exported, placed: placed, servers: servers, by_message: by_message}
+    ctx = %{defs: st.defs, index: index, exported: st.exported, placed: placed, servers: servers, by_message: by_message,
+            regs: regs}
 
     functions =
       for {{mod, name, arity} = key, id} <- Enum.with_index(reach) do
-        lower_function(key, id, Map.fetch!(st.defs, key), ctx)
+        case typed_desc(st, key) do
+          nil -> lower_function(key, id, Map.fetch!(st.defs, key), ctx)
+          desc -> typed_function(desc, arity, Map.fetch!(st.defs, key))
+        end
         |> Map.merge(%{id: id, mod: mod, name: name, arity: arity, exported: MapSet.member?(ctx.exported, {mod, {name, arity}})})
       end
 
@@ -166,64 +177,91 @@ defmodule EHLS.NIF.Module.Lower do
   defp walk([], _seen, acc, st), do: {Enum.reverse(acc), st}
 
   defp walk([key | rest], seen, acc, st) do
-    if MapSet.member?(seen, key) or not Map.has_key?(st.defs, key) do
-      walk(rest, seen, acc, st)
-    else
-      {mod, _, _} = key
-      fun = Map.fetch!(st.defs, key)
-      loaded_before = st.loaded
+    cond do
+      MapSet.member?(seen, key) or not Map.has_key?(st.defs, key) ->
+        walk(rest, seen, acc, st)
 
-      {callees, st} =
-        :cerl_trees.fold(
-          fn t, {cs, st} ->
-            case :cerl.type(t) do
-              :apply ->
-                op = :cerl.apply_op(t)
+      typed_desc(st, key) ->
+        # typed C: what its Core calls is not reached through it
+        walk(rest, MapSet.put(seen, key), [key | acc], st)
 
-                if :cerl.is_c_var(op) and is_tuple(:cerl.var_name(op)) do
-                  {f, a} = :cerl.var_name(op)
-                  {[canon(st, {mod, f, a}) | cs], st}
-                else
-                  {cs, st}
-                end
-
-              :call ->
-                m = :cerl.call_module(t)
-                f = :cerl.call_name(t)
-                a = :cerl.call_arity(t)
-
-                cond do
-                  not :cerl.is_c_atom(f) ->
-                    {cs, st}
-
-                  :cerl.is_c_atom(m) ->
-                    m = :cerl.atom_val(m)
-                    st = reach_module(m, st)
-                    {[canon(st, {m, :cerl.atom_val(f), a}) | cs], st}
-
-                  true ->
-                    fa = {:cerl.atom_val(f), a}
-                    {var_keys(st, fa) ++ cs, %{st | var_fas: MapSet.put(st.var_fas, fa)}}
-                end
-
-              :literal ->
-                # a module of the build named by an atom: a call on a module held in a term may be one of its
-                {cs, Enum.reduce(literal_atoms(:cerl.concrete(t)), st, &reach_module/2)}
-
-              _ ->
-                {cs, st}
-            end
-          end,
-          {[], st},
-          fun
-        )
-
-      # a module loaded just now: its functions a call on a module held in a term (seen so far) may reach
-      new = st.loaded -- loaded_before
-      late = for m <- new, {f, a} <- st.var_fas, k <- var_keys(st, {f, a}), elem(k, 0) == m, do: k
-
-      walk(rest ++ callees ++ late, MapSet.put(seen, key), [key | acc], st)
+      true ->
+        walk_function(key, rest, seen, acc, st)
     end
+  end
+
+  defp walk_function(key, rest, seen, acc, st) do
+    {mod, _, _} = key
+    fun = Map.fetch!(st.defs, key)
+    loaded_before = st.loaded
+
+    {callees, st} =
+      :cerl_trees.fold(
+        fn t, {cs, st} ->
+          case :cerl.type(t) do
+            :apply ->
+              op = :cerl.apply_op(t)
+
+              if :cerl.is_c_var(op) and is_tuple(:cerl.var_name(op)) do
+                {f, a} = :cerl.var_name(op)
+                {[canon(st, {mod, f, a}) | cs], st}
+              else
+                {cs, st}
+              end
+
+            :call ->
+              m = :cerl.call_module(t)
+              f = :cerl.call_name(t)
+              a = :cerl.call_arity(t)
+
+              cond do
+                not :cerl.is_c_atom(f) ->
+                  {cs, st}
+
+                :cerl.is_c_atom(m) ->
+                  m = :cerl.atom_val(m)
+                  st = reach_module(m, st)
+                  {[canon(st, {m, :cerl.atom_val(f), a}) | cs], st}
+
+                true ->
+                  fa = {:cerl.atom_val(f), a}
+                  {var_keys(st, fa) ++ cs, %{st | var_fas: MapSet.put(st.var_fas, fa)}}
+              end
+
+            :literal ->
+              # a module of the build named by an atom: a call on a module held in a term may be one of its
+              {cs, Enum.reduce(literal_atoms(:cerl.concrete(t)), st, &reach_module/2)}
+
+            _ ->
+              {cs, st}
+          end
+        end,
+        {[], st},
+        fun
+      )
+
+    # a module loaded just now: its functions a call on a module held in a term (seen so far) may reach
+    new = st.loaded -- loaded_before
+    late = for m <- new, {f, a} <- st.var_fas, k <- var_keys(st, {f, a}), elem(k, 0) == m, do: k
+
+    walk(rest ++ callees ++ late, MapSet.put(seen, key), [key | acc], st)
+  end
+
+  # the callable of a function (a placed module's renamed one by its public name), nil when it has none
+  defp typed_desc(st, {m, f, a}) do
+    name = if MapSet.member?(st.placed, m), do: public_name(f), else: f
+    Map.get(st.typed, {m, name, a})
+  end
+
+  # a function that is a call of its typed C: the arguments in slots 1..arity, the result in the next. A value its
+  # types do not describe (a tuple of another size, a leaf not an integer of at most 64 bits) raises function_clause
+  # (EHLS.NIF.Module.C), where the Elixir function may raise function_clause, badmatch or badarith, or cut a bigint:
+  # such a value is a design bug (dev-notes decisions.md, numbers), not compared
+  defp typed_function(desc, arity, fun) do
+    d = arity + 1
+
+    %{nslots: d, beam: nil, calls: [], line: line(fun) || 0, typed: desc["kernel"],
+      code: [{:label, :entry}, {:typed, d, desc["kernel"], desc["args"], desc["used"] || Enum.map(desc["args"], fn _ -> true end), desc["ret"]}, {:ret, {:s, d}}]}
   end
 
   # A function of a placed module is its C entry too (EHLS.NIF.Module.Wrap): its Elixir renamed __ehls_beam_<name>, the
@@ -370,6 +408,21 @@ defmodule EHLS.NIF.Module.Lower do
   end
 
   defp beam!(st, reason, node), do: throw({:beam, reason, line(node) || st.line})
+
+  @doc false
+  # a module's source file, relative to the working directory ("?" when it is not known)
+  def source(mod) do
+    case :code.which(mod) do
+      path when is_list(path) ->
+        case :beam_lib.chunks(path, [:compile_info]) do
+          {:ok, {_, [compile_info: info]}} -> info |> Keyword.get(:source, ~c"?") |> to_string() |> Path.relative_to_cwd()
+          _ -> "?"
+        end
+
+      _ ->
+        "?"
+    end
+  end
 
   # ---- expressions: k = :ret | {:dst, [slot]}
 
@@ -1044,6 +1097,29 @@ defmodule EHLS.NIF.Module.Lower do
           case f do
             :put -> result(k, st, fn d, st -> emit(st, {:map_put, d, mo, ko, vo, :assoc, st.exc}) end)
             :get -> result(k, st, fn d, st -> emit(st, {:map_get_default, d, vo, ko, mo, st.exc}) end)
+          end
+
+        # a register's number (elixir-hls-dev#250): known to the build, as a literal; else looked up in the C
+        key == {:hw_kernels, :reg, 2} and st.ctx.regs != nil ->
+          [p, n] = args
+
+          if :cerl.is_literal(p) and :cerl.is_literal(n) do
+            {pv, nv} = {:cerl.concrete(p), :cerl.concrete(n)}
+
+            case st.ctx.regs do
+              %{^pv => %{^nv => number}} when is_atom(pv) and is_atom(nv) ->
+                st = %{st | calls: [{st.line, :reg_const, {pv, nv}} | st.calls]}
+                result(k, st, fn d, st -> emit(st, {:move, d, {:i, {:int, number}}}) end)
+
+              _ ->
+                raise CompileError,
+                  file: source(st.mod), line: st.line,
+                  description: ":hw_kernels.reg(#{inspect(pv)}, #{inspect(nv)}): no such register in the build's packages (hw/packages.json)"
+            end
+          else
+            {os, st} = ops(args, st)
+            st = %{st | calls: [{st.line, :reg_lookup, nil} | st.calls]}
+            result(k, st, fn d, st -> emit(st, {:reg_index, d, os}) end)
           end
 
         key == {:hw_kernels, :runtime, 0} ->

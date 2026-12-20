@@ -271,8 +271,8 @@ defmodule EHLS.Range do
 
     cond do
       klo < 0 -> throw({:unsupported, "a shift by a negative amount"})
-      op == :<<< and klo == khi -> {{lo <<< klo, hi <<< klo}, env}
-      op == :<<< -> throw({:unsupported, "a shift left by a value"})
+      op == :<<< and khi > 64 -> throw({:unsupported, "a shift left by more than 64"})
+      op == :<<< -> {corners([lo <<< klo, lo <<< khi, hi <<< klo, hi <<< khi]), env}
       true -> {corners([lo >>> klo, lo >>> khi, hi >>> klo, hi >>> khi]), env}
     end
   end
@@ -641,7 +641,8 @@ defmodule EHLS.Range do
   defp demand({:<<<, _, [a, s]}, k, need) do
     case constant(s) do
       s when is_integer(s) and s >= 0 -> demand(a, max(low(k) - s, 0), need)
-      _ -> sequence([{a, @all}, {s, @all}], need)
+      # (by a value: the low bits of the result come from the low bits of a, at most as many)
+      _ -> sequence([{a, low(k)}, {s, @all}], need)
     end
   end
 

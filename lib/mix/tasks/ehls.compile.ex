@@ -18,8 +18,7 @@ defmodule Mix.Tasks.Ehls.Compile do
   against the Elixir functions with the host's C compiler; it needs no CIRCT, python3 or iverilog.
 
   Options: `--target` (`circuit`, default, or `cpu`), `--out` (default `build`), `--with FILE` (repeatable), `--vectors N` (random
-  vectors per kernel, default 2000), `--nif-slice-ms N` (`--target cpu`: how long the C of a loop instance or a placed
-  module runs before it gives its place back, in ms, 1 to 1000; default `config :elixir_hls, nif_slice_ms:`, else 2). Environment: `CIRCT_BIN` (required: the directory of the
+  vectors per kernel, default 2000). Environment: `CIRCT_BIN` (required: the directory of the
   CIRCT 1.160 release binaries, hlstool + mlir-opt), `EHLS_DEVICE` / `EHLS_SOC` / `EHLS_RUNTIME`
   (the backends, `EHLS.Backend`), `PIPE_BUDGET` (ns; default: the device's). Needs python3
   and iverilog.
@@ -60,13 +59,13 @@ defmodule Mix.Tasks.Ehls.Compile do
   """
   use Mix.Task
 
-  @switches [out: :string, with: :keep, vectors: :integer, target: :string, nif_slice_ms: :integer]
+  @switches [out: :string, with: :keep, vectors: :integer, target: :string]
 
   @impl true
   def run(args) do
     {opts, files, invalid} = OptionParser.parse(args, strict: @switches)
 
-    # (a value that does not parse, such as --nif-slice-ms 0.5, is an error, not left out)
+    # (a value that does not parse, such as --vectors 0.5, is an error, not left out)
     for {switch, value} <- invalid,
         do: Mix.raise("#{switch}#{if value, do: " #{value}"}: not an option of mix ehls.compile, or not its value")
 
@@ -77,15 +76,6 @@ defmodule Mix.Tasks.Ehls.Compile do
       t when t in [nil, "circuit"] -> circuit(opts, files)
       "cpu" -> cpu(opts, files)
       t -> Mix.raise("--target #{t}: circuit or cpu")
-    end
-  end
-
-  # the C's slice (ms): --nif-slice-ms, else `config :elixir_hls, nif_slice_ms:`, else 2; 1 to 1000, as the loop
-  # instances' C takes it (EHLS.Compiler), and so that the slice in CPU cycles fits 32 bits
-  defp slice_ms(opts) do
-    case opts[:nif_slice_ms] || Application.get_env(:elixir_hls, :nif_slice_ms, 2) do
-      n when is_integer(n) and n in 1..1000 -> n
-      n -> Mix.raise("nif_slice_ms #{inspect(n)}: 1 to 1000 (milliseconds)")
     end
   end
 
@@ -111,7 +101,7 @@ defmodule Mix.Tasks.Ehls.Compile do
       end
     end
 
-    case System.cmd("elixirc", pa ++ ["-o", hostc | srcs], env: [{"EHLS_OUT_DIR", out}, {"EHLS_TARGET", "cpu"}, {"EHLS_PLACEMENT", to_string(EHLS.placement())}, {"EHLS_CPU", to_string(EHLS.cpu_code())}, {"EHLS_NIF_SLICE_MS", to_string(slice_ms(opts))}, EHLS.Blocks.options_env()], stderr_to_stdout: true) do
+    case System.cmd("elixirc", pa ++ ["-o", hostc | srcs], env: [{"EHLS_OUT_DIR", out}, {"EHLS_TARGET", "cpu"}, {"EHLS_PLACEMENT", to_string(EHLS.placement())}, {"EHLS_CPU", to_string(EHLS.cpu_code())}, EHLS.Blocks.options_env()], stderr_to_stdout: true) do
       {_, 0} -> :ok
       {log, _} -> Mix.raise("elixirc failed:\n" <> log)
     end
@@ -119,7 +109,7 @@ defmodule Mix.Tasks.Ehls.Compile do
     Code.prepend_path(hostc)
     results = EHLS.NIF.check(out, opts[:vectors] || 2000)
     # the modules placed with use EHLS, on: :nif: their C from the .beam, and where it leaves for the BEAM
-    natives = EHLS.NIF.Module.Gen.generate(out, hostc, slice_ms(opts) * 1000)
+    natives = EHLS.NIF.Module.Gen.generate(out, hostc)
 
     for {_mod, [summary | rest]} <- natives do
       IO.puts("NIF MODULE #{summary}")
@@ -131,6 +121,13 @@ defmodule Mix.Tasks.Ehls.Compile do
 
     for {k, v, e} <- results, do: IO.puts("RESULT #{k}: vectors=#{v} errors=#{e} (cpu)")
     if Enum.any?(results, fn {_, _, e} -> e > 0 end), do: Mix.raise("ehls.compile --target cpu: a kernel differs from its function")
+
+    # the defhls a placed module calls as typed C (elixir-hls-dev#247), against their Elixir functions
+    used = Path.join([out, "calls", "used.txt"])
+    used = if natives != [] and File.exists?(used), do: String.split(File.read!(used), "\n", trim: true), else: []
+    typed = if used == [], do: [], else: EHLS.NIF.check_calls(out, opts[:vectors] || 2000, used)
+    for {k, v, e} <- typed, do: IO.puts("RESULT #{k}: vectors=#{v} errors=#{e} (typed C)")
+    if Enum.any?(typed, fn {_, _, e} -> e > 0 end), do: Mix.raise("ehls.compile --target cpu: a typed C call differs from its function")
 
     # the runtime backend (EHLS_RUNTIME) builds the kernels in; no SoC or device is needed for the CPU
     runtime = EHLS.Backend.runtime()
@@ -157,8 +154,6 @@ defmodule Mix.Tasks.Ehls.Compile do
       {"EHLS_PLACEMENT", to_string(EHLS.placement(:fpga))},
       {"EHLS_CPU", to_string(EHLS.cpu_code())},
       # nor its block options (config :elixir_hls, block_options:), nor whether registers are shared
-      # the loop instances' C on the CPU (a runtime with NIFs) takes the same slice
-      {"EHLS_NIF_SLICE_MS", to_string(slice_ms(opts))},
       EHLS.Blocks.options_env(),
       {"EHLS_MERGE_REGISTERS", if(EHLS.merge_registers?(), do: "1", else: "0")},
       {"DELAY_MODEL", JSON.encode!(device.delay_model())}

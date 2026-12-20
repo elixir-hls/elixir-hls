@@ -47,10 +47,6 @@ defmodule EHLS.Compiler do
     # read by definstance while the module body expands
     Module.put_attribute(caller.module, :hw_blocks, blocks)
     Module.put_attribute(caller.module, :hw_block_tables, Map.new(pkgs, &{&1.gateware, &1.table}))
-    # the packages' registers the CPU reads and writes, for an instance on the CPU (poll, output): name => [{gateware,
-    # mode, width}] (a name two packages have: two entries, an error where it is used); a register of a package
-    # without circuits of its own is 32 bits
-    Module.put_attribute(caller.module, :hw_cpu_registers, cpu_registers(pkgs))
 
     # (a package's wires and pins: only in its own circuits, circuits/0)
     own = fn pkg -> Enum.any?(blocks, &(function_exported?(&1, :gateware, 0) and &1.gateware() == pkg.gateware and
@@ -236,11 +232,7 @@ defmodule EHLS.Compiler do
         end)
 
     # the instances of levels on the CPU, known to those in the FPGA (compiled first) as such: none can wire one in
-    # (a loop instance, with poll, reads and writes the packages' registers itself: its input / output are those)
-    all_fns = Module.get_attribute(env.module, :hw_all_fns) || []
-
-    for {_, _, body, line} <- cpu_instances, body = loop_ends_out(body, all_fns),
-        EHLS.Wiring.wiring?(body) or EHLS.Wiring.stream_bridges?(body, builtin_to_stream?) do
+    for {_, _, body, line} <- cpu_instances, EHLS.Wiring.wiring?(body) or EHLS.Wiring.stream_bridges?(body, builtin_to_stream?) do
       raise CompileError, file: env.file, line: line, description: "value wiring is FPGA-only (use on: :fpga)"
     end
 
@@ -960,14 +952,11 @@ defmodule EHLS.Compiler do
     inputs = Map.new(arg_names, fn a -> {a, Macro.unique_var(:"hw_in_#{a}", __MODULE__)} end)
 
     env = %{name: name, key: key, module: module, caller: caller, not_yet: not_yet, args: arg_names,
-            cpu: Module.get_attribute(caller.module, :hw_cpu) || %{}, code: opts[:"$ehls_code"],
-            loop: loop_body?(body, Module.get_attribute(caller.module, :hw_all_fns) || []),
-            registers: Module.get_attribute(caller.module, :hw_cpu_registers) || %{}}
+            cpu: Module.get_attribute(caller.module, :hw_cpu) || %{}, code: opts[:"$ehls_code"]}
 
     ctx = %{steps: [], svars: [], firsts: [], reads: [], kernels: [], vars: Map.new(inputs, fn {a, v} -> {a, {:arg, v}} end),
             used: MapSet.new(), in_types: %{}, source: nil, src_var: Macro.unique_var(:hw_src, __MODULE__),
-            exact: MapSet.new(), agents: %{}, poll: nil, poll_var: Macro.unique_var(:hw_poll, __MODULE__), sinks: [],
-            loop_ops: [], loop_types: %{}}
+            exact: MapSet.new(), agents: %{}}
 
     last = length(exprs) - 1
 
@@ -1001,87 +990,7 @@ defmodule EHLS.Compiler do
 
     if match?({:arg, _}, out_spec), do: raise(ArgumentError, "definstance #{name}: nothing happens to its argument")
 
-    if env.loop,
-      do: loop_instance(name, opts, inputs, arg_names, out_var, out_spec, ctx, caller),
-      else: stream_cpu_instance(name, opts, inputs, arg_names, out_var, out_spec, key, caller, ctx)
-  end
-
-  # An instance on the CPU with poll (a loop instance): `f(x)` runs in the caller's process, from the initial states:
-  # x and the first sample of the poll through the stages, then a sample each round, the sinks' elements written into
-  # their registers after each round, until the instance's value has an element: the answer (EHLS.CpuLoop).
-  defp loop_instance(name, opts, inputs, arg_names, out_var, out_spec, ctx, caller) do
-    for k <- [:buffer, :overflow], Keyword.has_key?(opts, k),
-        do: raise(ArgumentError, "definstance #{name}: #{k}: is for an instance of a process; an instance with poll runs in its caller")
-
-    a =
-      case arg_names do
-        [a] -> a
-        _ -> raise ArgumentError, "definstance #{name}: an instance with poll takes one argument (the call's element)"
-      end
-
-    if out_var == nil,
-      do: raise(ArgumentError, "definstance #{name}: an instance with poll answers with its value: its last expression is a stream")
-
-    if ctx.agents != %{} or Enum.any?(Module.get_attribute(caller.module, :hw_agent_names) || [], &(elem(&1, 1) == name)),
-      do: raise(ArgumentError, "definstance #{name}: an agent in an instance with poll: its state would last one call")
-
-    y = Macro.unique_var(:hw_y, __MODULE__)
-
-    result =
-      if MapSet.member?(ctx.exact, out_var),
-        do: out_var,
-        else: quote(do: :lists.map(fn unquote(y) -> unquote(wrap_code(y, out_spec)) end, unquote(out_var)))
-
-    step = :"__cpu_step_#{name}__"
-    init = :"__cpu_init_#{name}__"
-    beam = :"__ehls_#{name}_beam"
-    sink_vars = for {v, _} <- ctx.sinks, do: v
-    sink_regs = for {_, regs} <- ctx.sinks, do: regs
-    a_var = Map.fetch!(inputs, a)
-    write_loop(name, a_var, out_var, out_spec, ctx, caller, (opts[:"$ehls_code"] || EHLS.cpu_code()) == :nif)
-
-    # as C (on: :nif, or on: :cpu with cpu: :nif) where the runtime has the NIFs; else, and with hw:, as Elixir
-    nif? = runtime() != nil and (opts[:"$ehls_code"] || EHLS.cpu_code()) == :nif
-    in_t = Map.get(ctx.loop_types, a_var) || Map.get(ctx.in_types, a)
-    polls = case ctx.poll do
-      {:one, r} -> [r]
-      rs -> rs
-    end
-    regs = (for {gw, r, _} <- polls, do: {gw, r}) ++ (for regs <- sink_regs, {gw, r, _} <- regs, do: {gw, r})
-    loop_key = String.to_atom("#{inspect(caller.module)}.#{name}")
-    slice_us = if nif?, do: nif_slice_ms() * 1000, else: 0
-
-    quote do
-      unquote_splicing(ctx.kernels)
-
-      @doc false
-      def unquote(step)({unquote(Map.fetch!(inputs, a)), unquote(ctx.poll_var)}, {unquote_splicing(ctx.svars)}) do
-        unquote_splicing(ctx.steps)
-        {unquote(result), [unquote_splicing(sink_vars)], {unquote_splicing(ctx.svars)}}
-      end
-
-      @doc false
-      def unquote(init)(), do: {unquote_splicing(ctx.firsts)}
-
-      def unquote(name)(x), do: unquote(name)(x, [])
-
-      def unquote(name)(x, opts) when is_list(opts) do
-        if unquote(nif?) and not EHLS.CpuLoop.hw?(opts) do
-          EHLS.CpuLoop.nif(unquote(loop_key), unquote(Macro.escape(regs)), unquote(Macro.escape(nif? && layout(in_t))),
-                           unquote(Macro.escape(nif? && layout(out_spec))), unquote(slice_us), unquote(runtime() || EHLS), x)
-        else
-          unquote(beam)(x, opts)
-        end
-      end
-
-      # the rounds as Elixir (hw:, or no runtime): a function of its own, so that the one above, with no fn in it, can
-      # be C in a module placed with use EHLS, on: :nif that calls the instance (EHLS.NIF.Module)
-      @doc false
-      def unquote(beam)(x, opts) do
-        EHLS.CpuLoop.call(fn i, s -> unquote(step)(i, s) end, unquote(init)(), x, unquote(Macro.escape(ctx.poll)),
-                          unquote(Macro.escape(sink_regs)), opts)
-      end
-    end
+    stream_cpu_instance(name, opts, inputs, arg_names, out_var, out_spec, key, caller, ctx)
   end
 
   defp stream_cpu_instance(name, opts, inputs, arg_names, out_var, out_spec, key, caller, ctx) do
@@ -1213,8 +1122,6 @@ defmodule EHLS.Compiler do
 
   # a join: one element of each side, together, through f; what one side has more waits for the next call
   defp cpu_expr({:zip_with, m, [a, b, fun]}, env, ctx) do
-    if env.loop, do: raise(ArgumentError, "definstance #{env.name}: two streams into one function in an instance with poll: [a, b] |> merge()")
-
     EHLS.Error.at(m[:line], fn ->
       f =
         case fun do
@@ -1253,26 +1160,10 @@ defmodule EHLS.Compiler do
   defp cpu_expr(e, env, ctx) do
     [head | stages] = unpipe_stages(e)
 
-    # [a, b] |> merge(): one stream of the elements of streams of one type
-    {head, stages} =
-      case {head, stages} do
-        {parts, [{:merge, _, a} | rest]} when is_list(parts) and a in [[], nil] -> {{:hw__merge, [], parts}, rest}
-        {parts, _} when is_list(parts) -> raise ArgumentError, "definstance #{env.name}: a list of streams goes into merge()"
-        # poll(x) as normalized, x |> poll()
-        {x, [{:poll, m, a} | rest]} when a in [[], nil] and env.loop -> {{:poll, m, [x]}, rest}
-        _ -> {head, stages}
-      end
-
     {r, ctx} =
       case head do
-        {:hw__merge, _, parts} ->
-          cpu_merge(parts, env, ctx)
-
-        {:poll, _, [t]} ->
-          cpu_poll(t, env, ctx)
-
         {:ticks, _, [rate]} when is_integer(rate) and rate > 0 ->
-          if env.args != [] or ctx.source != nil or env.loop,
+          if env.args != [] or ctx.source != nil,
             do: env.not_yet.("a source besides the instance's argument, or two sources")
 
           {{:list, ctx.src_var, {32, false}}, %{ctx | source: {:ticks, rate}}}
@@ -1294,7 +1185,6 @@ defmodule EHLS.Compiler do
       case List.last(stages) do
         {:hold, _, [h]} when is_atom(h) -> {Enum.drop(stages, -1), {:hold, h}}
         {:run, _, []} -> {Enum.drop(stages, -1), :run}
-        {:output, _, [target]} -> {Enum.drop(stages, -1), {:output, target}}
         _ -> {stages, nil}
       end
 
@@ -1312,14 +1202,9 @@ defmodule EHLS.Compiler do
         {res, ctx}
 
       {:run, _} ->
-        if env.loop, do: env.not_yet.("run in an instance with poll")
         {:sunk, ctx}
 
-      {{:output, target}, {:list, v, t}} ->
-        cpu_sink(target, v, t, env, ctx)
-
       {{:hold, h}, {:list, v, t}} ->
-        if env.loop, do: env.not_yet.("hold in an instance with poll")
         if match?({:arg, _}, t), do: raise(ArgumentError, "definstance #{env.name}: hold(#{h}) of an argument: put a function before it")
         hv = Macro.unique_var(:hw_hold, __MODULE__)
         step = quote(do: unquote(hv) = if(unquote(v) == [], do: unquote(hv), else: :lists.last(unquote(v))))
@@ -1411,7 +1296,6 @@ defmodule EHLS.Compiler do
     list = Macro.unique_var(:hw_list, __MODULE__)
     xv = Macro.unique_var(:hw_x, __MODULE__)
     ctx = %{ctx | steps: ctx.steps ++ [quote(do: unquote(list) = unquote(in_var))], kernels: ctx.kernels ++ level_kernels ++ window_kernels}
-    ctx = if loop_c?(env), do: loop_segment(stages, types, fused, states, cpu, in_var, in_type, list, out_spec, env, ctx), else: ctx
 
     if cpu_code(env) == :nif do
       cpu_segment_nif(stages, types, fused, states, cpu, list, env, ctx)
@@ -1420,307 +1304,15 @@ defmodule EHLS.Compiler do
     end
   end
 
-  # the time a loop instance's C runs before it gives its state back (ms): EHLS_NIF_SLICE_MS (ehls.compile --target cpu
-  # passes the application's on), else config :elixir_hls, nif_slice_ms:, else 2
-  defp nif_slice_ms do
-    ms =
-      case System.get_env("EHLS_NIF_SLICE_MS") do
-        v when v in [nil, ""] -> Application.get_env(:elixir_hls, :nif_slice_ms, 2)
-        v -> String.to_integer(v)
-      end
-
-    unless is_integer(ms) and ms in 1..1000, do: raise(ArgumentError, "nif_slice_ms: 1 to 1000 (ms), got #{inspect(ms)}")
-    ms
-  end
-
   # how the stages of an instance on the CPU run: on: :beam / :nif as said (:nif as Elixir without a runtime with NIFs:
-  # mix test on the host), on: :cpu as EHLS.cpu_code/0; a loop instance as Elixir (its C comes as one loop, later)
+  # mix test on the host), on: :cpu as EHLS.cpu_code/0
   defp cpu_code(env) do
     cond do
-      # a loop instance's C is its loop's (EHLS.CpuLoop.nif/7), not one of each segment
-      Map.get(env, :loop) -> :beam
       Map.get(env, :code) == :beam -> :beam
       Map.get(env, :code) == :nif -> if(runtime(), do: :nif, else: :beam)
       true -> EHLS.cpu_code()
     end
   end
-
-  # a loop instance placed as C (on: :nif, or on: :cpu with cpu: :nif): its description and its C's restrictions
-  defp loop_c?(env), do: Map.get(env, :loop) == true and (Map.get(env, :code) || EHLS.cpu_code()) == :nif
-
-  # does the body of an instance on the CPU poll registers (a loop instance)? poll({...}), poll(input(:r)),
-  # poll(now_ms()); not when a defhls of the module is called poll
-  defp loop_body?(body, all_fns) do
-    {_, found?} =
-      Macro.prewalk(body, false, fn
-        {:poll, _, [arg]} = node, found? -> {node, found? or poll_arg?(arg, all_fns)}
-        node, found? -> {node, found?}
-      end)
-
-    found?
-  end
-
-  defp poll_arg?(arg, all_fns) do
-    :poll not in all_fns and
-      case arg do
-        {:{}, _, _} -> true
-        {a, b} when not is_atom(a) or not is_atom(b) -> true
-        {:input, _, [r]} when is_atom(r) -> true
-        {:now_ms, _, a} when a in [[], nil] -> true
-        _ -> false
-      end
-  end
-
-  # the body of a loop instance without its own ends (its poll and its output sinks), for the checks of an instance on
-  # the CPU
-  defp loop_ends_out(body, all_fns) do
-    if loop_body?(body, all_fns) do
-      Macro.prewalk(body, fn
-        {:poll, m, [_]} -> {:hw__poll, m, []}
-        {:|>, _, [x, {:output, _, [r]}]} when is_atom(r) or is_list(r) -> x
-        {:output, _, [x, r]} when is_atom(r) or is_list(r) -> x
-        node -> node
-      end)
-    else
-      body
-    end
-  end
-
-  defp cpu_registers(pkgs) do
-    for pkg <- pkgs, reduce: %{} do
-      acc ->
-        widths = for %{kind: :register, name: n, width: w} <- Map.get(pkg, :endpoints, []), into: %{}, do: {n, w}
-
-        for %{name: n, mode: m} <- pkg.registers, reduce: acc do
-          acc ->
-            entry = {pkg.gateware, m, Map.get(widths, n, 32)}
-            Map.update(acc, n, [entry], &(&1 ++ [entry]))
-        end
-    end
-  end
-
-  # a register of the packages the CPU reads (:r) or writes (:w): {gateware (an atom, as :hw_kernels.reg/2 takes it),
-  # width}
-  defp cpu_register!(env, r, mode) do
-    case Map.get(env.registers, r, []) do
-      [] ->
-        raise ArgumentError, "definstance #{env.name}: no package of the module has a register #{inspect(r)} (use EHLS, blocks: [...])"
-
-      [{gw, ^mode, w}] ->
-        {String.to_atom(gw), w}
-
-      [{_, _, _}] ->
-        {other, verb} = if mode == :r, do: {"writes", "poll reads"}, else: {"reads", "output writes"}
-        raise ArgumentError, "definstance #{env.name}: #{inspect(r)} is a register the CPU #{other}; #{verb} the other kind"
-
-      _ ->
-        raise ArgumentError, "definstance #{env.name}: two packages have a register #{inspect(r)}"
-    end
-  end
-
-  # poll({input(:r), now_ms(), ...}): a sample of the registers (and the CPU's time in ms, 32 bits) each round, read in
-  # the tuple's order
-  defp cpu_poll(t, env, ctx) do
-    if ctx.poll != nil, do: env.not_yet.("a second poll")
-
-    {items, one?} =
-      case t do
-        {:{}, _, [_]} -> raise ArgumentError, "definstance #{env.name}: poll of one register or time without a tuple: poll(input(:r))"
-        {:{}, _, items} when items != [] -> {items, false}
-        {a, b} -> {[a, b], false}
-        {:input, _, _} -> {[t], true}
-        {:now_ms, _, _} -> {[t], true}
-        _ -> raise ArgumentError, "definstance #{env.name}: poll takes input(:register), now_ms() or a tuple of them, not #{Macro.to_string(t)}"
-      end
-
-    reads =
-      for i <- items do
-        case i do
-          {:now_ms, _, a} when a in [[], nil] ->
-            :now_ms
-
-          {:input, _, [r]} when is_atom(r) ->
-            {gw, w} = cpu_register!(env, r, :r)
-            {gw, r, w}
-
-          other ->
-            raise ArgumentError, "definstance #{env.name}: poll reads input(:register) and now_ms(), not #{Macro.to_string(other)}"
-        end
-      end
-
-    types = for r <- reads, do: if(r == :now_ms, do: {32, false}, else: {elem(r, 2), false})
-    type = if one?, do: hd(types), else: {:tuple, types}
-    ctx = %{ctx | loop_types: Map.put(ctx.loop_types, ctx.poll_var, type)}
-    {{:list, ctx.poll_var, type}, %{ctx | poll: if(one?, do: {:one, hd(reads)}, else: reads)}}
-  end
-
-  defp cpu_merge(parts, env, ctx) do
-    if parts == [], do: raise(ArgumentError, "definstance #{env.name}: merge() of no stream: [a, b] |> merge()")
-    streams = MapSet.new(Map.keys(ctx.vars))
-
-    {lists, ctx} =
-      Enum.map_reduce(parts, ctx, fn p, ctx ->
-        case cpu_expr(EHLS.Join.normalize(p, streams), env, ctx) do
-          {{:list, v, t}, ctx} -> {{v, t}, ctx}
-          {:sunk, _} -> raise ArgumentError, "definstance #{env.name}: a stream into merge ends in a sink"
-        end
-      end)
-
-    for {_, {:arg, a}} <- lists,
-        do: raise(ArgumentError, "definstance #{env.name}: #{a} goes into merge as it is: put a function before it (its type)")
-
-    [{_, t} | _] = lists
-
-    for {_, t2} <- lists, t2 != t,
-        do: raise(ArgumentError, "definstance #{env.name}: merge takes streams of one type, not #{type_name(t)} and #{type_name(t2)}")
-
-    mv = Macro.unique_var(:hw_merged, __MODULE__)
-    step = quote(do: unquote(mv) = :lists.append(unquote(Enum.map(lists, &elem(&1, 0)))))
-    op = {:merge, Enum.map(lists, &elem(&1, 0)), mv}
-    {{:list, mv, t}, %{ctx | steps: ctx.steps ++ [step], loop_ops: ctx.loop_ops ++ [op], loop_types: Map.put(ctx.loop_types, mv, t)}}
-  end
-
-  # output(:r) / output([:r1, :r2, ...]) in a loop instance: each element written into registers the CPU writes, an
-  # integer into one, a tuple's fields one each in the list's order
-  defp cpu_sink(target, v, t, env, ctx) do
-    unless env.loop, do: env.not_yet.("output without poll")
-
-    names =
-      case target do
-        r when is_atom(r) -> [r]
-        rs when is_list(rs) and rs != [] -> if(Enum.all?(rs, &is_atom/1), do: rs)
-        _ -> nil
-      end || raise(ArgumentError, "definstance #{env.name}: output takes a register (:r) or a list of them, not #{Macro.to_string(target)}")
-
-    regs = for r <- names, {gw, w} = cpu_register!(env, r, :w), do: {gw, r, w}
-
-    specs =
-      case t do
-        {:tuple, specs} -> specs
-        {w, _} = spec when is_integer(w) -> [spec]
-        {:arg, a} -> raise ArgumentError, "definstance #{env.name}: #{a} into output as it is: put a function before it (its type)"
-        other -> raise ArgumentError, "definstance #{env.name}: #{type_name(other)} into registers: an integer, or a tuple of integers"
-      end
-
-    if length(specs) != length(regs),
-      do: raise(ArgumentError, "definstance #{env.name}: #{type_name(t)} into #{length(regs)} register(s): one for each field")
-
-    for {spec, {_, r, rw}} <- Enum.zip(specs, regs) do
-      case spec do
-        {w, _} when is_integer(w) and w <= rw -> :ok
-        {w, _} when is_integer(w) -> raise ArgumentError, "definstance #{env.name}: a field of #{w} bits into #{r}, a register of #{rw}"
-        other -> raise ArgumentError, "definstance #{env.name}: #{type_name(other)} into #{r}: a register takes an integer"
-      end
-    end
-
-    {:sunk, %{ctx | sinks: ctx.sinks ++ [{v, regs}], loop_ops: ctx.loop_ops ++ [{:sink, v, regs}], loop_types: Map.put(ctx.loop_types, v, t)}}
-  end
-
-  # a pipe of a loop instance as its kernels (their C, one after the other, for the loop's C): each stage's kernel and
-  # initial state words; the layouts must meet (the C does not pack again between them)
-  defp loop_segment(stages, types, fused, states, cpu, in_var, in_type, list, out_spec, env, ctx) do
-    {in_spec, _} = hd(types)
-
-    unless match?({:arg, _}, in_type) or EHLS.layout(in_type) == EHLS.layout(in_spec),
-      do: env.not_yet.("a stream of #{type_name(in_type)} into #{hd(stages).name}, which takes #{type_name(in_spec)}, in an instance with poll")
-
-    kernels =
-      Enum.zip([stages, types, EHLS.Pipeline.initial_states(fused)])
-      |> Enum.map(fn {stage, {tin, tout}, init} ->
-        info = Map.fetch!(cpu, stage.name)
-        if stage[:agent], do: env.not_yet.("an agent's function in an instance with poll")
-        if cpu_defaults(stage, info, env.not_yet) != [], do: env.not_yet.("a stage with levels (#{stage.name}) in an instance with poll")
-        words = if info.state? and init != nil, do: EHLS.__init_words__(init, Map.fetch!(states, stage.name), :own), else: nil
-        %{kernel: "#{env.module}.#{stage.name}", words: words, in: tin, out: tout}
-      end)
-
-    for [a, b] <- Enum.chunk_every(kernels, 2, 1, :discard), EHLS.layout(a.out) != EHLS.layout(b.in),
-        do: env.not_yet.("#{type_name(a.out)} into a stage taking #{type_name(b.in)} (a widening between kernels) in an instance with poll")
-
-    in_t = if match?({:arg, _}, in_type), do: in_spec, else: in_type
-    # the argument is packed once, as its first consumer takes it: every consumer the same
-    prev = Map.get(ctx.loop_types, in_var)
-
-    if match?({:arg, _}, in_type) and prev != nil and EHLS.layout(prev) != EHLS.layout(in_t),
-      do: env.not_yet.("the argument as #{type_name(prev)} and as #{type_name(in_t)} (into #{hd(stages).name}), in an instance with poll as C")
-
-    types = ctx.loop_types |> Map.put(in_var, in_t) |> Map.put(list, out_spec)
-    %{ctx | loop_ops: ctx.loop_ops ++ [{:stages, in_var, list, kernels}], loop_types: types}
-  end
-
-  # the loop's description for its C (`--target cpu`: <out>/cpu/<module>_<name>.loop, read by EHLS.NIF.registry/1):
-  # the variables (an element's packed bytes each; 0 the argument, 1 the poll), the poll's fields, the operations in
-  # order, the value, the registers by name (their numbers are the runtime's, given at the call)
-  defp write_loop(name, a_var, out_var, out_spec, ctx, caller, c?) do
-    dir = EHLS.out_dir(caller.module)
-
-    if dir != nil and System.get_env("EHLS_TARGET") == "cpu" and c? do
-      types = Map.put(ctx.loop_types, out_var, out_spec)
-      vars = Enum.uniq([a_var, ctx.poll_var | Enum.flat_map(ctx.loop_ops, &loop_op_vars/1)] ++ [out_var])
-      id = Map.new(Enum.with_index(vars))
-      bytes = fn v -> EHLS.packed_size(Map.fetch!(types, v)) end
-
-      polls = case ctx.poll do
-        {:one, r} -> [r]
-        rs -> rs
-      end
-
-      poll_regs = for {_, r, _} = p <- polls, do: {p, r}
-      sink_regs = for {:sink, _, regs} <- ctx.loop_ops, reg <- regs, do: reg
-      regs = Enum.map(poll_regs, fn {{gw, r, _}, _} -> [gw, r] end) ++ Enum.map(sink_regs, fn {gw, r, _} -> [gw, r] end)
-
-      {poll_fields, _} =
-        polls
-        |> Enum.zip(packed_fields(Map.fetch!(types, ctx.poll_var)))
-        |> Enum.map_reduce(0, fn
-          {:now_ms, {off, b}}, i -> {%{off: off, bytes: b, reg: -1, width: 32}, i}
-          {{_, _, w}, {off, b}}, i -> {%{off: off, bytes: b, reg: i, width: w}, i + 1}
-        end)
-
-      {ops, _} =
-        Enum.map_reduce(ctx.loop_ops, length(poll_regs), fn
-          {:stages, i, o, ks}, n ->
-            {%{op: "stages", in: id[i], out: id[o], kernels: for(k <- ks, do: %{kernel: k.kernel, words: k.words})}, n}
-
-          {:merge, is, o}, n ->
-            {%{op: "merge", ins: Enum.map(is, &id[&1]), out: id[o]}, n}
-
-          {:sink, v, rs}, n ->
-            fs = for {{_, _, w}, {off, b}, {fw, signed}, j} <-
-                       Enum.zip([rs, packed_fields(Map.fetch!(types, v)), flat(Map.fetch!(types, v)), n..(n + length(rs) - 1)//1]),
-                     do: %{off: off, bytes: b, reg: j, width: w, sbits: if(signed, do: fw, else: 0)}
-
-            {%{op: "sink", var: id[v], fields: fs}, n + length(rs)}
-        end)
-
-      loop = %{
-        name: "#{inspect(caller.module)}.#{name}",
-        vars: Enum.map(vars, bytes),
-        arg: id[a_var],
-        poll: id[ctx.poll_var],
-        poll_fields: poll_fields,
-        ops: ops,
-        value: id[out_var],
-        regs: regs
-      }
-
-      base = inspect(caller.module) |> Macro.underscore() |> String.replace("/", "_")
-      File.write!(Path.join(dir, "#{base}_#{name}.loop"), JSON.encode!(loop))
-    end
-
-    :ok
-  end
-
-  defp loop_op_vars({:stages, i, o, _}), do: [i, o]
-  defp loop_op_vars({:merge, is, o}), do: is ++ [o]
-  defp loop_op_vars({:sink, v, _}), do: [v]
-
-  # the fields of an element in the packed format: {offset, bytes} of each integer, in order
-  defp packed_fields(spec) do
-    {fs, _} = Enum.map_reduce(flat(spec), 0, fn f, off -> {{off, EHLS.packed_size(f)}, off + EHLS.packed_size(f)} end)
-    fs
-  end
-
 
   # what a level wired into a stage is on the CPU: an integer, or g(:value) read at the call
   defp cpu_defaults(stage, info, not_yet) do
@@ -2914,7 +2506,10 @@ defmodule EHLS.Compiler do
     kguards = for {_, kvar, _} <- level_args, do: quote(do: is_integer(unquote(kvar)))
     guard = Enum.reduce(kguards, quote(do: is_list(unquote(list))), fn g, acc -> quote(do: unquote(acc) and unquote(g)) end)
 
+    write_call = write_call(caller, name, [], {32, false}, nil, skip: "a stream function", arity: 1 + length(level_args))
+
     quote do
+      unquote(write_call)
       unquote_splicing(filter_kernels)
       unquote_splicing(level_kernels)
       unquote_splicing(window_kernels)
@@ -3021,7 +2616,9 @@ defmodule EHLS.Compiler do
     specs = for {var, type, nil} <- params, do: {var, spec!(type)}
     hw = inlined(body, name, caller)
 
-    register_fn(caller, name, for({{v, _, _}, s} <- specs, do: {v, s}), ret, hw)
+    params_hw = for({{v, _, _}, s} <- specs, do: {v, s})
+    register_fn(caller, name, params_hw, ret, hw)
+    write_call = write_call(caller, name, params_hw, ret, hw)
 
     tab_fun = fn t -> String.to_atom("__hw_table_#{name}_#{t}") end
     {cpu_body, tables} = cpu_tables(body, tab_fun)
@@ -3036,6 +2633,8 @@ defmodule EHLS.Compiler do
       |> Enum.reduce(true, fn g, acc -> quote(do: unquote(acc) and unquote(g)) end)
 
     quote do
+      unquote(write_call)
+
       def unquote(name)(unquote_splicing(vars)) when unquote(guard) do
         unquote_splicing(wraps)
         unquote(wrap_code(cpu_body, ret))
@@ -3133,7 +2732,11 @@ defmodule EHLS.Compiler do
         other -> other
       end)
 
+    write_call = write_call(caller, name, [], ret_spec, nil, skip: "a window (tuple(t, n) of a stream's elements)", arity: 1)
+
     quote do
+      unquote(write_call)
+
       def unquote(name)(unquote(wvar)) when is_tuple(unquote(wvar)) and tuple_size(unquote(wvar)) == unquote(n) do
         unquote(wrap_code(cpu_body, ret_spec))
       end
@@ -3426,6 +3029,19 @@ defmodule EHLS.Compiler do
 
     table_funs = table_funs(tables, tab_fun, name)
 
+    # what a module placed as C calls as typed C: f(x) or f(x, s) -> {y, s}, without levels, memories or an output list
+    # (the others only described, with the reason)
+    cpu_arity = 1 + if(state_var, do: 1, else: 0) + length(level_args)
+
+    write_call =
+      cond do
+        tuple != nil -> write_call(caller, name, [], ret_spec, nil, skip: "a state holding memories", arity: cpu_arity)
+        memories != [] -> write_call(caller, name, [], ret_spec, nil, skip: "memories in its state", arity: cpu_arity)
+        level_args != [] -> write_call(caller, name, [], ret_spec, nil, skip: "level arguments", arity: cpu_arity)
+        state_var -> write_call(caller, name, [{arg, arg_spec}, {elem(state_var, 0), state_spec}], {:tuple, [ret_spec, state_spec]}, hw)
+        true -> write_call(caller, name, [{arg, arg_spec}], ret_spec, hw)
+      end
+
     write_hw =
       if dir = EHLS.out_dir(caller.module) do
         mem_params = for {mv, _, size, spec} <- memories, do: {mv, {:memory, size, spec}}
@@ -3488,6 +3104,7 @@ defmodule EHLS.Compiler do
       tuple ->
         quote do
           unquote(write_hw)
+          unquote(write_call)
           unquote(tuple_cpu(name, tuple, arg_spec, ret_spec, lvars, lwraps, tab_fun))
           unquote_splicing(table_funs)
         end
@@ -3501,6 +3118,7 @@ defmodule EHLS.Compiler do
 
         quote do
           unquote(write_hw)
+          unquote(write_call)
 
           def unquote(name)(unquote(var), {unquote(state_var), unquote_splicing(mvars)}, unquote_splicing(lvars)) when unquote(guard) do
             unquote(var) = unquote(wrap_code(var, arg_spec))
@@ -3520,6 +3138,7 @@ defmodule EHLS.Compiler do
       state_var ->
         quote do
           unquote(write_hw)
+          unquote(write_call)
 
           # CPU: one step, {output, next state}
           def unquote(name)(unquote(var), unquote(state_var), unquote_splicing(lvars)) when unquote(guard) do
@@ -3537,6 +3156,7 @@ defmodule EHLS.Compiler do
       true ->
         quote do
           unquote(write_hw)
+          unquote(write_call)
 
           def unquote(name)(unquote(var), unquote_splicing(lvars)) when unquote(guard) do
             unquote(var) = unquote(wrap_code(var, arg_spec))
@@ -3549,16 +3169,103 @@ defmodule EHLS.Compiler do
     end
   end
 
-  @doc false
-  # Runs while the module body is evaluated (table attributes are set by then): the kernel's
-  # MLIR and its description (.sig, JSON) for mix ehls.compile.
-  def __write_kernel__(file, line, dir, sig, params, result, body, tables) do
-    EHLS.Error.compile(file, line, fn -> write_kernel(dir, sig, params, result, body, tables) end)
+  # A defhls a module placed as C (EHLS.NIF.Module) calls as typed C (elixir-hls-dev#247): with the CPU target
+  # (mix ehls.compile --target cpu), its MLIR with every argument a parameter, and its description, in <dir>/calls/.
+  # Written for every defhls of the pass; EHLS.NIF.Module.Gen makes C of the ones a placed module reaches.
+  # opts: skip (a reason: only the description, with it) and arity (the CPU function's, when params do not give it)
+  defp write_call(caller, name, params, ret, hw, opts \\ []) do
+    dir = EHLS.out_dir(caller.module)
+
+    if dir && System.get_env("EHLS_TARGET") == "cpu" do
+      hw_tables = if hw, do: tables_of(hw), else: []
+      tables_ast = if hw, do: for(t <- hw_tables ++ (attrs_of(hw) -- hw_tables), do: {t, {:@, [], [{t, [], nil}]}}), else: []
+      module = inspect(caller.module)
+      specs = [ret | Enum.map(params, &elem(&1, 1))]
+
+      desc = %{
+        module: module,
+        function: name,
+        arity: opts[:arity] || length(params),
+        kernel: call_name(module, name, opts[:arity] || length(params)),
+        args: Enum.map(params, fn {_, s} -> spec_name(s) end),
+        # an argument written _x: neither cut nor checked by the function, so not read by its typed C either
+        used: Enum.map(params, fn {v, _} -> not String.starts_with?(Atom.to_string(v), "_") end),
+        ret: spec_name(ret),
+        lane: if(Enum.any?(specs, &wider_than_port?/1), do: 64, else: 32)
+      }
+
+      desc = if s = opts[:skip], do: Map.put(desc, :skip, s), else: desc
+
+      quote do
+        EHLS.__write_call__(
+          unquote(Path.join(dir, "calls")),
+          unquote(Macro.escape(desc)),
+          unquote(Macro.escape(params)),
+          unquote(Macro.escape(ret)),
+          unquote(Macro.escape(hw)),
+          unquote(tables_ast)
+        )
+      end
+    end
   end
 
-  defp write_kernel(dir, sig, params, result, body, attrs) do
+  @doc false
+  # Runs while the module body is evaluated: a callable's MLIR (<kernel>.mlir) and its description (<kernel>.json).
+  # One that cannot be typed C (a list, a u64 value, a table that stays a table, MLIR the function does not lower to)
+  # gets only the description, with the reason in "skip": its callers run it as term-level C. It never stops the
+  # compile: the function is a circuit's or the BEAM's as before.
+  def __write_call__(dir, desc, params, result, body, attrs) do
     File.mkdir_p!(dir)
-    # an integer attribute is a constant where the body reads it; a list one a table
+
+    skip =
+      cond do
+        desc[:skip] -> desc.skip
+        flat(result) == [] -> "an empty result (no value in it)"
+        Enum.any?([result | Enum.map(params, &elem(&1, 1))], &has_list?/1) -> "a list (an output list)"
+        Enum.any?([result | Enum.map(params, &elem(&1, 1))], &has_u64?/1) -> "a u64 value (AtomVM's int64 holds less)"
+        true -> nil
+      end
+
+    desc =
+      if skip do
+        Map.put(desc, :skip, skip)
+      else
+        try do
+          {body, tables} = attr_tables(body, attrs)
+
+          case EHLS.MLIR.function(desc.kernel, params, result, body, tables, desc.lane) do
+            {mlir, nil} ->
+              File.write!(Path.join(dir, "#{desc.kernel}.mlir"), mlir)
+              desc
+
+            {_, _space} ->
+              Map.put(desc, :skip, "a table that stays a table (a memory space)")
+          end
+        rescue
+          e -> Map.put(desc, :skip, "no MLIR: " <> (Exception.message(e) |> String.split("\n") |> hd()))
+        end
+      end
+
+    File.write!(Path.join(dir, "#{desc.kernel}.json"), JSON.encode!(desc))
+  end
+
+  # a callable's C name: the kernel's, with the arity and a hash of the function's identity, so that two never meet
+  # (Foo.bar_baz and FooBar.baz have one kernel name) nor meet a kernel's, whatever the order of the compiles
+  defp call_name(module, name, arity) do
+    id = :crypto.hash(:sha256, "#{module}.#{name}/#{arity}") |> Base.encode16(case: :lower) |> binary_part(0, 8)
+    "#{kernel_name(module, name)}__c#{arity}_#{id}"
+  end
+
+  defp has_list?({:tuple, specs}), do: Enum.any?(specs, &has_list?/1)
+  defp has_list?({:list, _, _}), do: true
+  defp has_list?(_), do: false
+
+  defp has_u64?({:tuple, specs}), do: Enum.any?(specs, &has_u64?/1)
+  defp has_u64?({64, false}), do: true
+  defp has_u64?(_), do: false
+
+  # the module's attributes a body reads: an integer is a constant where the body reads it, a list a table
+  defp attr_tables(body, attrs) do
     {consts, tables} = Enum.split_with(attrs, fn {_, v} -> is_integer(v) end)
     consts = Map.new(consts)
 
@@ -3572,6 +3279,20 @@ defmodule EHLS.Compiler do
 
     for {a, v} <- others,
         do: raise(ArgumentError, "defhls: @#{a} is #{inspect(v)}: the circuit takes an integer (a constant) or a list of integers (a table)")
+
+    {body, tables}
+  end
+
+  @doc false
+  # Runs while the module body is evaluated (table attributes are set by then): the kernel's
+  # MLIR and its description (.sig, JSON) for mix ehls.compile.
+  def __write_kernel__(file, line, dir, sig, params, result, body, tables) do
+    EHLS.Error.compile(file, line, fn -> write_kernel(dir, sig, params, result, body, tables) end)
+  end
+
+  defp write_kernel(dir, sig, params, result, body, attrs) do
+    File.mkdir_p!(dir)
+    {body, tables} = attr_tables(body, attrs)
 
     # a pure function whose tables all folded to constants (unrolled) needs no memory space,
     # so no dummy state either (unless it takes or makes tuples)

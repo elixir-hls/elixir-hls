@@ -107,7 +107,7 @@ defmodule Mix.Tasks.Ehls.New do
     defp deps do
       [
         # the target, the Tang Primer 25K: it brings elixir-hls and atomvm-tang25k
-        {:atomvm_tang25k_hls, "~> 0.2"}
+        {:atomvm_tang25k_hls, "~> 0.3"}
       ]
     end
   end

@@ -119,16 +119,6 @@ defmodule EHLS.Pipeline do
   application's instances on the computer, without a board. `on: :beam` and `on: :nif` place an instance on the CPU as
   Elixir or as C, whatever `cpu:` says (`:nif` runs as Elixir where there is no runtime with NIFs: `mix test`).
 
-  **An instance that polls registers** (`poll(...)` in its body, `EHLS.CpuLoop`) is no process: `f(x)` runs in the
-  caller, from the initial states, until the instance's value has an element, its answer. `poll({input(:r), now_ms()})`
-  samples registers of the module's packages (and the CPU's time in ms) each round, `[a, b] |> merge()` puts the
-  argument's element and the samples into one stream (of one type), and `output(:r)` / `output([:r1, :r2])` writes
-  each element of a stream into registers (a tuple's fields one each, in order). `f(x, hw: module)` reads and writes
-  through `module.read/1`, `write/2`, `now_ms/0` instead of the runtime (a model in tests). The stages keep their own
-  deadlines on the polled time: the call has none. With `on: :nif` and the runtime's NIFs, the whole loop runs as C,
-  one NIF call for up to the build's slice of rounds (`mix ehls.compile --nif-slice-ms N`, else `config :elixir_hls,
-  nif_slice_ms:`, else 2 ms), again until the answer.
-
   Its stream comes from its argument or from `ticks(rate)` (a timer in the process, from its start; then
   `radio(:out, n)` waits for the next n elements, `radio(:request, :out, n)` sends `{radio, :out, binary}`; with
   `buffer:` elements waiting the timer waits too, as `overflow: :wait`, or with `overflow: :drop` goes on and what does

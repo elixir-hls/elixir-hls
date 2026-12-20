@@ -20,7 +20,11 @@ defmodule Mix.Tasks.Ehls.Verilog do
     * every plain value port of theirs (`c:EHLS.Blocks.level_ports/1` with one of `ports:`, its name), an input or
       an output (0 when the instance does not drive it); the clocks and resets of the instance's `clock_domain`s are
       among them;
-    * each memory a package shares with the CPU (`{:memory, ...}` in `c:EHLS.Blocks.endpoints/1`) as a word port on
+    * each of their wires (`{:wire, width}`) the instance reads, an input, or drives, an output, and each clock a
+      module of theirs drives (`{:clock, :module, period}`) that one of its `clock_domain`s uses, an input, named as
+      in the package: by itself the module has no other side for them (a package whose circuits are connected by
+      wires can so write each of them out);
+    * each memory a package shares with the CPU (`{:memory, ...}` in `c:EHLS.Blocks.endpoints/1`) and the instance uses as a word port on
       `sys_clk`, as the SoC backend lays it out (32-bit words, the elements packed little-endian): `<name>_adr`, and
       `<name>_dat_w` with `<name>_we` (any bit writes the whole word) for a `:w` memory, `<name>_dat_r` (a clock
       later) for an `:r` one; `c:EHLS.Blocks.memory_ports/1` names them otherwise; with them `sys_clk`, and

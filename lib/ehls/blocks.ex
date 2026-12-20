@@ -122,6 +122,10 @@ defmodule EHLS.Blocks do
   them by number (`:hw_kernels.reg(gateware, name)`, the runtime's `reg_read/1`, `reg_write/2`),
   so that a simple block needs no code of its own in the VM. The SoC backend says what a name
   is in its circuit (LiteX: the CSR `<gateware>_<name>`).
+
+  Write the access as it is, `runtime().reg_read(:hw_kernels.reg(gateware, name))`, without
+  keeping the numbers yourself: in a module placed as C the build turns the name into its number
+  (a constant for literal names, a table of the C for names in terms).
   """
   @callback registers() :: %{atom() => :r | :w}
 
@@ -235,7 +239,11 @@ defmodule EHLS.Blocks do
       package's circuits do not read or drive them;
     * `{:clock, :module, period_ns}`: a clock that a port of one of the package's Verilog modules drives (a
       PLL's or a divider's output), for `clock_domain(..., clock: name)`; asynchronous to the other clocks. Its
-      period is the module's to constrain (its `sdc:`), not the backend's.
+      period is the module's to constrain (its `sdc:`), not the backend's. `{:clock, :module, period_ns, related:
+      other}`: from the same source as another such clock, edges coinciding, an integer ratio of the periods (one
+      PLL's outputs, a divider's); the circuits cross between their domains with `cdc(..., mode: :related)`, one
+      register, and the module's `sdc:` times the two together. The clock named names none itself; several may
+      name the same one, and are then related to each other too.
 
   The registers are the package's `registers/0` as well (the runtime's `reg_read` / `reg_write`).
   """
@@ -551,7 +559,7 @@ defmodule EHLS.Blocks do
 
     bound = for m <- described, p <- m.ports, p[:endpoint] != nil, do: {m.name, p}
 
-    for {name, {:clock, :module, _}} <- endpoints do
+    for {name, e} <- endpoints, match?({:clock, :module, _}, module_clock(e)) do
       case for({m, %{kind: :clock, endpoint: ^name} = p} <- bound, do: "#{m}.#{p.port}") do
         [_] -> :ok
         [] -> bad.("the clock #{name} ({:clock, :module, period}) is driven by no module port: {:out, #{inspect(name)}}")
@@ -611,6 +619,7 @@ defmodule EHLS.Blocks do
       {:out, name} when is_atom(name) ->
         case endpoints[name] do
           {:clock, :module, _} -> %{port: port, direction: :out, kind: :clock, endpoint: name}
+          {:clock, :module, _, _} -> %{port: port, direction: :out, kind: :clock, endpoint: name}
           {:wire, _} -> bad.("{:out, #{inspect(name)}}: give the clock the module drives the wire on, {:out, #{inspect(name)}, clock: c}")
           _ -> bad.("{:out, #{inspect(name)}}: no wire or {:clock, :module, period} of the package")
         end
@@ -619,7 +628,7 @@ defmodule EHLS.Blocks do
         unless match?({:wire, _}, endpoints[name]), do: bad.("{:out, #{inspect(name)}, ...}: no wire of the package ({:wire, width})")
         clock = Keyword.keyword?(opts) && Keyword.keys(opts) == [:clock] && opts[:clock]
 
-        unless clock == :sys or match?({:clock, _, _}, endpoints[clock]),
+        unless clock == :sys or match?({:clock, _, _}, endpoints[clock]) or match?({:clock, :module, _, _}, endpoints[clock]),
           do: bad.("{:out, #{inspect(name)}, clock: c}: c is :sys or a clock of the package, got #{inspect(opts)}")
 
         %{port: port, direction: :out, kind: :wire, endpoint: name, clock: clock}
@@ -656,12 +665,13 @@ defmodule EHLS.Blocks do
         {name, {:bus, pins}} -> {name, {:bus, pins, []}}
         {name, {:bus, pins, opts}} -> {name, {:bus, pins, opts}}
         {name, {:clock, pin, period}} -> {name, {:clock, pin, period}}
+        {name, {:clock, :module, period, opts}} -> {name, {:clock, :module, period, opts}}
         {name, {:pads, pins}} -> {name, {:pads, pins, []}}
         {name, {:pads, pins, opts}} -> {name, {:pads, pins, opts}}
         {name, other} -> bad.("#{inspect(name)}: {:register, :r | :w, width[, written: name]}, {:source, type, buffer: depth}, " <>
                               "{:memory, :r | :w, type, depth[, at: offset]}, {:sink, type}, {:port, :in | :out, width}, {:wire, width}, " <>
                               "{:pins, :in | :out, pins[, opts]}, {:bus, pins[, opts]}, {:pads, pins[, opts]}, {:clock, pin, period_ns} or " <>
-                              "{:clock, :module, period_ns}, " <>
+                              "{:clock, :module, period_ns[, related: clock]}, " <>
                               "got #{inspect(other)}")
       end)
       |> Map.new(fn
@@ -779,6 +789,10 @@ defmodule EHLS.Blocks do
           unless is_number(period) and period >= 0.001, do: bad.("#{name}: a clock's period is in ns, 0.001 (1 ps) or more, got #{inspect(period)}")
           {name, {:clock, :module, period}}
 
+        {name, {:clock, :module, period, opts}} ->
+          unless is_number(period) and period >= 0.001, do: bad.("#{name}: a clock's period is in ns, 0.001 (1 ps) or more, got #{inspect(period)}")
+          {name, {:clock, :module, period, related_clock!(name, period, opts, endpoints, bad)}}
+
         {name, {:pads, pins, opts}} ->
           {name, {:pads, pads_pins!(name, pins, bad), pads_options!(name, opts, bad)}}
 
@@ -792,6 +806,7 @@ defmodule EHLS.Blocks do
     # a pad's timing is against a clock of the package's
     for {name, e} <- checked, timing = pad_timing(e), timing != nil do
       case checked[timing[:clock]] do
+        {:clock, :module, _, _} -> bad.("#{name}: timing: clock: #{inspect(timing[:clock])} is a clock of a Verilog module; a pin's timing is against a clock pin ({:clock, pin, period_ns})")
         {:clock, :module, _} -> bad.("#{name}: timing: clock: #{inspect(timing[:clock])} is a clock of a Verilog module; a pin's timing is against a clock pin ({:clock, pin, period_ns})")
         {:clock, _, _} -> :ok
         _ -> bad.("#{name}: timing: clock: #{inspect(timing[:clock])} is no clock of the package ({:clock, pin, period_ns})")
@@ -1019,6 +1034,37 @@ defmodule EHLS.Blocks do
     end
   end
 
+  # a clock a module drives, as {:clock, :module, period} (related: or not); else nil
+  defp module_clock({:clock, :module, period}), do: {:clock, :module, period}
+  defp module_clock({:clock, :module, period, _}), do: {:clock, :module, period}
+  defp module_clock(_), do: nil
+
+  # related: another clock the package's modules drive, from the same source, edges coinciding (one PLL's outputs, a
+  # divider's): the circuits cross between their domains with cdc mode: :related. One level (the other names none;
+  # several may name the same one, and are related to each other too), an integer ratio of the periods; the SDC that
+  # times them together is the module's (its sdc:)
+  defp related_clock!(name, period, opts, endpoints, bad) do
+    unless Keyword.keyword?(opts) and Keyword.keys(opts) == [:related],
+      do: bad.("#{name}: a module clock's options are [related: clock], got #{inspect(opts)}")
+
+    other = opts[:related]
+
+    case endpoints[other] do
+      {:clock, :module, p} when other != name ->
+        ratio = max(p, period) / min(p, period)
+        unless abs(ratio - round(ratio)) <= 0.001,
+          do: bad.("#{name}: related clocks need an integer ratio of periods, got #{period} and #{p} (#{inspect(other)})")
+
+      {:clock, :module, _, _} when other != name ->
+        bad.("#{name}: related: #{inspect(other)}, which is related to another clock itself: name that one")
+
+      _ ->
+        bad.("#{name}: related: #{inspect(other)} is no other clock of the package's modules ({:clock, :module, period})")
+    end
+
+    [related: other]
+  end
+
   defp json_endpoint(name, {:register, mode, width, written}),
     do: %{name: name, kind: :register, mode: mode, width: width, written: written}
 
@@ -1038,6 +1084,9 @@ defmodule EHLS.Blocks do
     do: Map.merge(%{name: name, kind: :pins, mode: mode, pins: pins, width: length(pins)}, opts)
 
   defp json_endpoint(name, {:bus, pins, opts}), do: Map.merge(%{name: name, kind: :bus, pins: pins, width: length(pins)}, opts)
+  defp json_endpoint(name, {:clock, :module, period, opts}),
+    do: %{name: name, kind: :clock, module: true, pins: [], width: 1, period: period, related: opts[:related]}
+
   defp json_endpoint(name, {:clock, :module, period}), do: %{name: name, kind: :clock, module: true, pins: [], width: 1, period: period}
   defp json_endpoint(name, {:clock, pin, period}), do: %{name: name, kind: :clock, pins: [pin], width: 1, period: period}
 
@@ -1090,6 +1139,10 @@ defmodule EHLS.Blocks do
 
       {name, {:clock, _, _}}, acc ->
         Map.put(acc, name, %{direction: :in, width: 1, ports: [name], pad: :clock})
+
+      # (a clock related to another of the package's: cdc mode: :related between their domains)
+      {name, {:clock, :module, _, opts}}, acc ->
+        Map.put(acc, name, %{direction: :in, width: 1, ports: [name], pad: :clock, related: opts[:related]})
 
       # (a Verilog module's: no level of the circuits)
       {name, {:pads, pins, _}}, acc ->

@@ -57,7 +57,7 @@ struct ehls_nif_module_entry
     int arity;
     int (*fn)(struct ehls_run *r, size_t fo, int rs, term *ret);
     int frame;
-    uint32_t slice_us;     /* the module's own slice (use EHLS, on: :nif, slice_ms:), 0: the build's */
+    uint32_t slice_us;     /* the module's own slice (use EHLS, on: :nif, slice_ms:), 0: the default */
 };
 
 extern const struct ehls_nif_module_entry ehls_nif_module_entries[];
@@ -207,8 +207,7 @@ static inline int ehls_slice_over(struct ehls_run *r)
     if (!r->slicing) {
         return 0;
     }
-    const struct ehls_loop_io *io = ehls_loop_platform_io();
-    return (uint32_t) (io->cycles() - r->t0) >= r->slice;
+    return (uint32_t) (ehls_platform_clock()->cycles() - r->t0) >= r->slice;
 }
 
 /* ---- equality (exact) */
@@ -1309,18 +1308,18 @@ static void ehls_nif_module_init(GlobalContext *glb)
     ehls_rt.ready = 1;
 }
 
-/* a run of the C from an entry: its slice the entry module's, else the build's (kept across its suspensions: a resume
+/* a run of the C from an entry: its slice the entry module's, else the default (kept across its suspensions: a resume
    names its entry) */
 static void ehls_run_start(struct ehls_run *r, Context *ctx, const struct ehls_nif_module_entry *en)
 {
     r->ctx = ctx;
     r->callout = 0;
     r->raised = 0;
-    const struct ehls_loop_io *io = ehls_loop_platform_io ? ehls_loop_platform_io() : NULL;
-    r->slicing = io && io->cycles && io->cycles_per_us;
+    const struct ehls_platform_clock *clk = ehls_platform_clock ? ehls_platform_clock() : NULL;
+    r->slicing = clk && clk->cycles && clk->cycles_per_us;
     if (r->slicing) {
-        r->t0 = io->cycles();
-        r->slice = (en->slice_us ? en->slice_us : ehls_nif_module_slice_us) * io->cycles_per_us;
+        r->t0 = clk->cycles();
+        r->slice = (en->slice_us ? en->slice_us : ehls_nif_module_slice_us) * clk->cycles_per_us;
     }
 }
 

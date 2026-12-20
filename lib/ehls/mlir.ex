@@ -342,7 +342,8 @@ defmodule EHLS.MLIR do
     case expr(k, st) do
       {%V{const: c}, st} when is_integer(c) and c >= 0 -> shift(op, va, c, st)
       {%V{s: false} = vk, st} when op == :>>> -> shift_by(va, vk, st)
-      _ -> raise ArgumentError, "defhls: shift amounts are constants (or unsigned values for >>>)"
+      {%V{s: false} = vk, st} -> shift_left_by(va, vk, st)
+      _ -> raise ArgumentError, "defhls: shift amounts are constants or unsigned values"
     end
   end
 
@@ -956,6 +957,26 @@ defmodule EHLS.MLIR do
       {past, st} = shift(:>>>, a, a.w, st)
       select(inside, v, past, st)
     end
+  end
+
+  # a <<< k with k a value (unsigned): exact, as Elixir's: the width grows by the largest amount k's width allows, so
+  # the amount never reaches it
+  defp shift_left_by(a, k, st) do
+    {a, st} = materialize(a, st)
+    {k, st} = materialize(k, st)
+    w = a.w + Bitwise.bsl(1, k.w) - 1
+
+    # (the widest amount that fits: m bits with a.w + 2^m - 1 <= 64)
+    m = bit_len(@max_width + 1 - a.w) - 1
+
+    if w > @max_width do
+      fix = if m > 0, do: "narrow the amount (k &&& #{Bitwise.bsl(1, m) - 1})", else: "narrow the value shifted"
+      raise ArgumentError, "defhls: <<< by a value of #{k.w} bits makes a value of #{w} bits, wider than #{@max_width}: #{fix}"
+    end
+
+    {a, st} = resize(a, w, st)
+    {k, st} = trunc_or_ext(k, w, false, st)
+    emit("arith.shli", "#{a.name}, #{k.name} : i#{w}", w, a.s, st)
   end
 
   defp compare(op, a, b, st) do

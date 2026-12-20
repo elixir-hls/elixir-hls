@@ -1,5 +1,47 @@
 # Changelog
 
+## 0.3.0 (2026-12-21)
+
+### Removed (breaking)
+
+- Loop instances: `poll(...)`, `merge()`, `output(:r)` and `now_ms()` in a `definstance`, `EHLS.CpuLoop`, and their C
+  (`hwnif:loop/5`, `hw_nif:loop/1`). A polling loop is a plain function; in a module placed `use EHLS, on: :nif` (or
+  reached from one) it is C (#241).
+- The build-wide slice: `mix ehls.compile --nif-slice-ms`, `config :elixir_hls, nif_slice_ms:`. A module placed as C
+  declares its own (`use EHLS, on: :nif, slice_ms: n`); else 2 ms (#241).
+- The runtime's `ehls_loop_io` / `ehls_loop_platform_io()` become `ehls_platform_clock` / `ehls_platform_clock()`, the
+  cycle counter only (the slices' clock) (#241).
+
+### Added
+
+- Related clocks: a package's module clocks from one source, edges coinciding, an integer ratio of periods, declared
+  `{:clock, :module, period, related: other}`, and between their domains `cdc(..., mode: :related)`, one register in
+  the receiving domain, no synchronizer, as hand-written RTL crosses between clocks of one PLL (#237).
+- `x <<< k` with `k` an unsigned value, not only a constant: bits appended at a counted position, a mask of `n` bits.
+  Exact, as Elixir's: the result has `x`'s bits plus the largest amount `k`'s type allows, and over 64 bits the
+  compile stops and says how far to narrow `k` (#257).
+- `mix ehls.verilog --instance` writes an instance connected by its package's wires: the wires it reads or drives,
+  and the module clocks of its `clock_domain`s, are its ports; a shared memory is a port only when the instance uses
+  it (#258).
+
+### Changed
+
+- `mix ehls.new` (ehls_new 0.3.0) makes projects on atomvm_tang25k_hls `~> 0.3`.
+- `mix ehls.compile --target cpu` writes every `defhls` (helpers too) as a callable in `cpu/calls/`: its MLIR with
+  every argument a parameter and a description, or the reason it cannot be typed C (a list, a `u64`, a table that
+  stays a table); `EHLS.NIF.call_source/3` makes its step function and `EHLS.NIF.check_calls/3` checks it against
+  the Elixir function. For modules placed as C to call (#247).
+- A `defhls` a module placed as C reaches runs as its typed C: the arguments' leaves out of the terms, the step
+  function, the result built back; its Core is not lowered (about a twentieth of the code). The build checks each
+  one used against its Elixir function, and the report counts them (`N functions as C (k typed)`) and says why a
+  `defhls` stays term-level (#247).
+- In a module placed as C, `:hw_kernels.reg(gateware, name)` is the register's number of the build: a constant for
+  literal names (a name the build does not have stops the build at its line), a lookup in a table of the C for names
+  in terms (`{no_register, Package, Name}` for one that is not). No call of `hw_kernels` and no cache in the
+  application. The numbers come from the build's `hw/packages.json` (nothing changes without it); the C and
+  `ehls_regs.h` carry the map's identifier, and the firmware build stops when they differ. The report counts them
+  (`registers: n by number, m looked up in the C`) (#250).
+
 ## 0.2.1 (2026-12-19)
 
 - `cdc(..., mode: :snapshot)` is a req/ack handshake on a held word instead of a 4-deep asynchronous FIFO:

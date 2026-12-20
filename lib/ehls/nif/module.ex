@@ -21,7 +21,7 @@ defmodule EHLS.NIF.Module do
 
   **What runs in the C, and what goes back to the BEAM.** Everything the module reaches is C by default, written
   from Core Erlang: its own functions, those of the modules of the build it calls (the application's, the packages',
-  elixir-hls' own such as a loop instance's call), and every BIF or NIF the runtime has (arithmetic, comparisons,
+  elixir-hls' own), and every BIF or NIF the runtime has (arithmetic, comparisons,
   `element`, `byte_size`, the process dictionary, the package's registers ...), on Erlang terms, in the server's
   process. Only what must run in the BEAM is a **call-out**: the C stops where it is, the call runs here as Elixir,
   and the C goes on with its result. That is a function of Elixir's or OTP's own modules (on the board AtomVM's,
@@ -32,8 +32,8 @@ defmodule EHLS.NIF.Module do
 
   **Slices.** The C gives its place back after the slice and is called again at once: the VM runs its other
   processes in between. A run of the C takes the slice of the module it was entered at (its callback, its public
-  function), across its suspensions: the module's own (`use EHLS, on: :nif, slice_ms: n`, 1 to 1000), else the
-  build's (`mix ehls.compile --nif-slice-ms N`, or `config :elixir_hls, nif_slice_ms:`), else 2 ms. What the run
+  function), across its suspensions: the module's own (`use EHLS, on: :nif, slice_ms: n`, 1 to 1000), else 2 ms.
+  What the run
   reaches (a direct call of another server, a reached module) runs under that slice: a server's own slice holds for
   the calls that enter at it (from the BEAM, by message), not for a placed caller's direct call, which takes the
   caller's. A call that ends within its

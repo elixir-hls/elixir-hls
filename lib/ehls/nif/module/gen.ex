@@ -11,7 +11,7 @@ defmodule EHLS.NIF.Module.Gen do
   alias EHLS.NIF.Module.{C, Lower}
 
   # dir: the cpu output directory; ebin: where the modules were compiled. [{module, report lines}]
-  def generate(dir, ebin, slice_us) do
+  def generate(dir, ebin) do
     marks =
       for marker <- Path.wildcard(Path.join(dir, "*.nif_module")) |> Enum.sort() do
         m = JSON.decode!(File.read!(marker))
@@ -50,7 +50,23 @@ defmodule EHLS.NIF.Module.Gen do
             do: {m, f, a}
 
       load = fn m -> if not MapSet.member?(beam, m), do: core(m, ebin) end
-      {functions, index, loaded} = Lower.lower_modules(cores, Enum.map(entries, &elem(&1, 0)) ++ exports, load, direct)
+      # the defhls as typed C (cpu/calls/, elixir-hls-dev#247): those that can be, and the reasons of the others
+      {typed, untyped} = calls(dir)
+      # the build's register numbers, when its hardware pass wrote them (elixir-hls-dev#250)
+      regs = regs(dir)
+      {functions, index, loaded} =
+        Lower.lower_modules(cores, Enum.map(entries, &elem(&1, 0)) ++ exports, load, direct, typed, regs && regs.map)
+
+      # the step functions of the callables reached, written from their MLIR
+      typed_c =
+        for f <- functions, k = f[:typed], uniq: true do
+          desc = Enum.find_value(typed, fn {_, d} -> if d["kernel"] == k, do: d end)
+          EHLS.NIF.call_source(File.read!(Path.join([dir, "calls", k <> ".mlir"])), desc)
+        end
+
+      # which ones, for mix ehls.compile's check against their Elixir functions
+      used = for f <- functions, k = f[:typed], uniq: true, do: k
+      if File.dir?(Path.join(dir, "calls")), do: File.write!(Path.join([dir, "calls", "used.txt"]), Enum.map_join(used, &(&1 <> "\n")))
 
       # the servers a placed caller calls directly: their state held by the runtime
       stores =
@@ -61,7 +77,7 @@ defmodule EHLS.NIF.Module.Gen do
 
       # (an entry not written as C, a NIF's stub, is left to the runtime)
       entries = Enum.filter(entries, fn {mfa, _} -> Map.has_key?(index, mfa) end)
-      File.write!(Path.join(dir, "ehls_nif_module.c"), C.source(functions, index, entries, slice_us, stores, slices))
+      File.write!(Path.join(dir, "ehls_nif_module.c"), C.source(functions, index, entries, stores, slices, typed_c, regs))
 
       placed = for f <- functions, f.exported, into: MapSet.new(), do: {Lower.public_name(f.name), f.arity}
 
@@ -74,7 +90,7 @@ defmodule EHLS.NIF.Module.Gen do
       own = fn m -> if us = slices[m], do: " (its slice #{div(us, 1000)} ms)", else: "" end
 
       for {m, base, tag} <- Enum.map(modules, fn {m, _, base} -> {m, base, own.(m)} end) ++ reached do
-        [summary | rest] = report(m, Enum.filter(functions, &(&1.mod == m)), placed)
+        [summary | rest] = report(m, Enum.filter(functions, &(&1.mod == m)), placed, untyped)
         lines = [String.replace(summary, ":", tag <> ":", global: false) | rest]
         File.write!(base <> ".callouts", Enum.join(lines, "\n") <> "\n")
         {m, lines}
@@ -83,6 +99,43 @@ defmodule EHLS.NIF.Module.Gen do
   end
 
   defp defs(core), do: MapSet.new(:cerl.module_defs(core), fn {v, _} -> :cerl.var_name(v) end)
+
+  @doc false
+  # the register numbers of the build whose hardware pass wrote <dir>/../hw/packages.json: %{map: %{gateware => %{name
+  # => number}}, id: the map's identifier}, nil without the file (a CPU-only compile: nothing resolved). The identifier
+  # is the one gen_csr_header.py writes into ehls_regs.h (EHLS_REGS_MAP): the first 8 hex digits of the SHA-256 of
+  # "<gateware>.<name>=<number>\n" per register, in the order of their numbers
+  def regs(dir) do
+    pj = Path.join([dir, "..", "hw", "packages.json"])
+
+    if File.exists?(pj) do
+      rows =
+        for p <- JSON.decode!(File.read!(pj)), r <- p["registers"] || [] do
+          {r["index"], p["gateware"], r["name"]}
+        end
+        |> Enum.sort()
+
+      map =
+        Enum.reduce(rows, %{}, fn {n, gw, name}, acc ->
+          Map.update(acc, String.to_atom(gw), %{String.to_atom(name) => n}, &Map.put(&1, String.to_atom(name), n))
+        end)
+
+      text = Enum.map_join(rows, fn {n, gw, name} -> "#{gw}.#{name}=#{n}\n" end)
+      %{map: map, id: :crypto.hash(:sha256, text) |> Base.encode16(case: :lower) |> binary_part(0, 8)}
+    end
+  end
+
+  # the callables of <dir>/calls/: {%{{mod, name, arity} => description} of those that are typed C, the same of the
+  # reasons of the others}
+  defp calls(dir) do
+    descs =
+      for f <- Path.wildcard(Path.join([dir, "calls", "*.json"])) |> Enum.sort(), d = JSON.decode!(File.read!(f)) do
+        {{Module.concat([d["module"]]), String.to_atom(d["function"]), d["arity"]}, d}
+      end
+
+    {typed, untyped} = Enum.split_with(descs, fn {_, d} -> d["skip"] == nil end)
+    {Map.new(typed), Map.new(untyped, fn {k, d} -> {k, d["skip"]} end)}
+  end
 
   # a reached module's Core: from the build's .beam, else elixir-hls' own; nil for any other (Elixir's, OTP's) or one
   # without debug_info
@@ -113,21 +166,40 @@ defmodule EHLS.NIF.Module.Gen do
   end
 
   # file:line: what, per function of the module that is not all C
-  defp report(mod, functions, placed) do
+  defp report(mod, functions, placed, untyped) do
     file = source(mod)
+    typed = Enum.count(functions, & &1[:typed])
+
+    # register numbers (elixir-hls-dev#250): by the build, and looked up in the C by a name in a term
+    by_number = for f <- functions, {_, :reg_const, _} <- f.calls, do: 1
+    looked_up = for f <- functions, {_, :reg_lookup, _} <- f.calls, do: 1
+
+    regs =
+      if by_number != [] or looked_up != [],
+        do: "; registers: #{length(by_number)} by number, #{length(looked_up)} looked up in the C",
+        else: ""
 
     summary =
-      "#{inspect(mod)}: #{Enum.count(functions, &is_nil(&1.beam))} functions as C, " <>
-        "#{Enum.count(functions, & &1.beam)} in the BEAM"
+      "#{inspect(mod)}: #{Enum.count(functions, &is_nil(&1.beam))} functions as C" <>
+        if(typed > 0, do: " (#{typed} typed)", else: "") <> ", #{Enum.count(functions, & &1.beam)} in the BEAM" <> regs
+
+    # a defhls that stays term-level C: why it is not typed
+    plain =
+      for f <- functions, f.beam == nil, why = untyped[{f.mod, Lower.public_name(f.name), f.arity}] do
+        "#{file}:#{f.line}: #{Lower.public_name(f.name)}/#{f.arity}: term-level C, not typed (#{why})"
+      end
 
     lines =
-      for f <- functions, {line, kind, what} <- f.calls, text = describe(kind, what, placed), text != nil do
-        "#{file}:#{line}: #{Lower.public_name(f.name)}/#{f.arity}: #{text}"
-      end
+      plain ++
+        for f <- functions, {line, kind, what} <- f.calls, text = describe(kind, what, placed), text != nil do
+          "#{file}:#{line}: #{Lower.public_name(f.name)}/#{f.arity}: #{text}"
+        end
 
     [summary | Enum.uniq(lines)]
   end
 
+  defp describe(:reg_const, _, _placed), do: nil
+  defp describe(:reg_lookup, _, _placed), do: ":hw_kernels.reg/2 on names in terms: looked up in the C (the build's registers)"
   defp describe(:beam, reason, _placed), do: "runs in the BEAM (#{reason})"
   defp describe(:beam_clause, reason, _placed), do: "this clause runs in the BEAM (#{reason})"
   defp describe(:callout, why, _placed), do: "a call-out (#{why})"
@@ -155,16 +227,5 @@ defmodule EHLS.NIF.Module.Gen do
     end
   end
 
-  defp source(mod) do
-    case :code.which(mod) do
-      path when is_list(path) ->
-        case :beam_lib.chunks(path, [:compile_info]) do
-          {:ok, {_, [compile_info: info]}} -> info |> Keyword.get(:source, ~c"?") |> to_string() |> Path.relative_to_cwd()
-          _ -> "?"
-        end
-
-      _ ->
-        "?"
-    end
-  end
+  defp source(mod), do: Lower.source(mod)
 end

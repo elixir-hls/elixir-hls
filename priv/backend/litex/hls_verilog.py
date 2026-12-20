@@ -115,6 +115,9 @@ def main():
     driven = set()
     has_memories = False
     providers = {}
+    # the packages' wires and the clocks their modules drive: ports only where the instance uses them (by itself the
+    # module has no other side for them), a wire it reads or a module clock an input, a wire it drives an output
+    inner, used_inner = {}, {}
     for gateware in sorted(providers_of(description, set())):
         package = packages.get(gateware)
         if package is None:
@@ -125,16 +128,21 @@ def main():
         by_port = {p: key for key, spec in sorted(all_ports.items()) for p in spec["ports"] if len(spec["ports"]) == 1}
         by_port.update({p: key for key, spec in sorted(all_ports.items()) for p in spec["ports"] if p not in by_port})
         # (inputs first, then outputs, each by name: Migen lists the ports in the order they were made)
+        module_clocks = {e["name"] for e in package.get("endpoints", []) if e["kind"] == "clock" and e.get("module")}
         for port, spec in sorted(all_ports.items(), key=lambda kv: (kv[1]["direction"] != "in", kv[0])):
             if not_plain(spec) is None and spec["direction"] in ("in", "out"):
                 signals[port] = Signal(spec["width"], name=spec["ports"][0])
                 ios[signals[port]] = spec["ports"][0]
                 if spec["direction"] == "out":
                     outputs.append((gateware, port, signals[port]))
+            elif len(spec["ports"]) == 1 and (spec["direction"] == "wire" or port in module_clocks):
+                signals[port] = inner[(gateware, port)] = Signal(spec["width"], name=spec["ports"][0])
+        # a memory shared with the CPU: its word port on sys_clk, made when the instance uses the memory
+        shared = {e["name"]: e for e in package.get("endpoints", []) if e["kind"] == "memory"}
         memories = {}
-        for e in package.get("endpoints", []):
-            if e["kind"] != "memory":
-                continue
+
+        def make_memory(e, package=package, memories=memories):
+            nonlocal has_memories
             has_memories = True
             names = package.get("memory_ports", {}).get(e["name"], {})
             port_name = lambda key: names.get(key, f"{e['name']}_{key}")
@@ -163,6 +171,8 @@ def main():
 
         def level(port, signals=signals, gateware=gateware, all_ports=all_ports, level_key=level_key):
             key = level_key(port)
+            if (gateware, key) in inner:
+                used_inner[(gateware, key)] = all_ports[key]["ports"][0]
             if key not in signals:
                 raise SystemExit(f"{wiring_name}: {gateware}'s level port {key} is {not_plain(all_ports[key]) or 'not a value port'}: "
                                  "the instance needs a SoC (mix ehls.verilog --instance writes level ports and shared memories only)")
@@ -172,9 +182,11 @@ def main():
             driven.add((gateware, level_key(port)))
             return level(port)
 
-        def memory(soc, n, memories=memories, gateware=gateware):
-            if n not in memories:
+        def memory(soc, n, memories=memories, shared=shared, gateware=gateware, make_memory=make_memory):
+            if n not in shared:
                 raise SystemExit(f"{wiring_name}: {gateware} has no memory {n}")
+            if n not in memories:
+                make_memory(shared[n])
             return memories[n]
 
         providers[gateware] = SimpleNamespace(level_input=lambda soc, port, level=level: level(port),
@@ -196,6 +208,9 @@ def main():
     for gateware, port, signal in outputs:
         if (gateware, port) not in driven:
             top.comb += signal.eq(0)
+
+    for k in sorted(used_inner, key=lambda k: used_inner[k]):
+        ios[inner[k]] = used_inner[k]
 
     fragment = top.get_fragment()
     if has_memories:

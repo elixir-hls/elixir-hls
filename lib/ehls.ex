@@ -55,7 +55,7 @@ defmodule EHLS do
     * `direct: true`: a `GenServer` placed so is called directly from placed callers' C, its `handle_call/3` run in
       the caller's process (`EHLS.NIF.Module`, "A server called directly").
     * `slice_ms: n` (1 to 1000): how long a run of the module's C goes before it gives its place back, for the runs
-      entered at the module: from the BEAM, or by message (`EHLS.NIF.Module`, "Slices"); else the build's. A placed
+      entered at the module: from the BEAM, or by message (`EHLS.NIF.Module`, "Slices"); else 2 ms. A placed
       caller's direct call of the module runs under the caller's slice: a caller whose runs are long declares its own.
 
   With `EHLS_OUT_DIR` set at compile time, `<module>.packages` (the packages and their options)
@@ -803,6 +803,8 @@ defmodule EHLS do
   # compile-time functions other modules call by these names
   @doc false
   defdelegate __write_kernel__(file, line, dir, sig, params, result, body, tables), to: EHLS.Compiler
+  @doc false
+  defdelegate __write_call__(dir, desc, params, result, body, tables), to: EHLS.Compiler
   @doc false
   defdelegate kernel_name(module, name), to: EHLS.Compiler
   @doc false

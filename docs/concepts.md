@@ -92,7 +92,7 @@ cannot stops the compile, with the file and the line.
 | Kind | What can be written |
 |---|---|
 | Types | `u1`..`u64` (unsigned), `s1`..`s64` (signed) and tuples of them; the argument and the result up to 64 bits |
-| Expressions | `+ - *`, `&&& \|\|\| ^^^`, shifts, comparisons, `and or not`, tuples, `signed(x, n)` / `unsigned(x, n)` |
+| Expressions | `+ - *`, `&&& \|\|\| ^^^` (or `bxor/2`), shifts (by a constant or an unsigned value; `x <<< k` keeps every bit, as in Elixir, so it is up to `x`'s bits plus the largest amount `k`'s type allows: narrow `k` when that passes 64), comparisons, `and or not`, tuples, `signed(x, n)` / `unsigned(x, n)` |
 | Choices | `if`, `case`, `cond`, several clauses with patterns and guards (the last one matching everything); a pattern may name a module attribute holding an integer, a boolean or a tuple of them (read when the module ends, as everywhere in a `defhls`) |
 | Calls | other `defhls` of the module, or of another module of `use EHLS` (expanded where called) |
 | Loops | `for k <- a..b, reduce:` with a fixed range (one circuit used again) and `Enum.reduce(a..b, ...)` (unrolled) |
@@ -576,6 +576,17 @@ set_input_delay -clock aux_external -max 4.000 $aux_inputs
 | A stable bit | `cdc(:sys, mode: :bit)` | Two flip-flops synchronize the level. Short pulses can be missed. |
 | A multi-bit snapshot | `cdc(:sys, mode: :snapshot)` | The bits stay together. One word per handshake round trip (about three clocks of each side), source cycles in between are skipped. |
 | Ordered events | `cdc(:sys, mode: :fifo, buffer: 4, overflow: :drop)` | Queued events retain their order. A new event is dropped when the queue is full. |
+| A value between related clocks | `cdc(:h, mode: :related)` | One register in the receiving domain, no synchronizer: the receiver holds, at each of its edges, what the source register held just before it. Only between domains of related clocks (below). |
+
+Related clocks come from one source with their edges coinciding and an integer ratio of periods: a PLL's outputs, a
+divider's. A package declares them where it declares its module's clocks, `fclk: {:clock, :module, 8.333}, hclk:
+{:clock, :module, 16.667, related: :fclk}` (one names the other, which names none itself; several may name the same
+one, and are then related to each other too), and
+its module's `sdc:` times the two together (one group, with what only the module knows, such as the skew between its
+dividers). Between their domains a register crosses as one register, as hand-written RTL does with clocks of one
+PLL. The path into that register is timed as any path between the two clocks (through logic before it as within one
+domain); keeping it within the faster clock's period (a value the slower side reads updated only in the faster cycle
+before the slower edge, say) is the design's, as in RTL, and static timing checks it.
 
 The event FIFO capacity must be a power of two and at least two entries. A snapshot takes no queue: the sending side holds a word until the receiver has taken it, a toggle synchronized each way (registers about twice the word's width, the only memory). With `:snapshot` or `:fifo` between two domains with a reset, the crossing is emptied whenever either domain is reset: each of its sides is reset at once (the platform's reset synchronizer, as for a domain reset by a level of `:sys`) and let go on its own clock a few edges after both domains are out of reset, once the other side has been reset on its clock too: while one clock is stopped, the other side waits in reset until it is back. So the two domains may reset apart. What was on its way is lost (a word the receiver took before the reset is still delivered, unless the receiver's domain is reset too; one offered while the crossing's write side is still in reset is dropped), the receiver takes only words written after the reset, and a receiver not reset itself keeps its last value (between two domains without a reset, the crossing is never reset). FPGA stream pipelines run on `:sys`. Cross events from other domains to `:sys` before using `to_stream`.
 
@@ -882,8 +893,7 @@ defmodule MyApp.Driver do
 end
 ```
 
-The C gives the VM back to its other processes after a slice: the module's `slice_ms:`, else the build's (`mix
-ehls.compile --nif-slice-ms N`), else 2 ms. A call shorter than its slice is never cut, so the slice is how long the
+The C gives the VM back to its other processes after a slice: the module's `slice_ms:`, else 2 ms. A call shorter than its slice is never cut, so the slice is how long the
 other processes may wait. A server declared `direct: true` is called from another placed module's C without a message.
 The details: `EHLS.NIF.Module`.
 

@@ -34,56 +34,28 @@ defmodule NifKd do
   end
 end
 
-defmodule NifKdPkg do
-  @behaviour EHLS.Blocks
-  def soc, do: :litex
-  def gateware, do: "lpkg"
-  def blocks, do: %{}
-  def peripherals, do: []
-  def registers, do: %{stat: :r, arg: :w, cmd: :w}
-end
+defmodule NifKdTyped do
+  # defhls the server reaches: their typed C (elixir-hls-dev#247), a tuple helper with a 32-bit leaf (boxed on
+  # AtomVM), a one-argument kernel with a signed result, a helper with an argument it does not read
+  use EHLS
 
-defmodule NifKdLoop do
-  # a loop instance (ehls_loop_test.erl): {arg, cmd} = {x, x + 1} at the first sample, then stat until done (its low
-  # byte), 0xFFFF 100 ms after the command
-  use EHLS, blocks: [NifKdPkg]
-
-  defhls req_event(x :: u8) :: {u2, u32, u32}, do: {0, x, 0}
-  defhls sample_event({now, stat} :: {u32, u32}) :: {u2, u32, u32}, do: {1, now, stat}
-
-  defhls step({kind, a, b} :: {u2, u32, u32}, {phase, deadline, x} :: {u2, u32, u8}) :: {{u2, u32, u32}, {u2, u32, u8}} do
-    late = if a != deadline and ((a - deadline) &&& 0xFFFFFFFF) < 0x80000000, do: 1, else: 0
-
-    if kind == 0 do
-      {{0, 0, 0}, {1, 0, a}}
-    else
-      if phase == 1 do
-        {{1, x, x + 1}, {2, (a + 100) &&& 0xFFFFFFFF, x}}
-      else
-        if phase == 2 and (b >>> 8 &&& 1) == 1 do
-          {{2, b &&& 0xFF, 0}, {3, deadline, x}}
-        else
-          if phase == 2 and late == 1, do: {{2, 0xFFFF, 0}, {3, deadline, x}}, else: {{0, 0, 0}, {phase, deadline, x}}
-        end
-      end
-    end
+  defhls mix({a, b} :: {u8, s16}, {c, d} :: {u32, u1}) :: {{s16, u8}, u32} do
+    {{b - 1, a + 1}, c + d}
   end
 
-  defhls command?({k, _a, _b} :: {u2, u32, u32}) :: u1, do: if(k == 1, do: 1, else: 0)
-  defhls command({_k, a, b} :: {u2, u32, u32}) :: {u8, u16}, do: {a, b}
-  defhls answer?({k, _a, _b} :: {u2, u32, u32}) :: u1, do: if(k == 2, do: 1, else: 0)
-  defhls answer({_k, a, _b} :: {u2, u32, u32}) :: u32, do: a
+  defhls neg(x :: s8) :: s8 do
+    0 - x
+  end
 
-  definstance transfer(req), on: :nif do
-    actions =
-      [req |> map(&req_event/1), poll({now_ms(), input(:stat)}) |> map(&sample_event/1)]
-      |> merge()
-      |> transform({0, 0, 0}, &step/2)
+  defhls big(x :: u32) :: {u32, s32} do
+    {x * 3, x}
+  end
 
-    actions |> filter(&command?/1) |> map(&command/1) |> output([:arg, :cmd])
-    actions |> filter(&answer?/1) |> map(&answer/1)
+  defhls first(x :: u8, _y :: u8) :: u8 do
+    x
   end
 end
+
 defmodule NifKdServer do
   # a GenServer placed as C (EHLS.NIF.Module; ehls_nif_module_test.erl runs it against its Elixir)
   use GenServer
@@ -105,13 +77,18 @@ defmodule NifKdServer do
   def handle_call({:out, x}, _from, s), do: {:reply, NifKdModel.twice(x) + 1, s}
   def handle_call({:var, x}, _from, s), do: {:reply, s.mod.twice(x), s}
   def handle_call({:model, x}, _from, s), do: {:reply, %{s | mod: NifKdModel}.mod.twice(x), s}
-  # a loop instance (not placed): reached, its call in this module's C (the register model of host_shim.c)
-  def handle_call({:loop, x}, _from, s), do: {:reply, NifKdLoop.transfer(x), s}
   def handle_call({:sleep, ms}, _from, s) do
     :timer.sleep(ms)
     {:reply, :slept, s}
   end
 
+  def handle_call({:typed, p, q}, _from, s), do: {:reply, NifKdTyped.mix(p, q), s}
+  def handle_call({:neg, x}, _from, s), do: {:reply, NifKdTyped.neg(x), s}
+  def handle_call({:tbig, x}, _from, s), do: {:reply, NifKdTyped.big(x), s}
+  def handle_call({:first, x, y}, _from, s), do: {:reply, NifKdTyped.first(x, y), s}
+  # a register's number (elixir-hls-dev#250): literal names a number of the build, names in terms the C's table
+  def handle_call(:regc, _from, s), do: {:reply, {:hw_kernels.reg(:lpkg, :stat), :hw_kernels.reg(:lpkg, :cmd)}, s}
+  def handle_call({:regn, p, n}, _from, s), do: {:reply, :hw_kernels.reg(p, n), s}
   def handle_call({:div, x}, _from, s), do: {:reply, div(100, x), s}
   def handle_call({:with, a, b}, _from, s) do
     with {:ok, x} <- check(a),
@@ -219,6 +196,12 @@ defmodule NifKdModel do
   end
 end
 EX
+# the register numbers of a build (its hardware pass's hw/packages.json), as hw_kernels_host.erl has them: the placed C
+# resolves :hw_kernels.reg/2 from them (elixir-hls-dev#250)
+mkdir -p "$W/build/hw"
+cat > "$W/build/hw/packages.json" <<'JSON'
+[{"module": "NifKdPkg", "gateware": "lpkg", "registers": [{"name": "stat", "index": 0}, {"name": "arg", "index": 1}, {"name": "cmd", "index": 2}]}]
+JSON
 (cd "$ROOT" && EHLS_RUNTIME=atomvm mix ehls.compile --target cpu --out "$W/build" --vectors 200 "$W/kd.ex" "$HERE/direct_call.ex")
 
 # AtomVM for the host, then its link with the NIF added
@@ -244,37 +227,23 @@ cc -Wl,--export-dynamic -rdynamic -Wl,--wrap=platform_nifs_get_nif "$W/vm/src/pl
 EXA=$(find "$W/vm" -name exavmlib.avm | head -1)
 "$W/AtomVM-ehls" "$W/t.avm" "$W/vm/libs/atomvmlib.avm" "$EXA" 2>&1 | head -20
 
-# a loop instance as C: the module compiled for the runtime (by --target cpu, in build/hostc), its loop's NIF
-mkdir -p "$W/tl"
-cp "$HERE/hw_kernels_loop.erl" "$W/tl/hw_kernels.erl"
-(cd "$W/tl" && erlc -o . "$HERE/ehls_loop_test.erl" hw_kernels.erl "$W/build/gen/hw_nif.erl" "$PRIV/lib/hwnif.erl" "$PRIV/lib/hwstream.erl" &&
- elixirc --no-docs --ignore-module-conflict -o . "$ROOT/lib/ehls/cpu_loop.ex" > /dev/null &&
- cp "$W/build/hostc/Elixir.NifKdLoop.beam" . &&
- "$W/vm/tools/packbeam/packbeam" create ../tl.avm ehls_loop_test.beam hw_kernels.beam hw_nif.beam hwnif.beam hwstream.beam \
-   Elixir.EHLS.CpuLoop.beam Elixir.NifKdLoop.beam)
-"$W/AtomVM-ehls" "$W/tl.avm" "$W/vm/libs/atomvmlib.avm" "$EXA" 2>&1 | head -20
-
 # a GenServer placed as C (use EHLS, on: :nif): its callbacks' C against their Elixir (hwnif:server/3)
-# Its call of the loop instance NifKdLoop.transfer (not placed, reached) is in its C, not a call-out
-if grep -q "NifKdLoop" "$W/build/cpu/NifKdServer.callouts"; then
-    echo "host_atomvm: NifKdServer's call of NifKdLoop.transfer is a call-out" >&2
-    exit 1
-fi
-# and NifKdModel, kept in the BEAM (on: :beam), is one
+# NifKdModel, kept in the BEAM (on: :beam), is a call-out
 if ! grep -q "a call-out (NifKdModel.twice/1)" "$W/build/cpu/NifKdServer.callouts"; then
     echo "host_atomvm: NifKdModel (on: :beam) is not a call-out" >&2
     exit 1
 fi
 mkdir -p "$W/tn"
-cp "$HERE/hw_kernels_loop.erl" "$W/tn/hw_kernels.erl"
+cp "$HERE/hw_kernels_host.erl" "$W/tn/hw_kernels.erl"
 (cd "$W/tn" && erlc -o . "$HERE/ehls_nif_module_test.erl" hw_kernels.erl "$W/build/gen/hw_nif.erl" "$PRIV/lib/hwnif.erl" \
    "$PRIV/lib/hwstream.erl" &&
- elixirc --no-docs --ignore-module-conflict -o . "$ROOT/lib/ehls/nif/module.ex" "$ROOT/lib/ehls/cpu_loop.ex" > /dev/null &&
+ elixirc --no-docs --ignore-module-conflict -o . "$ROOT/lib/ehls/nif/module.ex" > /dev/null &&
  cp "$W/build/hostc/Elixir.NifKdServer.beam" "$W/build/hostc/Elixir.NifKdHelper.beam" "$W/build/hostc/Elixir.NifKdModel.beam" \
-   "$W/build/hostc/Elixir.NifKdLoop.beam" . &&
- "$W/vm/tools/packbeam/packbeam" create ../tn.avm ehls_nif_module_test.beam hw_kernels.beam hw_nif.beam hwnif.beam hwstream.beam \
-   Elixir.EHLS.NIF.Module.beam Elixir.EHLS.CpuLoop.beam Elixir.NifKdServer.beam Elixir.NifKdHelper.beam \
-   Elixir.NifKdModel.beam Elixir.NifKdLoop.beam)
+   "$W/build/hostc/Elixir.NifKdTyped.beam" . &&
+ cp "$ROOT/_build/${MIX_ENV:-dev}/lib/elixir_hls/ebin/Elixir.EHLS.beam" . &&
+ "$W/vm/tools/packbeam/packbeam" create ../tn.avm ehls_nif_module_test.beam hw_kernels.beam hw_nif.beam hwnif.beam \
+   hwstream.beam Elixir.EHLS.NIF.Module.beam Elixir.NifKdServer.beam Elixir.NifKdHelper.beam Elixir.NifKdModel.beam \
+   Elixir.NifKdTyped.beam Elixir.EHLS.beam)
 "$W/AtomVM-ehls" "$W/tn.avm" "$W/vm/libs/atomvmlib.avm" "$EXA" 2>&1 | head -40
 
 # A placed caller's GenServer.call on a placed server as a direct call (direct_call.ex, ehls_direct_test.erl): the same

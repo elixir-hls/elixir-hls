@@ -80,6 +80,7 @@ jobs:
       - run: python3 test/sim_comb_transform.py
       - run: python3 test/sim_clock_domains.py
       - run: python3 test/sim_cdc_ratios.py
+      - run: python3 test/sim_cdc_related.py
       - run: python3 test/sim_rom_convert.py
       - run: python3 test/sim_register_merge.py
       - run: python3 test/sim_package_memory_mode.py

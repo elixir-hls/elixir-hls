@@ -613,4 +613,48 @@ defmodule EHLS.PlacementTest do
       assert msg.("definstance t(a, b) do\na |> map(&half/1)\nend") =~ "nothing happens to b"
     end
   end
+
+  test "on: :beam and on: :nif place an instance of a process on the CPU (:nif as Elixir without a runtime)" do
+    for on <- [":beam", ":nif"] do
+      [{m, _}] =
+        Code.compile_string("""
+        defmodule PlaceOn#{System.unique_integer([:positive])} do
+          use EHLS
+          defhls inc(x :: u8) :: u8, do: x + 1
+          definstance g(xs), on: #{on} do
+            xs |> map(&inc/1)
+          end
+        end
+        """)
+
+      assert m.g([1, 2, 255]) == [2, 3, 0]
+    end
+  end
+
+  test "on: is :fpga, :cpu, :beam or :nif" do
+    assert_raise CompileError, ~r/on: is :fpga, :cpu, :beam or :nif/, fn ->
+      Code.compile_string("""
+      defmodule PlaceOnBad#{System.unique_integer([:positive])} do
+        use EHLS
+        defhls inc(x :: u8) :: u8, do: x + 1
+        definstance g(xs), on: :gpu do
+          xs |> map(&inc/1)
+        end
+      end
+      """)
+    end
+  end
+
+  test "an instance of levels as C is not there yet" do
+    assert_raise CompileError, ~r/an instance of levels as C \(on: :nif\) is not there yet/, fn ->
+      Code.compile_string("""
+      defmodule PlaceLevelNif#{System.unique_integer([:positive])} do
+        use EHLS
+        definstance gain(k :: u8), on: :nif do
+          k
+        end
+      end
+      """)
+    end
+  end
 end
