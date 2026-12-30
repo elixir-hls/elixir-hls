@@ -21,7 +21,7 @@ Elixir HLS 0.4.0 は、まだ初期の段階のリリースです。整数の関
 独自のクロックで動かし、ピンにつなぐこともできます。CPU の上では、インスタンスや `GenServer` のモジュール全体を、
 その Elixir から生成した C として動かせます。FPGA に置いたインスタンスや、CPU を除いた設計全体を Verilog として書き出し、
 ほかのツールの流れに渡すこともできます。ボードは、Sipeed Tang Primer 25K（AtomVM）と
-AMD Kria KR260（Nerves）で動きます。動く例は FM ラジオ（[atomvm-fm-radio](https://github.com/elixir-hls/atomvm-fm-radio)）です。復調のすべてが
+AMD Kria KR260（Nerves）で動きます。動く例は FM ラジオ（[elixir-hls-fm-radio](https://github.com/elixir-hls/elixir-hls-fm-radio)）です。復調のすべてが
 FPGA で動きます。まだないものは、割り算、浮動小数点数、再帰、Elixir のストリームのうち全体がそろう必要があるもの、などです。
 リリースごとの変更は [CHANGELOG](CHANGELOG.md)（英語）にあります。
 
