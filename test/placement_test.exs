@@ -20,65 +20,79 @@ defmodule EHLS.PlacementTest do
     defmodule CpuInst do
       use EHLS
 
-      defhls inc(x :: u8) :: u8 do
-        x + 1
+      @spec inc(u8) :: u8
+      def inc(x) do
+        x + 1 &&& 0xFF
       end
 
-      defhls double(x :: u8) :: u16 do
+      @spec double(u8) :: u16
+      def double(x) do
         x * 2
       end
 
       # a running sum: state between elements, and between calls
-      defhls running(x :: u16, acc :: u32) :: {u32, u32} do
-        {acc + x, acc + x}
+      @spec running(u16, u32) :: {[u32], u32}
+      def running(x, acc) do
+        {[acc + x], acc + x}
       end
 
-      defhls every_other(x :: u32, 1 :: u1) :: {[u32], u1} do
+      @spec every_other(u32, u1) :: {[u32], u1}
+      def every_other(x, 1) do
         {[x], 0}
       end
 
-      defhls every_other(_x :: u32, _n :: u1) :: {[u32], u1} do
+      def every_other(_x, _n) do
         {[], 1}
       end
 
-      defhls pair(x :: u8) :: {u8, u8} do
-        {x, x + 1}
+      @spec pair(u8) :: {u8, u8}
+      def pair(x) do
+        {x, x + 1 &&& 0xFF}
       end
 
+      @spec plain(stream(u8)) :: stream(u16)
       definstance plain(x) do
         x |> map(&inc/1) |> map(&double/1)
       end
 
+      @spec summing(stream(u8)) :: stream(u32)
       definstance summing(x) do
         x |> map(&inc/1) |> map(&double/1) |> transform(0, &running/2)
       end
 
+      @spec from_ten(stream(u8)) :: stream(u32)
       definstance from_ten(x) do
         x |> map(&double/1) |> transform(10, &running/2)
       end
 
+      @spec halving(stream(u8)) :: stream(u32)
       definstance halving(x) do
         x |> map(&double/1) |> transform(0, &running/2) |> transform(0, &every_other/2)
       end
 
+      @spec tuples(stream(u8)) :: stream({u8, u8})
       definstance tuples(x) do
         x |> map(&pair/1)
       end
 
       # sinks: the latest element held, or nothing kept
+      @spec last_sum(stream(u8)) :: :ok
       definstance last_sum(x) do
-        x |> map(&double/1) |> transform(0, &running/2, name: :sum) |> hold(:last)
+        x |> map(&double/1) |> transform(0, &running/2) |> hold(:last)
       end
 
+      @spec dropped(stream(u8)) :: :ok
       definstance dropped(x) do
         x |> map(&double/1) |> run()
       end
 
+      @spec named(stream(u8)) :: stream(u32)
       definstance named(x) do
-        x |> map(&double/1) |> transform(5, &running/2, name: :acc)
+        x |> map(&double/1) |> transform(5, &running/2)
       end
 
       # the same on: as an instance in the FPGA takes, here for the stage already on the CPU
+      @spec marked(stream(u8)) :: stream(u16)
       definstance marked(x) do
         x |> map(&inc/1) |> map(&double/1, on: :cpu)
       end
@@ -122,7 +136,7 @@ defmodule EHLS.PlacementTest do
   test "a wrong element raises in the caller and the instance goes on" do
     CpuInst.summing(:start)
     assert CpuInst.summing([1]) == [4]
-    assert_raise FunctionClauseError, fn -> CpuInst.summing([:a]) end
+    assert_raise ArithmeticError, fn -> CpuInst.summing([:a]) end
     assert CpuInst.summing([1]) == [8]
   end
 
@@ -131,9 +145,11 @@ defmodule EHLS.PlacementTest do
       """
       defmodule FpgaInst do
         use EHLS
-        defhls inc(x :: u8) :: u8 do
+        @spec inc(u8) :: u8
+        def inc(x) do
           x + 1
         end
+        @spec plain(stream(u8)) :: stream(u8)
         definstance plain(x) do
           x |> map(&inc/1)
         end
@@ -172,12 +188,15 @@ defmodule EHLS.PlacementTest do
     compile("""
     defmodule MixedDefaults do
       use EHLS
-      defhls inc(x :: u8) :: u8 do
+      @spec inc(u8) :: u8
+      def inc(x) do
         x + 1
       end
+      @spec here(stream(u8)) :: stream(u8)
       definstance here(x) do
         x |> map(&inc/1)
       end
+      @spec there(stream(u8)) :: stream(u8)
       definstance there(x), on: :fpga do
         x |> map(&inc/1)
       end
@@ -194,10 +213,12 @@ defmodule EHLS.PlacementTest do
         compile("""
         defmodule NotYet#{System.unique_integer([:positive])} do
           use EHLS
-          defhls inc(x :: u8) :: u8 do
+          @spec inc(u8) :: u8
+          def inc(x) do
             x + 1
           end
-          defhls add(a :: u8, b :: u8) :: u8 do
+          @spec add(u8, u8) :: u8
+          def add(a, b) do
             a + b
           end
           #{body}
@@ -207,23 +228,26 @@ defmodule EHLS.PlacementTest do
     end
 
     assert msg.("definstance t do\nusb_bulk_in() |> map(&inc/1)\nend") =~ "the source usb_bulk_in does not run on the CPU yet"
-    assert msg.("definstance t(x) do\nx |> map(&inc/1) |> hold(:v) |> map(&inc/1)\nend") =~ "the block hold in the middle of a pipe does not run on the CPU yet"
-    assert msg.("definstance t(x) do\nx |> map(&inc/1, on: :fpga)\nend") =~ "on: :fpga in an instance on the CPU is not there yet"
-    assert msg.("definstance t(x), on: :gpu do\nx |> map(&inc/1)\nend") =~ "on: is :fpga, :cpu, :beam or :nif"
+    assert msg.("@spec t(stream(u8)) :: stream(u8)\ndefinstance t(x) do\nx |> map(&inc/1) |> hold(:v) |> map(&inc/1)\nend") =~ "the block hold in the middle of a pipe does not run on the CPU yet"
+    assert msg.("@spec t(stream(u8)) :: stream(u8)\ndefinstance t(x) do\nx |> map(&inc/1, on: :fpga)\nend") =~ "on: :fpga in an instance on the CPU is not there yet"
+    assert msg.("@spec t(stream(u8)) :: stream(u8)\ndefinstance t(x), on: :gpu do\nx |> map(&inc/1)\nend") =~ "on: is :fpga, :cpu, :beam or :nif"
   end
 
   test "a stage's on: :fpga in an instance in the FPGA is where it is" do
     compile("""
     defmodule FpgaStageOn do
       use EHLS
-      defhls inc(x :: u8) :: u8 do
+      @spec inc(u8) :: u8
+      def inc(x) do
         x + 1
       end
-      defhls count(x :: u8, n :: u8) :: {u8, u8} do
-        {x + n, n + 1}
+      @spec count(u8, u8) :: {[u8], u8}
+      def count(x, n) do
+        {[x + n], n + 1}
       end
+      @spec there(stream(u8)) :: stream(u8)
       definstance there(x), on: :fpga do
-        x |> map(&inc/1, on: :fpga) |> transform(0, &count/2, on: :fpga, name: :n)
+        x |> map(&inc/1, on: :fpga) |> transform(0, &count/2, on: :fpga)
       end
     end
     """)
@@ -237,12 +261,15 @@ defmodule EHLS.PlacementTest do
         compile("""
         defmodule LevelOnCpu do
           use EHLS
-          defhls scale(x :: u8, k :: u8) :: u16 do
+          @spec scale(u8, u8) :: u16
+          def scale(x, k) do
             x * k
           end
-          definstance gain(k :: u8), initial: 3 do
+          @spec gain(u8) :: u8
+          definstance gain(k), initial: 3 do
             k
           end
+          @spec there(stream(u8)) :: stream(u16)
           definstance there(x), on: :fpga do
             x |> map(&scale(&1, gain(:value)))
           end
@@ -261,17 +288,14 @@ defmodule EHLS.PlacementTest do
     # an empty call leaves it
     assert CpuInst.last_sum([]) == :ok
     assert CpuInst.last_sum(:value, :last) == 6
-    assert CpuInst.last_sum(:state, :sum) == 6
     assert CpuInst.dropped([1, 2, 3]) == :ok
     assert_raise ErlangError, ~r/no_hold_stage/, fn -> CpuInst.last_sum(:value, :nope) end
   end
 
-  test ":state reads a named transform's state as it goes" do
+  test "a transform's state is not read from outside: the error says how it is written" do
     CpuInst.named(:start)
-    assert CpuInst.named(:state, :acc) == 5
     assert CpuInst.named([1, 2]) == [7, 11]
-    assert CpuInst.named(:state, :acc) == 11
-    assert_raise ErlangError, ~r/no_named_state/, fn -> CpuInst.named(:state, :other) end
+    assert_raise ArgumentError, ~r/named\(:state, :acc\): .* hold\(:acc\), read with named\(:value, :acc\)/, fn -> CpuInst.named(:state, :acc) end
   end
 
   describe "a source on the CPU" do
@@ -281,16 +305,19 @@ defmodule EHLS.PlacementTest do
         defmodule CpuTick do
           use EHLS
 
-          defhls id(x :: u32) :: u32 do
+          @spec id(u32) :: u32
+          def id(x) do
             x
           end
 
-          defhls low8(x :: u32) :: u8 do
+          @spec low8(u32) :: u8
+          def low8(x) do
             x &&& 0xFF
           end
 
-          defhls count(_x :: u32, n :: u32) :: {u32, u32} do
-            {n + 1, n + 1}
+          @spec count(u32, u32) :: {[u32], u32}
+          def count(_x, n) do
+            {[n + 1], n + 1}
           end
 
           definstance counter do
@@ -311,7 +338,8 @@ defmodule EHLS.PlacementTest do
             ticks(1000) |> map(&id/1)
           end
 
-          defhls scale(x :: u32, k :: u8) :: u32 do
+          @spec scale(u32, u8) :: u32
+          def scale(x, k) do
             x * k
           end
 
@@ -426,7 +454,8 @@ defmodule EHLS.PlacementTest do
         compile("""
         defmodule CpuTickNarrow do
           use EHLS
-          defhls narrow(x :: u8) :: u8 do
+          @spec narrow(u8) :: u8
+          def narrow(x) do
             x
           end
           definstance t do
@@ -445,27 +474,33 @@ defmodule EHLS.PlacementTest do
         defmodule CpuLvl do
           use EHLS
 
-          defhls scale(x :: u8, k :: u8) :: u16 do
+          @spec scale(u8, u8) :: u16
+          def scale(x, k) do
             x * k
           end
 
-          defhls add(a :: u8, b :: u8) :: u9 do
+          @spec add(u8, u8) :: u9
+          def add(a, b) do
             a + b
           end
 
-          definstance gain(k :: u8), initial: 3 do
+          @spec gain(u8) :: u8
+          definstance gain(k), initial: 3 do
             k
           end
 
-          definstance sum2(a :: u8, b :: u8) do
+          @spec sum2(u8, u8) :: u9
+          definstance sum2(a, b) do
             add(a, b)
           end
 
           # a level wired into a stage: read once per call
+          @spec scaled(stream(u8)) :: stream(u16)
           definstance scaled(x) do
             x |> map(&scale(&1, gain(:value)))
           end
 
+          @spec doubled(stream(u8)) :: stream(u16)
           definstance doubled(x) do
             x |> map(&scale(&1, 2))
           end
@@ -504,49 +539,59 @@ defmodule EHLS.PlacementTest do
         defmodule CpuGraph do
           use EHLS
 
-          defhls mix(a :: s16, b :: s16) :: s17 do
+          @spec mix(s16, s16) :: s17
+          def mix(a, b) do
             a + b
           end
 
-          defhls half(x :: s17) :: s16 do
+          @spec half(s17) :: s16
+          def half(x) do
             x >>> 1
           end
 
-          defhls neg(x :: s16) :: s16 do
+          @spec neg(s16) :: s16
+          def neg(x) do
             -x
           end
 
-          defhls smooth(x :: s16, y :: s16) :: {s16, s16} do
-            {(x + y) >>> 1, x}
+          @spec smooth(s16, s16) :: {[s16], s16}
+          def smooth(x, y) do
+            {[(x + y) >>> 1], x}
           end
 
-          defhls low8(x :: s16) :: u8 do
+          @spec low8(s16) :: u8
+          def low8(x) do
             x &&& 0xFF
           end
 
-          defhls scale3(x :: s16) :: s18 do
+          @spec scale3(s16) :: s18
+          def scale3(x) do
             x * 3
           end
 
-          defhls every_other(x :: s16, 1 :: u1) :: {[s16], u1} do
+          @spec every_other(s16, u1) :: {[s16], u1}
+          def every_other(x, 1) do
             {[x], 0}
           end
 
-          defhls every_other(_x :: s16, _n :: u1) :: {[s16], u1} do
+          def every_other(_x, _n) do
             {[], 1}
           end
 
           # two streams, one element of each together
+          @spec mixer(stream(s16), stream(s16)) :: stream(s16)
           definstance mixer(left, right) do
             zip_with(left, right, &mix/2) |> map(&half/1)
           end
 
           # joins anywhere: (a, b) joined, then with -c
+          @spec three(stream(s16), stream(s16), stream(s16)) :: stream(s16)
           definstance three(a, b, c) do
-            a |> mix(b) |> half() |> mix(c |> neg()) |> half()
+            a |> zip_with(b, &mix/2) |> map(&half/1) |> zip_with(c |> map(&neg/1), &mix/2) |> map(&half/1)
           end
 
           # a stream named and used twice is a fork; one branch into a sink
+          @spec tapped(stream(s16)) :: stream(s18)
           definstance tapped(x) do
             y = x |> transform(0, &smooth/2)
             y |> map(&low8/1) |> hold(:last)
@@ -554,6 +599,7 @@ defmodule EHLS.PlacementTest do
           end
 
           # a side giving fewer elements: the other side's wait for the next call
+          @spec uneven(stream(s16), stream(s16)) :: stream(s17)
           definstance uneven(a, b) do
             a |> transform(0, &every_other/2) |> zip_with(b, &mix/2)
           end
@@ -595,10 +641,12 @@ defmodule EHLS.PlacementTest do
           compile("""
           defmodule CpuGraphBad#{System.unique_integer([:positive])} do
             use EHLS
-            defhls mix(a :: s16, b :: s16) :: s17 do
+            @spec mix(s16, s16) :: s17
+            def mix(a, b) do
               a + b
             end
-            defhls half(x :: s17) :: s16 do
+            @spec half(s17) :: s16
+            def half(x) do
               x >>> 1
             end
             #{body}
@@ -607,10 +655,12 @@ defmodule EHLS.PlacementTest do
         end).description
       end
 
-      assert msg.("definstance t(a) do\nzip_with(a, a, &mix/2)\nend") =~ "a goes in twice"
-      assert msg.("definstance t(a, b) do\nzip_with(a, b, &mix/2)\na |> map(&half/1)\nend") =~ "only the last expression goes to the CPU"
-      assert msg.("definstance t(a, b) do\nzip_with(a, a, &mix/2)\nend") =~ "goes in twice"
-      assert msg.("definstance t(a, b) do\na |> map(&half/1)\nend") =~ "nothing happens to b"
+      assert msg.("@spec t(stream(s16), stream(s16)) :: stream(s16)\ndefinstance t(a, b) do\nzip_with(a, b, &mix/2)\na |> map(&half/1)\nend") =~ "only the last expression goes to the CPU"
+      assert msg.("@spec t(stream(s16), stream(u32)) :: stream(s17)\ndefinstance t(a, b) do\nzip_with(a, a, &mix/2)\nend") =~ "nothing happens to b"
+      assert msg.("@spec low(u32) :: s16\ndef low(x), do: x\n@spec t(stream(s17)) :: stream(s17)\ndefinstance t(a) do\nzip_with(a |> map(&half/1), a |> map(&low/1), &mix/2)\nend") =~ "a is stream(s17) in its @spec, and low takes u32, which would change the value"
+      # (one that takes fewer values than either, last)
+      assert compile("defmodule CpuGraphThree#{System.unique_integer([:positive])} do\nuse EHLS\n@spec f(s16) :: s16\ndef f(x), do: x\n@spec g(u16) :: u8\ndef g(x), do: x &&& 255\n@spec h(u8) :: s16\ndef h(x), do: x\n@spec three(s16, s16) :: s17\ndef three(a, b), do: a + b\n@spec four(s17, s16) :: s18\ndef four(a, b), do: a + b\n@spec t(stream(u8)) :: stream(s18)\ndefinstance t(a), do: zip_with(zip_with(a |> map(&f/1), a |> map(&g/1) |> map(&h/1), &three/2), a |> map(&h/1), &four/2)\nend")
+      assert msg.("@spec t(stream(s17), stream(u32)) :: stream(s16)\ndefinstance t(a, b) do\na |> map(&half/1)\nend") =~ "nothing happens to b"
     end
   end
 
@@ -620,7 +670,9 @@ defmodule EHLS.PlacementTest do
         Code.compile_string("""
         defmodule PlaceOn#{System.unique_integer([:positive])} do
           use EHLS
-          defhls inc(x :: u8) :: u8, do: x + 1
+          @spec inc(u8) :: u8
+          def inc(x), do: x + 1 &&& 0xFF
+          @spec g(stream(u8)) :: stream(u8)
           definstance g(xs), on: #{on} do
             xs |> map(&inc/1)
           end
@@ -636,7 +688,9 @@ defmodule EHLS.PlacementTest do
       Code.compile_string("""
       defmodule PlaceOnBad#{System.unique_integer([:positive])} do
         use EHLS
-        defhls inc(x :: u8) :: u8, do: x + 1
+        @spec inc(u8) :: u8
+        def inc(x), do: x + 1
+        @spec g(stream(u8)) :: stream(u8)
         definstance g(xs), on: :gpu do
           xs |> map(&inc/1)
         end
@@ -650,11 +704,46 @@ defmodule EHLS.PlacementTest do
       Code.compile_string("""
       defmodule PlaceLevelNif#{System.unique_integer([:positive])} do
         use EHLS
-        definstance gain(k :: u8), on: :nif do
+        @spec gain(u8) :: u8
+        definstance gain(k), on: :nif do
           k
         end
       end
       """)
+    end
+  end
+
+  # EHLS_SOC=litex mix ehls.sim, then iex -S mix: the project's instances are the CPU's again (#308)
+  test "Mix compiles a module again when its instances would run elsewhere" do
+    source = fn name, instance -> "defmodule #{name} do\n use EHLS\n @spec inc(u8) :: u8\ndef inc(x), do: x + 1\n#{instance}\nend" end
+    [{m, _}] = compile(source.("PlaceAgain", "@spec g(stream(u8)) :: stream(u8)\ndefinstance g(xs), do: map(xs, &inc/1)"), "cpu")
+    old = Map.new(~w(EHLS_PLACEMENT EHLS_SOC EHLS_CPU), &{&1, System.get_env(&1)})
+
+    try do
+      System.put_env("EHLS_PLACEMENT", "cpu")
+      refute m.__mix_recompile__?()
+      System.put_env("EHLS_CPU", "nif")
+      assert m.__mix_recompile__?()
+      System.delete_env("EHLS_CPU")
+      System.delete_env("EHLS_PLACEMENT")
+      refute m.__mix_recompile__?()
+      System.put_env("EHLS_SOC", "litex")
+      assert m.__mix_recompile__?()
+    after
+      for {k, v} <- old, do: if(v, do: System.put_env(k, v), else: System.delete_env(k))
+    end
+
+    # (functions alone are the same everywhere but for a board's runtime, which has no use for what EHLS.TypeCheck reads)
+    [{m, _}] = compile(source.("PlaceNone", ""), "cpu")
+    old = Map.new(~w(EHLS_PLACEMENT EHLS_SOC EHLS_CPU EHLS_RUNTIME), &{&1, System.get_env(&1)})
+
+    try do
+      System.put_env(%{"EHLS_PLACEMENT" => "cpu", "EHLS_SOC" => "litex", "EHLS_CPU" => "nif"})
+      refute m.__mix_recompile__?()
+      System.put_env("EHLS_RUNTIME", "EHLS.TestRuntime")
+      assert m.__mix_recompile__?()
+    after
+      for {k, v} <- old, do: if(v, do: System.put_env(k, v), else: System.delete_env(k))
     end
   end
 end

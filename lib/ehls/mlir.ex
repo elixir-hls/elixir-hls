@@ -1,12 +1,15 @@
 defmodule EHLS.MLIR do
+  # the turns of a loop, those of one within another counted for each, in the C a module placed as C calls (:call)
+  @call_turns 1000
+
   @moduledoc """
-  Translates the body of a `defhls` function (an Elixir AST) into MLIR (func + arith + cf +
-  memref) for CIRCT `hlstool --dynamic-hw`. Host-only: used by the `defhls` macro at compile
+  Translates the body of a function (an Elixir AST) into MLIR (func + arith + cf +
+  memref) for CIRCT `hlstool --dynamic-hw`. Host-only: used by the compiler at compile
   time.
 
   Supported: integer literals, variables and `=` bindings (also of tuples), tuples,
   `+ - *`, unary `-`, `&&& ||| ^^^ <<< >>>` (shifts by a constant; `>>>` also by an unsigned value), comparisons,
-  `and or not`, `if/else`, `signed(x, n)` / `unsigned(x, n)`, an output list (`{[a, b], s}`, `[h | t]`, `a ++ b`, `{[], s}` in a `defhls`), and for
+  `and or not`, `if/else`, `signed(x, n)` / `unsigned(x, n)`, an output list (`{[a, b], s}`, `[h | t]`, `a ++ b`, `{[], s}`), and for
   kernels with memories and tables: `elem(mem, i)`, `mem = put_elem(mem, i, v)` (at the top level
   of the body; read / write here, as EHLS.Compiler gives them), `table(@attr, i)`, `for k <- a..b, reduce: init do acc -> ... end` (also with
   tuples),
@@ -27,8 +30,9 @@ defmodule EHLS.MLIR do
 
   defmodule V do
     @moduledoc false
-    # An SSA value: name ("%3"), width, signedness; const holds a literal not yet materialised
-    defstruct name: nil, w: 1, s: false, const: nil
+    # An SSA value: name ("%3"), width, signedness; const holds a literal not yet materialised; bool whether Elixir has
+    # a boolean there and no integer, nil not known (a state keeps what the step before gave)
+    defstruct name: nil, w: 1, s: false, const: nil, bool: nil
   end
 
   @max_width 64
@@ -98,17 +102,25 @@ defmodule EHLS.MLIR do
   memref arguments crash hlstool of CIRCT 1.160 in some combinations): each region at a
   multiple of its (power of two) size. `space` describes it, or is nil:
   `%{aw: bits, regions: [%{kind: :rom | :ram, name:, base:, size:, values: (rom)}]}`.
-  The `:comb` format emits a clockless `hw.module` for a single-block combinational function.
+  The `:comb` format emits a clockless `hw.module` for a single-block combinational function. The first `cut` parameters
+  come cut to their types, as integers (a kernel's element); any other may be a comparison's result. The `:call` format is
+  `:function` for a caller in Elixir, with every parameter an integer. What the circuit's one bit hides is refused there, as Elixir
+  tells `true` from 1: a comparison's `true` or `false` in the result, an integer as a condition. So is a loop of more
+  than #{@call_turns} turns, which the caller could not leave.
   """
-  def function(name, params, result, body, tables \\ [], lane \\ 32, format \\ :function) do
+  def function(name, params, result, body, tables \\ [], lane \\ 32, format \\ :function, cut \\ 0) do
     {mems, scalars} = Enum.split_with(params, fn {_, t} -> match?({:memory, _, _}, t) end)
     # the memory space's words: 32 bits, or as wide as the widest memory's elements
     mem = Enum.reduce(mems, @mem, fn {_, {:memory, _, {w, _}}}, m -> max(m, w) end)
-    st = %{port: lane, n: 0, lines: [], env: %{}, arg: 0, blocks: [], label: nil, largs: "", nb: 0, depth: 0, mem: mem}
+    st = %{port: lane, n: 0, lines: [], env: %{}, arg: 0, blocks: [], label: nil, largs: "", nb: 0, depth: 0, mem: mem, call: format == :call, turns: 1}
+
+    # (a `def` takes what the one before it gives as it is; a state, a level and what comes over a wire may be a comparison's result too)
+    unknown = scalars |> Enum.drop(cut) |> Enum.map(&elem(&1, 0))
 
     {st, ports} =
       Enum.reduce(scalars, {st, []}, fn {var, type}, {st, ports} ->
         {value, st, ps} = bind_param(type, st)
+        value = if var in unknown, do: may_be_boolean(value), else: value
         {%{st | env: Map.put(st.env, var, value)}, ports ++ ps}
       end)
 
@@ -179,7 +191,7 @@ defmodule EHLS.MLIR do
           outputs = Enum.map(names, &"out #{&1} : i#{st.port}")
           ["hw.module @#{name}(#{Enum.join(inputs ++ outputs, ", ")}) {\n", blocks, "}\n"]
 
-        :function ->
+        _ ->
           ["module {\n", "  func.func @#{name}(#{Enum.join(ports, ", ")}) -> (#{types}) {\n",
            blocks, "  }\n", "}\n"]
       end
@@ -201,12 +213,15 @@ defmodule EHLS.MLIR do
   end
 
   defp bind_param({w, s}, st) do
-    if w > st.port, do: raise(ArgumentError, "defhls: types up to #{st.port} bits")
+    if w > st.port, do: raise(ArgumentError, "types up to #{st.port} bits")
     name = "%arg#{st.arg}"
     st = %{st | arg: st.arg + 1}
     {v, st} = trunc_or_ext(%V{name: name, w: st.port, s: false}, w, false, st)
     {%{v | s: s}, st, ["#{name}: i#{st.port}"]}
   end
+
+  defp may_be_boolean({:tuple, vs}), do: {:tuple, Enum.map(vs, &may_be_boolean/1)}
+  defp may_be_boolean(v), do: %{v | bool: nil}
 
   defp addr_width(size), do: max(1, bit_len(size - 1))
 
@@ -223,14 +238,14 @@ defmodule EHLS.MLIR do
   # list(type, n): the count, then n places, those after the count zeros
   defp flatten_result({:list, c, vs}, {:list, n, spec}, st) do
     if length(vs) > n,
-      do: raise(ArgumentError, "defhls: the output list may have #{length(vs)} elements (each of its parts counted at its longest), its type list(_, #{n}) at most #{n}")
+      do: raise(ArgumentError, "the output list may have #{length(vs)} elements (each of its parts counted at its longest), its type list(_, #{n}) at most #{n}")
 
     vs = vs ++ List.duplicate(:skip_zero, n - length(vs))
     flatten_result({:tuple, [c | vs]}, {:tuple, [{count_width(n), false} | List.duplicate(spec, n)]}, st)
   end
 
-  defp flatten_result(v, {:list, _, _}, _st),
-    do: raise(ArgumentError, "defhls: the output is a list ({[y], s}, {[], s}, {[a, b], s}), got #{inspect(v)}")
+  defp flatten_result(_, {:list, _, _}, _st),
+    do: raise(ArgumentError, "the @spec says the output is a list: {[y], s}, {[], s} for none, {[a, b], s}")
 
   # a memory in the result (the CPU side returns it with the state) has no port
   defp flatten_result({:mem, _, _, _, _, _}, {:memory, _, _}, st), do: {[], st}
@@ -238,6 +253,7 @@ defmodule EHLS.MLIR do
   defp flatten_result(:skip_zero, spec, st), do: flatten_result(zeros_of(spec), spec, st)
 
   defp flatten_result(%V{} = v, {w, s}, st) do
+    if st.call, do: integer!(v, "in the result")
     {r, st} = materialize(v, st)
     {r, st} = resize(r, max(r.w, w), st)
     {r, st} = trunc_or_ext(r, w, r.s, st)
@@ -246,10 +262,14 @@ defmodule EHLS.MLIR do
   end
 
   defp flatten_result(v, t, _st),
-    do: raise(ArgumentError, "defhls: the result does not match its type #{inspect(t)}: #{inspect(v)}")
+    do: raise(ArgumentError, "the result does not match its type #{inspect(t)}: #{inspect(v)}")
 
   defp zeros_of({:tuple, ts}), do: {:tuple, Enum.map(ts, &zeros_of/1)}
   defp zeros_of(_), do: const(0)
+
+  defp bounds_of(%V{const: c}) when is_integer(c), do: {c, c}
+  defp bounds_of(%V{w: w, s: true}), do: {-Bitwise.bsl(1, w - 1), Bitwise.bsl(1, w - 1) - 1}
+  defp bounds_of(%V{w: w}), do: {0, Bitwise.bsl(1, w) - 1}
 
   ## expressions
 
@@ -273,7 +293,7 @@ defmodule EHLS.MLIR do
   defp expr_({var, _, ctx}, st) when is_atom(var) and is_atom(ctx) do
     case Map.fetch(st.env, var) do
       {:ok, v} -> {v, st}
-      :error -> raise ArgumentError, "defhls: unknown variable #{var}"
+      :error -> raise ArgumentError, "unknown variable #{var}"
     end
   end
 
@@ -281,7 +301,7 @@ defmodule EHLS.MLIR do
 
   defp expr_({a, b}, st), do: expr({:{}, [], [a, b]}, st)
 
-  # a list, an output (see EHLS.defhls): {:list, count, places}, the first `count` of the places meaningful; as many
+  # a list, an output (EHLS, "Functions"): {:list, count, places}, the first `count` of the places meaningful; as many
   # places as the list may have elements. [a, b | t] is a and b before t's
   defp expr_(l, st) when is_list(l) do
     {heads, tail} =
@@ -343,31 +363,45 @@ defmodule EHLS.MLIR do
       {%V{const: c}, st} when is_integer(c) and c >= 0 -> shift(op, va, c, st)
       {%V{s: false} = vk, st} when op == :>>> -> shift_by(va, vk, st)
       {%V{s: false} = vk, st} -> shift_left_by(va, vk, st)
-      _ -> raise ArgumentError, "defhls: shift amounts are constants or unsigned values"
+      _ -> raise ArgumentError, "shift amounts are constants or unsigned values"
     end
   end
 
   defp expr_({op, _, [a, b]}, st) when op in [:<, :>, :<=, :>=, :==, :!=, :===, :!==] do
     {va, st} = expr(a, st)
     {vb, st} = expr(b, st)
+    if op in [:==, :!=, :===, :!==], do: one_kind!(va, vb)
     compare(op, va, vb, st)
   end
 
   defp expr_({op, _, [a, b]}, st) when op in [:and, :or] do
     {va, st} = expr(a, st)
     {vb, st} = expr(b, st)
+    if st.call, do: Enum.each([va, vb], &condition!/1)
     {va, st} = materialize(va, st)
     {vb, st} = materialize(vb, st)
-    emit(if(op == :and, do: "arith.andi", else: "arith.ori"), "#{va.name}, #{vb.name} : i1", 1, false, st)
+    boolean(emit(if(op == :and, do: "arith.andi", else: "arith.ori"), "#{va.name}, #{vb.name} : i1", 1, false, st))
   end
 
-  defp expr_({:not, _, [a]}, st), do: expr({:==, [], [a, false]}, st)
-  defp expr_(b, st) when is_boolean(b), do: {%V{const: if(b, do: 1, else: 0), w: 1, s: false}, st}
+  defp expr_({:not, _, [a]}, st) do
+    {va, st} = expr(a, st)
+    if st.call, do: condition!(va)
+    compare(:==, va, const(0), st)
+  end
+
+  # (no for a filter: a comparison's false, or a u1's 0)
+  defp expr_({:in, _, [a, [0, false]]}, st) do
+    {va, st} = expr(a, st)
+    compare(:==, va, const(0), st)
+  end
+
+  defp expr_(b, st) when is_boolean(b), do: {%V{const: if(b, do: 1, else: 0), w: 1, s: false, bool: true}, st}
 
   defp expr_({:if, _, [cond, clauses]}, st) do
     {c, st} = expr(cond, st)
+    if st.call, do: condition!(c)
     {c, st} = materialize(c, st)
-    if c.w != 1, do: raise(ArgumentError, "defhls: if needs a boolean condition")
+    if c.w != 1, do: raise(ArgumentError, "if needs a boolean condition")
     then_ast = Keyword.fetch!(clauses, :do)
     else_ast = Keyword.get(clauses, :else, 0)
 
@@ -385,28 +419,51 @@ defmodule EHLS.MLIR do
   defp expr_({:for, m, [gen, opts, block]}, st) when is_list(opts) and is_list(block),
     do: expr({:for, m, [gen, opts ++ block]}, st)
 
-  defp expr_({:for, _, [{:<-, _, [{k, _, kctx}, {:.., _, [a, b]}]}, opts]}, st)
-       when is_atom(k) and is_atom(kctx) and is_integer(a) and is_integer(b) and b >= a do
+  defp expr_({:for, _, [{:<-, _, [{k, _, kctx}, {:.., _, [a, b]}]}, opts]}, st) when is_atom(k) and is_atom(kctx) do
+    {a, b, st} = range!(a, b, st)
+    # (the loop's counter is unsigned)
+    if a < 0, do: raise(ArgumentError, "for over #{a}..#{b}: a loop counts from 0 or more (Enum.reduce, unrolled, takes a negative one)")
     init = Keyword.fetch!(opts, :reduce)
 
     case Keyword.fetch!(opts, :do) do
       [{:->, _, [[pattern], body]}] -> reduce_loop(k, a, b, pattern, init, body, st)
-      _ -> raise ArgumentError, "defhls: for needs `reduce: init do acc -> ... end`"
+      _ -> raise ArgumentError, "for needs `reduce: init do acc -> ... end`"
     end
   end
 
   # Enum.reduce(a..b, init, fn k, acc -> body end): unrolled, k a constant in each copy
-  # (shifts by k become wiring, table(@t, k) a constant); the copies chain into a pipeline
+  # (shifts by k become wiring, table(@t, k) a constant); the copies chain into a pipeline, but a sum's
+  # (`acc + e`, no acc in e), which are added as a balanced tree: the same integer, log2(n) adders in a row, as wide as
+  # the terms' values need
   defp expr_({{:., _, [{:__aliases__, _, [:Enum]}, :reduce]}, _, [{:.., _, [a, b]}, init, {:fn, _, [{:->, _, [[{k, _, kc}, pattern], body]}]}]}, st)
-       when is_integer(a) and is_integer(b) and b >= a and is_atom(k) and is_atom(kc) do
+       when is_atom(k) and is_atom(kc) do
+    {a, b, st} = range!(a, b, st)
     {v0, st} = expr(init, st)
 
-    Enum.reduce(a..b, {v0, st}, fn kk, {acc, st} ->
+    step = fn ast, kk, acc, st ->
       env = st.env
-      inner = %{st | env: env |> Map.put(k, const(kk)) |> then(&bind(pattern, acc, &1)), depth: st.depth + 1}
-      {r, st} = expr(body, inner)
+      bind_acc = if acc == nil, do: & &1, else: &bind(pattern, acc, &1)
+      {r, st} = expr(ast, %{st | env: env |> Map.put(k, const(kk)) |> then(bind_acc), depth: st.depth + 1})
       {r, %{st | env: env, depth: st.depth - 1}}
-    end)
+    end
+
+    case sum_term(pattern, k, body) do
+      nil ->
+        Enum.reduce(a..b, {v0, st}, fn kk, {acc, st} -> step.(body, kk, acc, st) end)
+
+      term ->
+        {terms, st} = Enum.map_reduce(a..b, st, fn kk, st -> step.(term, kk, nil, st) end)
+        unless Enum.all?([v0 | terms], &match?(%V{}, &1)), do: raise(ArgumentError, "+ takes integers")
+        # (a start of 0 is no term; another goes last, to one adder)
+        {sum, st} = terms |> Enum.map(&{&1, type_range(&1)}) |> add_tree(st)
+
+        if v0.const == 0 do
+          {sum, st}
+        else
+          {lo, hi} = [v0 | terms] |> Enum.map(&type_range/1) |> Enum.reduce(fn {a, b}, {lo, hi} -> {a + lo, b + hi} end)
+          add_within(v0, sum, lo, hi, st)
+        end
+    end
   end
 
   # Enum.sum(for k <- a..b, do: e): a reduce from 0
@@ -424,7 +481,7 @@ defmodule EHLS.MLIR do
 
     case iv do
       %V{const: c} when is_integer(c) ->
-        if c < 0 or c >= length(vs), do: raise(ArgumentError, "defhls: elem(t, #{c}) of a tuple of #{length(vs)}")
+        if c < 0 or c >= length(vs), do: raise(ArgumentError, "elem(t, #{c}) of a tuple of #{length(vs)}")
         {Enum.at(vs, c), st}
 
       _ ->
@@ -446,7 +503,7 @@ defmodule EHLS.MLIR do
 
     case iv do
       %V{const: c} when is_integer(c) ->
-        if c < 0 or c >= length(vs), do: raise(ArgumentError, "defhls: put_elem(t, #{c}, v) of a tuple of #{length(vs)}")
+        if c < 0 or c >= length(vs), do: raise(ArgumentError, "put_elem(t, #{c}, v) of a tuple of #{length(vs)}")
         {{:tuple, List.replace_at(vs, c, xv)}, st}
 
       _ ->
@@ -461,6 +518,24 @@ defmodule EHLS.MLIR do
     end
   end
 
+  # i of a..b//1 (EHLS.FiniteList): no wider than what a and b can be, whatever it was computed from
+  defp expr_({:hw__within, _, [i, a, b]}, st) do
+    {va, st} = expr(a, st)
+    {vb, st} = expr(b, st)
+    {low, _} = bounds_of(va)
+    {_, high} = bounds_of(vb)
+    {w, s} = if low >= 0, do: {max(bit_len(max(high, 0)), 1), false}, else: {max(bit_len(-low - 1), bit_len(max(high, 0))) + 1, true}
+    {vi, st} = expr(i, st)
+
+    if vi.const != nil or vi.w <= w do
+      {vi, st}
+    else
+      {vi, st} = materialize(vi, st)
+      {v, st} = trunc_or_ext(vi, w, vi.s, st)
+      {%{v | s: s}, st}
+    end
+  end
+
   # a memory's write index (EHLS.ClockedMemory): its value; a constant one past the memory's n words is the error
   # put_elem of a tuple in registers gives
   defp expr_({:hw__index, _, [i, n]}, st) do
@@ -468,20 +543,20 @@ defmodule EHLS.MLIR do
 
     case iv do
       %V{const: c} when is_integer(c) and (c < 0 or c >= n) ->
-        raise ArgumentError, "defhls: put_elem(t, #{c}, v) of a tuple of #{n}"
+        raise ArgumentError, "put_elem(t, #{c}, v) of a tuple of #{n}"
 
       _ ->
         {iv, st}
     end
   end
 
-  defp expr_({:read, _, [m, i]}, st) do
+  defp expr_({:hw__word, _, [m, i]}, st) do
     {mem, st} = expr(m, st)
-    unless match?({:mem, _, _, _, _, _}, mem), do: raise(ArgumentError, "defhls: read/2 needs a memory")
+    unless match?({:mem, _, _, _, _, _}, mem), do: raise(ArgumentError, "read/2 needs a memory")
     load(mem, i, st)
   end
 
-  defp expr_({:table, _, [{:@, _, [{tname, _, _}]}, i]}, st) do
+  defp expr_({:hw__at, _, [{:@, _, [{tname, _, _}]}, i]}, st) do
     case Map.fetch(st.env, {:table, tname}) do
       {:ok, {:table, _, size, _, _, _} = t} ->
         case expr(i, st) do
@@ -495,12 +570,12 @@ defmodule EHLS.MLIR do
         end
 
       :error ->
-        raise ArgumentError, "defhls: unknown table @#{tname}"
+        raise ArgumentError, "unknown table @#{tname}"
     end
   end
 
-  defp expr_({:write, _, [m, i, v]}, st) do
-    if st.depth > 0, do: raise(ArgumentError, "defhls: write/3 only at the top level of the body")
+  defp expr_({:hw__put_word, _, [m, i, v]}, st) do
+    if st.depth > 0, do: raise(ArgumentError, "write/3 only at the top level of the body")
     {{:mem, name, size, _, aw, {w, s}} = mem, st} = expr(m, st)
     {ix, st} = index(i, mem, st)
     {val, st} = expr(v, st)
@@ -515,8 +590,13 @@ defmodule EHLS.MLIR do
 
   defp expr_({f, _, [a, n]}, st) when f in [:signed, :unsigned] and is_integer(n) and n > 0 do
     {va, st} = expr(a, st)
+    if st.call and not (f == :unsigned and n == 1), do: integer!(va, "cut to #{n} bits")
 
     case va do
+      # (a comparison's result given to a function of a u1)
+      %V{w: 1, bool: true} when f == :unsigned and n == 1 ->
+        {va, st}
+
       # a constant stays one: a shift by it, or a table read at it, needs no circuit
       %V{const: c} when is_integer(c) ->
         {const(if(f == :signed, do: EHLS.signed(c, n), else: EHLS.unsigned(c, n))), st}
@@ -529,12 +609,17 @@ defmodule EHLS.MLIR do
     end
   end
 
+  # Kernel's, as what they say (an argument is computed once: the same expression twice is one circuit)
+  defp expr_({:abs, m, [a]}, st), do: expr({:if, m, [{:<, m, [a, 0]}, [do: {:-, m, [a]}, else: a]]}, st)
+  defp expr_({:max, m, [a, b]}, st), do: expr({:if, m, [{:>=, m, [a, b]}, [do: a, else: b]]}, st)
+  defp expr_({:min, m, [a, b]}, st), do: expr({:if, m, [{:<=, m, [a, b]}, [do: a, else: b]]}, st)
+
   defp expr_({f, _, args} = call, _st) when is_atom(f) and is_list(args) do
     raise ArgumentError,
-          "defhls: cannot call #{f}/#{length(args)} in #{Macro.to_string(call)}: only other defhls functions of the module"
+          "cannot call #{f}/#{length(args)} in #{Macro.to_string(call)}: only other functions of the module with a @spec of EHLS's types"
   end
 
-  defp expr_(other, _st), do: raise(ArgumentError, "defhls: unsupported expression #{Macro.to_string(other)}")
+  defp expr_(other, _st), do: raise(ArgumentError, "unsupported expression #{Macro.to_string(other)}")
 
   defp match(pattern, e, st) do
     {v, st} = expr(e, st)
@@ -550,7 +635,7 @@ defmodule EHLS.MLIR do
 
   defp bind({:_, _, ctx}, _v, env) when is_atom(ctx), do: env
   defp bind({var, _, ctx}, v, env) when is_atom(var) and is_atom(ctx), do: Map.put(env, var, v)
-  defp bind(p, _v, _env), do: raise(ArgumentError, "defhls: cannot match #{Macro.to_string(p)}")
+  defp bind(p, _v, _env), do: raise(ArgumentError, "cannot match #{Macro.to_string(p)}")
 
   defp has_loop?(ast) do
     {_, found} = Macro.prewalk(ast, false, fn
@@ -587,7 +672,7 @@ defmodule EHLS.MLIR do
     {ix, st} = index(i, region, st)
     {d, st} = emit("memref.load", "#{name}[#{ix}] : memref<#{Bitwise.bsl(1, aw)}xi#{st.mem}>", st.mem, false, st)
     {d, st} = trunc_or_ext(d, w, false, st)
-    {%{d | s: s}, st}
+    {%{d | s: s, bool: if(elem(region, 0) == :mem, do: nil, else: false)}, st}
   end
 
   ## control flow
@@ -609,7 +694,7 @@ defmodule EHLS.MLIR do
     {e0, _} = expr(else_ast, %{st | depth: st.depth + 1})
     {t0, e0} = conform(t0, e0)
     types = Enum.zip(leaves(t0), leaves(e0)) |> Enum.map(fn {t, e} -> common(t, e) end)
-    if length(leaves(t0)) != length(leaves(e0)), do: raise(ArgumentError, "defhls: if branches of different shapes")
+    if length(leaves(t0)) != length(leaves(e0)), do: raise(ArgumentError, "if branches of different shapes")
 
     {lt, st} = new_label(st)
     {le, st} = new_label(st)
@@ -712,6 +797,12 @@ defmodule EHLS.MLIR do
   # until they no longer change (bound them with signed/unsigned when they would grow).
   defp reduce_loop(k, a, b, pattern, init, body, st) do
     n = b - a + 1
+    outer = st.turns
+    st = %{st | turns: outer * n}
+
+    if st.call and st.turns > @call_turns,
+      do: raise(ArgumentError, "a loop of #{st.turns} turns (more than #{@call_turns} would keep the VM's other processes waiting)")
+
     kw = max(1, bit_len(b + 1))
     {v0, st} = expr(init, st)
     l0 = leaves(v0)
@@ -720,7 +811,7 @@ defmodule EHLS.MLIR do
       vals = types |> Enum.with_index() |> Enum.map(fn {{w, s}, i} -> %V{name: "%acc#{i}", w: w, s: s} end)
       env = st.env |> Map.put(k, %V{name: "%k", w: kw, s: false}) |> then(&bind(pattern, rebuild(v0, vals), &1))
       {r, _} = expr(body, %{st | env: env, depth: st.depth + 1})
-      if length(leaves(r)) != length(vals), do: raise(ArgumentError, "defhls: reduce step of another shape than its init")
+      if length(leaves(r)) != length(vals), do: raise(ArgumentError, "reduce step of another shape than its init")
       leaves(r)
     end
 
@@ -736,7 +827,7 @@ defmodule EHLS.MLIR do
       end
 
     if Enum.any?(types, fn {w, _} -> w > @max_width end),
-      do: raise(ArgumentError, "defhls: reduce accumulator wider than #{@max_width} bits")
+      do: raise(ArgumentError, "reduce accumulator wider than #{@max_width} bits")
 
     {inits, st} =
       Enum.zip(l0, types)
@@ -776,11 +867,73 @@ defmodule EHLS.MLIR do
     {one, st} = materialize(%V{const: 1, w: kw, s: false}, st)
     {k1, st} = emit("arith.addi", "#{kn}, #{one.name} : i#{kw}", kw, false, st)
     st = finish(%{st | env: env, depth: st.depth - 1}, "cf.br ^#{lh}(#{Enum.map_join([k1 | rs], ", ", & &1.name)} : i#{kw}, #{tys})", lx)
-    {acc, st}
+    {acc, %{st | turns: outer}}
   end
 
+  # a range's bounds: constants (integers, integer attributes and what is made of them), a <= b
+  defp range!(a, b, st) do
+    {av, st} = expr(a, st)
+    {bv, st} = expr(b, st)
+
+    case {av, bv} do
+      {%V{const: x}, %V{const: y}} when is_integer(x) and is_integer(y) and x <= y -> {x, y, st}
+      {%V{const: x}, %V{const: y}} when is_integer(x) and is_integer(y) -> raise ArgumentError, "the range #{x}..#{y} is empty or goes down"
+      _ -> raise ArgumentError, "the range #{Macro.to_string(a)}..#{Macro.to_string(b)}: its bounds are constants, as a circuit has a fixed size"
+    end
+  end
+
+  # e of a step `acc + e` or `e + acc` with acc nowhere in e, else nil
+  defp sum_term({acc, _, c}, k, {:+, _, [x, y]}) when is_atom(acc) and is_atom(c) and acc != k do
+    cond do
+      var?(x, acc) and not reads?(y, acc) -> y
+      var?(y, acc) and not reads?(x, acc) -> x
+      true -> nil
+    end
+  end
+
+  defp sum_term(_, _, _), do: nil
+
+  defp var?({v, _, c}, name), do: v == name and is_atom(c)
+  defp var?(_, _), do: false
+
+  defp reads?(ast, name), do: ast |> Macro.prewalk(false, &{&1, &2 or var?(&1, name)}) |> elem(1)
+
+  # The terms added as a balanced tree, neighbours first. Each sum is as wide as the values of its terms' types can make
+  # it, not a bit more for each level: terms of different widths (x <<< k) need no more than added one after the other.
+  # terms: [{value, {least, most}}]
+  defp add_tree([{v, _}], st), do: {v, st}
+
+  defp add_tree(terms, st) do
+    {terms, st} =
+      terms
+      |> Enum.chunk_every(2)
+      |> Enum.map_reduce(st, fn
+        [{a, {la, ha}}, {b, {lb, hb}}], st ->
+          {lo, hi} = {la + lb, ha + hb}
+          {sum, st} = add_within(a, b, lo, hi, st)
+          {{sum, {lo, hi}}, st}
+
+        [one], st ->
+          {one, st}
+      end)
+
+    add_tree(terms, st)
+  end
+
+  defp add_within(%V{const: x} = a, %V{const: y} = b, _lo, _hi, st) when is_integer(x) and is_integer(y), do: arith(:+, a, b, st)
+
+  defp add_within(a, b, lo, hi, st) do
+    w = if lo < 0, do: max(bit_len(-lo - 1), bit_len(hi)) + 1, else: max(1, bit_len(hi))
+    binop("arith.addi", a, b, w, lo < 0, st)
+  end
+
+  # the values of a value's type, 0 always one of them: a sum's range holds those of its parts
+  defp type_range(%V{const: c}) when is_integer(c), do: {min(c, 0), max(c, 0)}
+  defp type_range(%V{w: w, s: true}), do: {-Bitwise.bsl(1, w - 1), Bitwise.bsl(1, w - 1) - 1}
+  defp type_range(%V{w: w}), do: {0, Bitwise.bsl(1, w) - 1}
+
   defp fixpoint(_types, _step, 0),
-    do: raise(ArgumentError, "defhls: a reduce accumulator keeps growing; bound it with signed/unsigned")
+    do: raise(ArgumentError, "a reduce accumulator keeps growing; bound it with signed/unsigned")
 
   defp fixpoint(types, step, tries) do
     next =
@@ -791,7 +944,7 @@ defmodule EHLS.MLIR do
   end
 
   defp list!({:list, _, _} = l, _what), do: l
-  defp list!(v, what), do: raise(ArgumentError, "defhls: #{what} takes lists, got #{inspect(v)}")
+  defp list!(v, what), do: raise(ArgumentError, "#{what} takes lists, got #{inspect(v)}")
 
   # a's elements, then b's: with a's count known the places follow each other; else place i is a_i below a's count,
   # b_(i - count) from it
@@ -837,7 +990,7 @@ defmodule EHLS.MLIR do
 
   # c ? t : e, element by element for tuples
   defp tuple_values!({:tuple, vs}, _f), do: vs
-  defp tuple_values!(other, f), do: raise(ArgumentError, "defhls: #{f} takes a tuple, got #{inspect(other)}")
+  defp tuple_values!(other, f), do: raise(ArgumentError, "#{f} takes a tuple, got #{inspect(other)}")
 
   defp select(c, t, e, st) when t == :skip_zero or e == :skip_zero do
     {t, e} = conform(t, e)
@@ -863,16 +1016,20 @@ defmodule EHLS.MLIR do
   end
 
   defp select(c, %V{} = t, %V{} = e, st) do
+    if st.call and Enum.sort([kind(t), kind(e)]) == [false, true],
+      do: raise(ArgumentError, "a value that is a comparison's true or false in one branch and an integer in the other")
+
     {w, s} = common(t, e)
     {t, st} = resize(t, w, st, s)
     {e, st} = resize(e, w, st, s)
     {t, st} = materialize(t, st)
     {e, st} = materialize(e, st)
-    emit("arith.select", "#{c.name}, #{t.name}, #{e.name} : i#{w}", w, s, st)
+    {v, st} = emit("arith.select", "#{c.name}, #{t.name}, #{e.name} : i#{w}", w, s, st)
+    {%{v | bool: if(t.bool == e.bool, do: t.bool)}, st}
   end
 
   defp select(_c, t, e, _st),
-    do: raise(ArgumentError, "defhls: if branches of different shapes: #{inspect(t)} / #{inspect(e)}")
+    do: raise(ArgumentError, "if branches of different shapes: #{inspect(t)} / #{inspect(e)}")
 
   ## operations
 
@@ -971,7 +1128,7 @@ defmodule EHLS.MLIR do
 
     if w > @max_width do
       fix = if m > 0, do: "narrow the amount (k &&& #{Bitwise.bsl(1, m) - 1})", else: "narrow the value shifted"
-      raise ArgumentError, "defhls: <<< by a value of #{k.w} bits makes a value of #{w} bits, wider than #{@max_width}: #{fix}"
+      raise ArgumentError, "<<< by a value of #{k.w} bits makes a value of #{w} bits, wider than #{@max_width}: #{fix}"
     end
 
     {a, st} = resize(a, w, st)
@@ -998,8 +1155,24 @@ defmodule EHLS.MLIR do
         o when o in [:!=, :!==] -> "ne"
       end
 
-    emit("arith.cmpi", "#{pred}, #{a.name}, #{b.name} : i#{w}", 1, false, st)
+    boolean(emit("arith.cmpi", "#{pred}, #{a.name}, #{b.name} : i#{w}", 1, false, st))
   end
+
+  defp boolean({v, st}), do: {%{v | bool: true}, st}
+
+  # true and 1 are not equal in Elixir, and the circuit has one bit for both: a comparison of the two (`true ->` in a
+  # case of a u1) would differ
+  defp one_kind!(a, b) do
+    if [kind(a), kind(b)] in [[true, false], [false, true]],
+      do: raise(ArgumentError, "a boolean and an integer are never equal in Elixir: match an integer (a u1 too) with 1 and 0, a comparison with true and false")
+  end
+
+  # a boolean (true), an integer (false) or not known (nil)
+  defp kind(v), do: if(v.bool == nil and v.w > 1, do: false, else: v.bool)
+
+  # in a :call, what Elixir takes otherwise than the circuit
+  defp integer!(v, where), do: if(kind(v) != false, do: raise(ArgumentError, "a comparison's true or false #{where}, 1 or 0 in a circuit"))
+  defp condition!(v), do: if(kind(v) != true, do: raise(ArgumentError, "an integer as a condition: Elixir takes 0 for true, a circuit for false"))
 
   defp binop(op, a, b, w, s, st) do
     {a, st} = resize(a, w, st, s)
@@ -1019,8 +1192,8 @@ defmodule EHLS.MLIR do
     {max(sw(a, s), sw(b, s)), s}
   end
 
-  defp const(c) when c >= 0, do: %V{const: c, w: max(1, bit_len(c)), s: false}
-  defp const(c), do: %V{const: c, w: bit_len(-c - 1) + 1, s: true}
+  defp const(c) when c >= 0, do: %V{const: c, w: max(1, bit_len(c)), s: false, bool: false}
+  defp const(c), do: %V{const: c, w: bit_len(-c - 1) + 1, s: true, bool: false}
 
   defp bit_len(0), do: 0
   defp bit_len(n), do: 1 + bit_len(Bitwise.bsr(n, 1))
@@ -1051,15 +1224,16 @@ defmodule EHLS.MLIR do
     bits = Bitwise.band(c, Bitwise.bsl(1, w) - 1)
     lit = if bits >= Bitwise.bsl(1, w - 1) and w > 1, do: bits - Bitwise.bsl(1, w), else: bits
     args = if w == 1, do: if(bits == 1, do: "true", else: "false"), else: "#{lit} : i#{w}"
-    emit("arith.constant", args, w, v.s, st)
+    {made, st} = emit("arith.constant", args, w, v.s, st)
+    {%{made | bool: v.bool}, st}
   end
 
   defp materialize(v, st), do: {v, st}
 
   # every value made: up to 64 bits (the circuit's ports and the CPU's C hold that); the line said by the expression
   defp emit(op, args, w, s, st) do
-    if w > @max_width, do: raise(ArgumentError, "defhls: intermediate value wider than #{@max_width} bits")
+    if w > @max_width, do: raise(ArgumentError, "intermediate value wider than #{@max_width} bits")
     name = "%v#{st.n}"
-    {%V{name: name, w: w, s: s}, %{st | n: st.n + 1, lines: ["#{name} = #{op} #{args}" | st.lines]}}
+    {%V{name: name, w: w, s: s, bool: false}, %{st | n: st.n + 1, lines: ["#{name} = #{op} #{args}" | st.lines]}}
   end
 end

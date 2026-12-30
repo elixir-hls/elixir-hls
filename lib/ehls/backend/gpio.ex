@@ -24,8 +24,9 @@ defmodule EHLS.GPIO do
     change direction while running. It starts as an input, driving nothing; a `write` meanwhile
     is kept for when it turns to an output.
   - **Options per pin** (`{pin, options}`): `pull: :up | :down | :none` (a pin constraint, fixed at
-    build time) and `active_low: true` (values inverted at the pin, so that 1 means on).
-  - **`board:`** names the target's parts. Their pins, pulls and polarity come from the target
+    build time), `active_low: true` (values inverted at the pin, so that 1 means on) and `io_standard:` (the pin's
+    bank's, `"LVCMOS33"` by default; `"LVCMOS18"` on a 1.8 V bank).
+  - **`board:`** names the target's parts. Their pins, pulls, polarity and I/O standard come from the target
     (`EHLS_BOARD_GPIO`, a JSON file), so application code does not depend on the board.
   - **Errors:** options that cannot be built stop the compile; so does a call with a literal name
     that cannot work (`mix ehls.compile`). At run time a call returns `{:error, reason}`.
@@ -44,13 +45,14 @@ defmodule EHLS.GPIO do
     (`sample` below), or take them with `active: :once`.
   - **In an instance:** `changes(pin, edge)` (`:rising`, `:falling`, `:both`) is a source: one value per
     edge, the pin's new level, without the CPU. An edge arriving before the next function in the pipe took the last
-    value is not counted, and a mechanical switch's bounces are edges. `hold(name)`, a built-in block,
+    value is not counted, and a mechanical switch's bounces are edges. `hold(name)`, a built-in hardware function,
     keeps the latest value as a level, read with `f(:value, name)`; it is 0 from reset or `:start` until
     the first value. Together, a counter of button presses in the FPGA:
 
     ```elixir
-    defhls count(_press :: u1, n :: u16) :: {u16, u16} do
-      {n + 1, n + 1}
+    @spec count(u1, u16) :: {[u16], u16}
+    def count(_press, n) do
+      {[n + 1], n + 1}
     end
 
     definstance presses do
@@ -113,10 +115,12 @@ defmodule EHLS.GPIO do
     "Instances of levels"); an out pin gives what is written to it.
 
     ```elixir
-    defhls gate(x :: s16, on :: u1) :: s16 do
+    @spec gate(s16, u1) :: s16
+    def gate(x, on) do
       if on == 1, do: x, else: 0
     end
 
+    @spec gated(stream(s16)) :: stream(s16)
     definstance gated(words) do
       words |> map(&gate(&1, EHLS.GPIO.read(:button0)))
     end
@@ -125,11 +129,11 @@ defmodule EHLS.GPIO do
   - **Limits:** one module declares the pins, 32 pins at most. Calls from Elixir are slow compared
     with the circuit: a bus at speed belongs in a block with its own circuit.
 
-  A sample application: [`gpio_demo.ex`](https://github.com/elixir-hls/atomvm-tang25k-hls/blob/main/examples/lib/gpio_demo.ex)
-  in atomvm-tang25k-hls, the board's LEDs and buttons, and
-  [`button_counter.ex`](https://github.com/elixir-hls/atomvm-tang25k-hls/blob/main/examples/lib/button_counter.ex), a counter of button presses with `debounce`.
+  A sample application: [`gpio_demo.ex`](https://github.com/elixir-hls/ehls_tang25k_riscv/blob/main/examples/lib/gpio_demo.ex)
+  in ehls_tang25k_riscv, the board's LEDs and buttons, and
+  [`button_counter.ex`](https://github.com/elixir-hls/ehls_tang25k_riscv/blob/main/examples/lib/button_counter.ex), a counter of button presses with `debounce`.
   """
-  @behaviour EHLS.Blocks
+  use EHLS.Blocks
   import Bitwise
 
   # generated for the application (the runtime backend)
@@ -138,9 +142,6 @@ defmodule EHLS.GPIO do
   # at most this many pins: a 32-bit register holds one bit per pin
   @max_pins 32
   @dirs [:out, :in, :inout]
-
-  @impl true
-  def soc, do: :litex
 
   @impl true
   # in the FPGA: changes(pin, edge), a source of one word per edge of the pin; sample(pin), the
@@ -186,18 +187,12 @@ defmodule EHLS.GPIO do
   def stage_table(_block, _args, _table), do: %{}
 
   @impl true
-  def peripherals, do: []
-
-  @impl true
-  def gateware, do: "ehls_gpio"
-
-  @impl true
   def registers do
     %{out_set: :w, out_clr: :w, oe_set: :w, oe_clr: :w, in: :r}
   end
 
   @impl true
-  # the options as `pins`: [%{name, bit, dir, pin, pull, active_low, board}], in bit order;
+  # the options as `pins`: [%{name, bit, dir, pin, pull, active_low, io_standard, board}], in bit order;
   # raises on what cannot be built
   def options(opts) do
     case Keyword.keys(opts) -- [:board, :groups | @dirs] do
@@ -257,16 +252,26 @@ defmodule EHLS.GPIO do
   defp pin_map(name, dir, pin, popts, board) do
     unless is_atom(name) and is_binary(pin), do: bad("#{inspect(name)}: a name and a pin (string) expected")
 
-    case Keyword.keys(popts) -- [:pull, :active_low] do
+    case Keyword.keys(popts) -- [:pull, :active_low, :io_standard] do
       [] -> :ok
-      other -> bad("#{name}: unknown option(s) #{inspect(other)} (pull:, active_low:)")
+      other -> bad("#{name}: unknown option(s) #{inspect(other)} (pull:, active_low:, io_standard:)")
     end
 
     pull = Keyword.get(popts, :pull, :none)
     unless pull in [:up, :down, :none], do: bad("#{name}: pull: #{inspect(pull)} (:up, :down or :none)")
     if dir == :out and pull != :none, do: bad("#{name}: an output takes no pull")
+    io_standard = Keyword.get(popts, :io_standard, "LVCMOS33")
+    unless is_binary(io_standard), do: bad("#{name}: io_standard: is a string, \"LVCMOS33\"")
 
-    %{name: name, dir: dir, pin: pin, pull: pull, active_low: Keyword.get(popts, :active_low, false) == true, board: board}
+    %{
+      name: name,
+      dir: dir,
+      pin: pin,
+      pull: pull,
+      active_low: Keyword.get(popts, :active_low, false) == true,
+      io_standard: io_standard,
+      board: board
+    }
   end
 
   # the target's parts by name (EHLS_BOARD_GPIO, from the target's scripts; else, as in the compile on the host, the
@@ -295,7 +300,13 @@ defmodule EHLS.GPIO do
 
         part ->
           dir = String.to_existing_atom(part["dir"])
-          popts = [pull: String.to_existing_atom(part["pull"] || "none"), active_low: part["active_low"] == true]
+
+          popts = [
+            pull: String.to_existing_atom(part["pull"] || "none"),
+            active_low: part["active_low"] == true,
+            io_standard: part["io_standard"] || "LVCMOS33"
+          ]
+
           pin_map(name, dir, part["pin"], popts, true)
       end
     end

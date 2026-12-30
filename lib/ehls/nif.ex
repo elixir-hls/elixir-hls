@@ -1,6 +1,6 @@
 defmodule EHLS.NIF do
   @moduledoc """
-  A `defhls` function as a NIF: its C, built into the runtime and run on the CPU as machine code, outside the VM,
+  A function with a `@spec` of EHLS's types as a NIF: its C, built into the runtime and run on the CPU as machine code, outside the VM,
   instead of as a circuit or as Elixir in the VM (`cpu: :nif`; NIF: a Native Implemented Function, as Erlang calls a
   function the VM calls but does not run itself). The C is checked on the host before it becomes one. A whole module
   of ordinary Elixir as a NIF: `EHLS.NIF.Module`.
@@ -266,7 +266,7 @@ defmodule EHLS.NIF do
     # the results: [the count, the places,] y, the next state
     ny = if nl > 0, do: 1 + nl * length(outs), else: length(outs)
 
-    init_state = for {w, i} <- Enum.with_index(sig["init"]), do: "  st->s[#{i}] = #{hex(w &&& 0xFFFFFFFF)};\n"
+    init_state = for {w, i} <- Enum.with_index(sig["init"]), do: "  st->s[#{i}] = #{hex(w &&& 0xFFFFFFFFFFFFFFFF)};\n"
     roms = rom_init(sig["space"])
 
     reads =
@@ -390,7 +390,7 @@ defmodule EHLS.NIF do
   defp flat_types(l) when is_list(l), do: Enum.flat_map(l, &flat_types/1)
 
   @doc false
-  # the layout `EHLS.pack/2` takes for a signature's type
+  # the layout (EHLS.Packing) for a signature's type
   def layout(t) when is_binary(t), do: EHLS.layout(type!(t))
   def layout(l) when is_list(l), do: l |> Enum.map(&layout/1) |> List.to_tuple()
 
@@ -398,7 +398,7 @@ defmodule EHLS.NIF do
 
   @doc """
   The kernels of `<dir>/*.sig` as one C file (their sources and the table `ehls_nif_kernels` of
-  priv/backend/atomvm/src/ehls_nif.h) and the Erlang module `hw_nif` that numbers them
+  ehls_atomvm/priv/src/ehls_nif.h) and the Erlang module `hw_nif` that numbers them
   (`kernel/1`) and gives their layouts (`layouts/1`, for `pack` / `unpack`). `{c, erl}`.
   """
   def registry(dir) do
@@ -475,21 +475,39 @@ defmodule EHLS.NIF do
   def check(dir, n \\ 2000) do
     cc = System.find_executable("gcc") || System.find_executable("cc") || raise "no C compiler (gcc) found"
 
-    for sigf <- dir |> Path.join("*.sig") |> Path.wildcard() |> Enum.sort() do
+    dir
+    |> Path.join("*.sig")
+    |> Path.wildcard()
+    |> Enum.sort()
+    |> Enum.flat_map(fn sigf ->
       sig = sigf |> File.read!() |> JSON.decode!()
-      k = sig["kernel"]
-      c = Path.join(dir, k <> ".c")
-      File.write!(c, c_source(File.read!(Path.join(dir, k <> ".mlir")), sig, test: true))
-      exe = Path.join(dir, "test_" <> k)
 
-      case System.cmd(cc, ["-O2", "-Wall", "-Wno-unused-variable", "-Wno-unused-label", "-Wno-unused-but-set-variable", "-DEHLS_TEST", "-o", exe, c], stderr_to_stdout: true) do
-        {_, 0} -> :ok
-        {out, _} -> raise "#{k}: the C compiler failed:\n#{out}"
+      try do
+        [check_kernel(sig, dir, cc, n)]
+      rescue
+        # a `def` that nothing places need not be a circuit: left out, as where the compiler finds it (EHLS.Compiler)
+        e ->
+          if !sig["optional"], do: reraise(e, __STACKTRACE__)
+          IO.puts("not a circuit: #{name(sig)}: #{Exception.message(e)}")
+          File.rm!(sigf)
+          []
       end
+    end)
+  end
 
-      {vectors, errors} = run_vectors(sig, exe, dir, n)
-      {k, vectors, errors}
+  defp check_kernel(sig, dir, cc, n) do
+    k = sig["kernel"]
+    c = Path.join(dir, k <> ".c")
+    File.write!(c, c_source(File.read!(Path.join(dir, k <> ".mlir")), sig, test: true))
+    exe = Path.join(dir, "test_" <> k)
+
+    case System.cmd(cc, ["-O2", "-Wall", "-Wno-unused-variable", "-Wno-unused-label", "-Wno-unused-but-set-variable", "-DEHLS_TEST", "-o", exe, c], stderr_to_stdout: true) do
+      {_, 0} -> :ok
+      {out, _} -> raise "#{k}: the C compiler failed:\n#{out}"
     end
+
+    {vectors, errors} = run_vectors(sig, exe, dir, n)
+    {k, vectors, errors}
   end
 
   @edge [0, 1, 0x7FFF, 0x8000, 0xFFFF, 0x10000, 0x7FFFFFFF, 0x80000000, 0xFFFFFFFF, 0x80008000, 0x7FFF7FFF]
@@ -518,7 +536,20 @@ defmodule EHLS.NIF do
         at ++ for(_ <- 1..n//1, do: Enum.map(ins, rnd))
       end
 
-    xs = for words <- flat, do: shape(sig["arg"], Enum.zip(ins, words) |> Enum.map(fn {{w, s}, x} -> EHLS.wrap(x, w, s) end)) |> elem(0)
+    flat = for words <- flat, do: EHLS.Tagged.legal(words, sig["arg"], mod)
+    # (a function of finite lists: as lists follow each other, from the state's zeros on)
+    flat =
+      case sig["lists"] do
+        nil -> flat
+        bounds -> flat |> Enum.split(div(length(flat), 2)) |> Tuple.to_list() |> Enum.flat_map(&EHLS.FiniteList.legal(&1, bounds, mod, sig["arg"]))
+      end
+
+    xs = for words <- flat do
+        # (a `def` takes the values of its types, a tuple of one too)
+        if sig["written"] == true,
+          do: EHLS.Definition.value(words, sig["arg"]),
+          else: shape(sig["arg"], Enum.zip(ins, words) |> Enum.map(fn {{w, s}, x} -> EHLS.wrap(x, w, s) end)) |> elem(0)
+      end
     {a, b} = Enum.split(xs, div(length(xs), 2))
 
     errors =
@@ -526,20 +557,20 @@ defmodule EHLS.NIF do
         errs ->
           expected =
             if stateful? do
-              Enum.reduce(part, {apply(mod, fun, [:zero]), []}, fn x, {st, acc} ->
-                case apply(mod, fun, [x, st | levels]) do
-                  {ys, st} when is_list(ys) -> {st, [EHLS.pack(ys, out_layout) | acc]}
-                  {y, st} -> {st, [EHLS.pack([y], out_layout) | acc]}
+              Enum.reduce(part, {apply(mod, :"__hw_zero_#{fun}__", []), []}, fn x, {st, acc} ->
+                case EHLS.Definition.call(mod, fun, [x, st | levels], sig["written"] == true) do
+                  {ys, st} when is_list(ys) -> {st, [EHLS.Packing.pack(held!(ys, sig), out_layout) | acc]}
+                  {y, st} -> {st, [EHLS.Packing.pack(held!([y], sig), out_layout) | acc]}
                 end
               end)
               |> elem(1)
               |> Enum.reverse()
             else
-              for x <- part, do: EHLS.pack([apply(mod, fun, [x | levels])], out_layout)
+              for x <- part, do: EHLS.Packing.pack(held!([EHLS.Definition.call(mod, fun, [x | levels], sig["written"] == true)], sig), out_layout)
             end
             |> IO.iodata_to_binary()
 
-          input = EHLS.pack(part, in_layout)
+          input = EHLS.Packing.pack(part, in_layout)
           infile = Path.join(dir, "#{sig["kernel"]}_#{idx}.in")
           File.write!(infile, input)
 
@@ -570,8 +601,8 @@ defmodule EHLS.NIF do
   # ---- the callables (elixir-hls-dev#247)
 
   @doc """
-  The C of a callable: a `defhls` a module placed as C calls as typed C (`<dir>/calls/<kernel>.mlir`, `desc` its
-  decoded `<kernel>.json`, written by `EHLS.Compiler` with the CPU target). Only the step function,
+  The C of a callable: a function that a module placed as C calls as typed C (`<dir>/calls/<kernel>.mlir`, `desc` its
+  decoded `<kernel>.json`, written by `mix ehls.compile --target cpu`). Only the step function,
 
       static void <kernel>_step(uint64_t a0, ..., uint64_t *r);   // the arguments' leaves in, the result's out
 
@@ -627,15 +658,20 @@ defmodule EHLS.NIF do
   @doc """
   Writes the C of the callables of `<dir>/calls/` (all, or the kernels in `only`) beside their descriptions, builds
   each with the host's C compiler and compares it with the Elixir function, which must be loaded: the edge values in
-  each leaf, then `n` random vectors, all within the types. A callable with a `"skip"` is left out. Returns
-  `[{kernel, vectors, errors}]`.
+  each leaf, then `n` random vectors, all within the types. A callable with a `"skip"` is left out.
+
+  The C computes what the circuit does, each argument and result cut to its type; the Elixir function cuts nothing. A vector where
+  a value leaves its type, there or in a function it calls, or where the Elixir function stops, is therefore not compared but
+  counted: it may be one that never comes (a state's fields at random), or a wrap that is not written. Returns
+  `[{kernel, vectors, errors, left}]`, `left` nil or `{count, the first one as text}`.
   """
   def check_calls(dir, n \\ 2000, only \\ nil) do
     cc = System.find_executable("gcc") || System.find_executable("cc") || raise "no C compiler (gcc) found"
     calls = Path.join(dir, "calls")
+    descs = for jf <- calls |> Path.join("*.json") |> Path.wildcard() |> Enum.sort(), do: jf |> File.read!() |> JSON.decode!()
+    types = for d <- descs, d["args"] != [], into: %{}, do: {{Module.concat([d["module"]]), String.to_atom(d["function"]), d["arity"]}, {d["args"], d["ret"]}}
 
-    for jf <- calls |> Path.join("*.json") |> Path.wildcard() |> Enum.sort(),
-        desc = jf |> File.read!() |> JSON.decode!(),
+    for desc <- descs,
         desc["skip"] == nil,
         only == nil or desc["kernel"] in only do
       k = desc["kernel"]
@@ -648,12 +684,20 @@ defmodule EHLS.NIF do
         {out, _} -> raise "#{k}: the C compiler failed:\n#{out}"
       end
 
-      {vectors, errors} = call_vectors(desc, exe, n)
-      {k, vectors, errors}
+      {vectors, errors, left} = call_vectors(desc, exe, n, types)
+      {k, vectors, errors, left}
     end
   end
 
-  defp call_vectors(desc, exe, n) do
+  # what a `def` gives is not cut to its type, as the C's is
+  defp held!(ys, sig) do
+    ys = if sig["written"], do: EHLS.Definition.bits(ys), else: ys
+    why = sig["written"] && EHLS.Definition.outside(ys, sig["ret"])
+    if why, do: raise("#{sig["module"]}.#{sig["function"]}: #{why}, which the C cuts: a wider type, or the wrap written (&&&, unsigned, signed)")
+    ys
+  end
+
+  defp call_vectors(desc, exe, n, types) do
     mod = Module.concat([desc["module"]])
     fun = String.to_atom(desc["function"])
     ins = Enum.flat_map(desc["args"], &flat_types/1)
@@ -666,12 +710,17 @@ defmodule EHLS.NIF do
     words = for({p, e} <- edges, do: for({t, i} <- Enum.with_index(ins), do: if(i == p, do: e, else: rnd.(t)))) ++
               for(_ <- 1..n//1, do: Enum.map(ins, rnd))
 
+    # each {:ok, the result's leaves as words} | {:left, text}
     expected =
-      for ws <- words do
-        values = for {{w, s}, x} <- Enum.zip(ins, ws), do: EHLS.wrap(x, w, s)
-        {args, []} = Enum.map_reduce(desc["args"], values, &call_shape/2)
-        apply(mod, fun, args) |> leaves(desc["ret"]) |> Enum.zip(outs) |> Enum.map(fn {x, {w, _}} -> x &&& mask(w) end)
-      end
+      watched(types, fn call ->
+        for ws <- words do
+          values = for {{w, s}, x} <- Enum.zip(ins, ws), do: EHLS.wrap(x, w, s)
+          {args, []} = Enum.map_reduce(desc["args"], values, &call_shape/2)
+
+          with {:ok, y} <- call.(mod, fun, args),
+            do: {:ok, y |> leaves(desc["ret"]) |> Enum.zip(outs) |> Enum.map(fn {x, {w, _}} -> x &&& mask(w) end)}
+        end
+      end)
 
     input = "#{length(words)}\n" <> Enum.map_join(words, "\n", &Enum.join(&1, " ")) <> "\n"
     infile = exe <> ".in"
@@ -685,17 +734,84 @@ defmodule EHLS.NIF do
 
     errors =
       Enum.zip([words, expected, got])
-      |> Enum.reject(fn {_, e, g} ->
+      |> Enum.reject(fn {_, {kind, e}, g} ->
         g = g |> String.split(" ") |> Enum.map(&String.to_integer/1) |> Enum.zip(outs) |> Enum.map(fn {x, {w, _}} -> x &&& mask(w) end)
-        g == e
+        kind == :left or g == e
       end)
 
-    for {ws, e, g} <- Enum.take(errors, 3),
+    for {ws, {:ok, e}, g} <- Enum.take(errors, 3),
         do: IO.puts("MISMATCH #{desc["kernel"]}: leaves #{inspect(ws)}: got #{g}, expected #{Enum.join(e, " ")}")
 
     if length(got) != length(words), do: raise("#{desc["kernel"]}: #{length(got)} results for #{length(words)} vectors")
-    {length(words), length(errors)}
+    left = for {:left, text} <- expected, do: text
+    {length(words), length(errors), if(left != [], do: {length(left), hd(left)})}
   end
+
+  # Runs f with a function that calls {mod, fun, args} and gives {:ok, value}, or {:left, text} where an argument or a result of a
+  # function of `types` (%{{mod, fun, arity} => {args, ret}}) was outside its type on the way, or the call stopped. The calls are
+  # seen by tracing the process that makes them, the ones within a module too.
+  defp watched(types, f) do
+    tracer = self()
+    pid = spawn_link(fn -> watched_calls(tracer) end)
+    # (in a module placed as C the function itself is a wrapper, its Elixir renamed)
+    traced = for {{m, f, a}, ts} <- types, g <- [f, EHLS.NIF.Module.Lower.beam_name(f)], into: %{}, do: {{m, g, a}, {f, ts}}
+    pattern = fn on -> for {mfa, _} <- traced, do: :erlang.trace_pattern(mfa, on, [:local]) end
+    for {{m, _, _}, _} <- types, do: Code.ensure_loaded(m)
+    :erlang.trace(pid, true, [:call])
+    pattern.([{:_, [], [{:return_trace}]}])
+
+    try do
+      f.(fn mod, fun, args ->
+        send(pid, {:call, mod, fun, args})
+        result = receive(do: ({^pid, r} -> r))
+        ref = :erlang.trace_delivered(pid)
+
+        case {left(pid, ref, traced, nil), result} do
+          {nil, {:ok, y}} -> {:ok, y}
+          {nil, {:stopped, why}} -> {:left, "#{inspect(mod)}.#{fun}/#{length(args)} stops: #{why}"}
+          {text, _} -> {:left, text}
+        end
+      end)
+    after
+      pattern.(false)
+      Process.unlink(pid)
+      Process.exit(pid, :kill)
+    end
+  end
+
+  defp watched_calls(to) do
+    receive do
+      {:call, mod, fun, args} ->
+        result =
+          try do
+            {:ok, apply(mod, fun, args)}
+          rescue
+            e -> {:stopped, e |> Exception.message() |> String.split("\n") |> hd()}
+          end
+
+        send(to, {self(), result})
+        watched_calls(to)
+    end
+  end
+
+  # the first value outside its type in the trace of one call, as text
+  defp left(pid, ref, traced, found) do
+    receive do
+      {:trace_delivered, ^pid, ^ref} ->
+        found
+
+      {:trace, ^pid, :call, {m, g, args}} ->
+        {f, {types, _}} = Map.fetch!(traced, {m, g, length(args)})
+        left(pid, ref, traced, found || outside("#{inspect(m)}.#{f}/#{length(args)} is given", List.to_tuple(args), types))
+
+      {:trace, ^pid, :return_from, {m, g, a}, y} ->
+        {f, {_, ret}} = Map.fetch!(traced, {m, g, a})
+        left(pid, ref, traced, found || outside("#{inspect(m)}.#{f}/#{a} gives", y, ret))
+    end
+  end
+
+  # (true and false within a function are its circuit's 1 and 0)
+  defp outside(what, value, type), do: with(why when why != nil <- EHLS.Definition.outside(EHLS.Definition.bits(value), type), do: "#{what} #{inspect(value)}: #{why}")
 
   # a value's leaves in the order of its type, left to right through nested tuples (a list a tuple, of one too)
   defp leaves(x, t) when is_binary(t), do: [x]

@@ -11,24 +11,30 @@ defmodule EHLS.ServerTest do
       defmodule ServerCase do
         use EHLS
 
-        defhls running(x :: u16, acc :: u32) :: {u32, u32} do
+        @spec running(u16, u32) :: {u32, u32}
+        def running(x, acc) do
           {acc + x, acc + x}
         end
 
+        @spec summing(stream(u16)) :: stream(u32)
         definstance summing(x) do
-          x |> transform(0, &running/2, name: :sum)
+          {:ok, sum} = EHLS.Agent.start_link(0, name: ServerCase.Sum)
+          x |> EHLS.Agent.get_and_update(sum, &running/2)
         end
 
-        definstance gain(k :: u8), initial: 3 do
+        @spec gain(u8) :: u8
+        definstance gain(k), initial: 3 do
           k
         end
       end
 
       defmodule ServerCut do
         use EHLS
-        defhls inc(x :: u16) :: u16 do
+        @spec inc(u16) :: u16
+        def inc(x) do
           x + 1
         end
+        @spec cut(stream(u16)) :: stream(u16)
         definstance cut(w), on: :fpga do
           w |> map(&inc/1) |> map(&inc/1, on: :cpu) |> map(&inc/1)
         end
@@ -46,9 +52,9 @@ defmodule EHLS.ServerTest do
     {:ok, s} = EHLS.Server.start_link(instance: {ServerCase, :summing})
     # init/1 stopped and started it: from 0, not from 5
     assert EHLS.Server.call(s, [[1, 2]]) == [1, 3]
-    assert EHLS.Server.call(s, [:state, :sum]) == 3
+    assert EHLS.Server.call(s, [:get, :sum]) == 3
     :ok = EHLS.Server.cast(s, [[4]])
-    assert EHLS.Server.call(s, [:state, :sum]) == 7
+    assert EHLS.Server.call(s, [:get, :sum]) == 7
 
     {:ok, g} = EHLS.Server.start_link(instance: {ServerCase, :gain}, name: Gain)
     assert EHLS.Server.value(Gain) == 3

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A table read in logic against the same table in block RAM (transform(..., rom: [:t])).
+"""A table read in logic against the same table in block RAM (@ehls block_ram: :t).
 
 usage: sim_table_rom.py DIR LOGIC.wiring RAM.wiring CYCLES
 

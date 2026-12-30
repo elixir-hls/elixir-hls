@@ -141,8 +141,6 @@ def main():
                          "(registers, memories, pins) and pipelines of blocks alone")
     platform = GenericPlatform("ehls_soc", _io)
     connectors_on_lookup(platform)
-    # (the options a device's toolchain has, set by the backend)
-    platform.toolchain.options = {}
     soc = SoC(platform, sys_clk_hz)
     blocks = [d for d in os.environ.get("EHLS_BLOCKS", "").split(":") if d]
     try:

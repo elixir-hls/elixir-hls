@@ -22,9 +22,10 @@ defmodule Mix.Tasks.Ehls.Run do
   def run(argv) do
     {opts, _} = OptionParser.parse!(argv, strict: @switches)
     project = EHLS.Project.load!(start: opts[:start])
+    EHLS.Target.require!(project, :run, 2, "mix ehls.run")
     if Keyword.get(opts, :build, true), do: Mix.Tasks.Ehls.Build.build(project, [])
 
-    if Keyword.get(opts, :flash, true) do
+    if Keyword.get(opts, :flash, true) and function_exported?(project.target, :run_needs, 0) do
       case EHLS.Flash.stale(project, project.target.run_needs()) do
         [] ->
           :ok

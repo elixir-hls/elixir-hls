@@ -4,30 +4,29 @@ English | [日本語](design.ja.md)
 
 How an Elixir function becomes a circuit, inside. It assumes Elixir and the basics of
 digital circuits (clocks, registers, combinational logic); what can be written is in the
-reference (`EHLS.defhls/2`, `EHLS.Pipeline`).
+reference (`EHLS`, `EHLS.Pipeline`).
 
 ## The whole flow
 
-![From Elixir to a circuit: elixirc writes each defhls function's MLIR and .sig besides its CPU function; mix ehls.compile runs mlir-opt, sink_constants.py, hlstool --dynamic-hw, pipeline_buffers.py (with the device backend's delay model), hlstool --verilog and prefix_modules.py to the kernel's SystemVerilog, gen_space.py writes its address space; every kernel is simulated against its CPU function; definstance and use EHLS give the description gen_manifest.py collects for the SoC and runtime backends](images/compile_flow.svg)
+![From Elixir to a circuit: elixirc writes each function's MLIR and .sig besides its CPU function; mix ehls.compile runs mlir-opt, sink_constants.py, hlstool --dynamic-hw, pipeline_buffers.py (with the device backend's delay model), hlstool --verilog and prefix_modules.py to the kernel's SystemVerilog, gen_space.py writes its address space; every kernel is simulated against its CPU function; definstance and use EHLS give the description gen_manifest.py collects for the SoC and runtime backends](images/compile_flow.svg)
 
 Four steps; calling from the CPU comes last:
 
-1. While Elixir compiles, each `defhls` function is written as MLIR.
+1. While Elixir compiles, each function with a `@spec` of EHLS's types is written as MLIR.
 2. `mix ehls.compile` turns the MLIR into circuits (SystemVerilog) with CIRCT.
 3. Every circuit is simulated against its Elixir function.
 4. The instances become a description for the SoC and runtime backends.
 
 ## 1. From an Elixir function to MLIR
 
-`defhls` (lib/ehls.ex; its work in lib/ehls/compiler.ex) is a macro. From a function definition it makes two things:
+`use EHLS` notes each `def` and its `@spec` (lib/ehls/definition.ex), and the circuits are made when the module ends (lib/ehls/compiler.ex).
 
-- **The CPU function:** the body, kept as an Elixir function, with the arguments and the
-  result cut to their declared widths. A circuit holds values only in the widths declared,
-  so the CPU computes in the same widths and both give the same results.
-- **Processed at the end of the module:** `defhls` and `definstance` only note the definition, and `@before_compile` does the work, to bring a
+- **The CPU function:** Elixir's own, compiled as written. It computes with plain integers; a value that leaves its type and changes a result shows
+  where the simulation compares the two.
+- **Processed at the end of the module:** `def` and `definstance` are only noted, and `@before_compile` does the work, to bring a
   function's clauses together and make callees before their callers.
 - **`case`, `cond`, several clauses:** for the circuit they become nested `if`s on the AST (`lib/ehls/syntax.ex`). The CPU function stays as written.
-- **Expanding calls:** a call of another `defhls` is replaced by its body on the AST, before the translation to MLIR (`lib/ehls/inline.ex`).
+- **Expanding calls:** a call of another such function is replaced by its body on the AST, before the translation to MLIR (`lib/ehls/inline.ex`).
   Arguments and result go through `signed` / `unsigned`, variables get names per call. Constants stay constants, so shifts and table reads by
   them are still wiring after the expansion.
 - **The circuit's source:** with `EHLS_OUT_DIR` set at compile time, the body translated to
@@ -61,7 +60,7 @@ kinds of circuit, chosen per kernel:
   which clock, at the cost of the handshake logic.
 
 Both have the same ports (each input and output with its own valid / ready), so the rest of
-the flow takes either.
+the flow takes either. A pipeline (below) has its state inside, and streams for ports.
 
 `mix ehls.compile` (priv/hls_compile.sh) takes each kernel through:
 
@@ -91,6 +90,36 @@ that reads it allows II = 1), the compare deciding the next iteration is done be
 the accesses of one memory in a clock (modulo II) fit its read ports. The loop goes on to its exit
 once the compare says stop and the last iteration is through. Where II would not be below the body's
 clocks, the loop stays a block of the state machine.
+
+A memory whose elements are tuples is a memory for each value of an element, all read and written at one index.
+
+A kernel with a state takes an element, computes and gives its next state, and only then takes the next element. Where
+the state allows it, **`pipeline_hw.py`** makes it a pipeline instead, which takes an element every clock while it works on
+the ones before: nothing is written for it, and the results are the same. Each value of the state is read and its next
+value made in the same clock, so an element finds what the one before it left. The generator first reads every value of
+the state in stage 0; where the next one comes out in a later stage, it moves the read there and schedules again, until
+all agree. In a product of a matrix the sum so far is read only where the new products are added to it; the position is
+read, and counted up, in the first stage. A memory is read and written in one stage in the same way, and
+`if c, do: {y, put_elem(m, i, v)}, else: {y, m}` is a write where `c` holds. That asks of the block RAM the old word where it is
+written in the same clock; a device whose RAM does not give it (Gowin's: `c:EHLS.Device.read_while_writing?/0`) writes in a later stage than it
+reads, and so does every device where the word written is made of the word read (a histogram, a sum in each place). An
+element that reads a place still to be written by one before it then waits, and those behind it, until that one has written:
+an element a clock as long as the same place does not come again within these stages, and the same results if it does.
+
+A sum of products is a tree of adders, and on a device whose DSPs add what they multiply to what the DSP before them gives (AMD's;
+`c:EHLS.Device.delay_model/0`, `"products"`) `priv/sums.py` takes it apart first: products that fit a DSP in rows of eight, each row added
+up in one clock without a LUT, then the rows. The state's value goes through no more adders than as the sum is written, so that its next
+one is there in time. It works on the MLIR's additions, so it does not matter how the Elixir writes the sum. Two sums that multiply by the same values, as two rows of a
+matrix by one vector, share their DSPs where the other factors are narrow: `(b * 2^k + a) * x` is both products, and a row of
+them both sums, the one in the lowest `k` bits and the other above. A row is only as long as the lower sum surely stays in its `k`
+bits: seven products of 4 bits by 16. It is not
+done where the kernel would be no pipeline with it, or elements for the same place of a memory would wait longer for each other;
+`<kernel>.static.log` says so.
+
+It stays an element at a time when what a value of the state goes through does not fit in a clock, and with a loop left in the function, a list of more than one element, or an agent's
+state, which is outside the kernel. When the output waits, the whole pipeline waits. The CPU's read of the state lets the
+elements in it out first. `<kernel>.static.log` says how many stages there are, or why it is no pipeline;
+`EHLS_SCHEDULE=sequential` keeps the state machine, to compare.
 
 The kernel's tables and memories are inside it, one per region of its address space (the region
 of an access from the constant bits of its address): two reads per clock from a memory (block RAM
@@ -132,11 +161,11 @@ the specification says.
 
 ## 4. Instances and the description for the target
 
-`definstance` (lib/ehls/compiler.ex, lib/ehls/pipeline.ex) maps each stage to a `defhls` function of the module or to
+`definstance` (lib/ehls/compiler.ex, lib/ehls/pipeline.ex) maps each stage to a function of the module or to
 a block (`EHLS.Blocks`). `chunk_every(n, k, :discard) |> map(&f/1)` becomes one kernel, with
 a ring buffer of the last n items and a counter: the first chunk once n have come, then one every k.
 
-- **An instance of values** (arguments with types, lib/ehls/level.ex) is one kernel of its body, behind
+- **An instance of values** (arguments that are all values, `u8` and the like, lib/ehls/level.ex) is one kernel of its body, behind
   hls_level_adapter.v: the CPU writes the arguments' words, a start write takes them all in one clock, and the
   result is held with the count of the start it is for.
 - **An instance of streams** is built as a graph from its body: every join made explicit
@@ -144,15 +173,69 @@ a ring buffer of the last n items and a counter: the first chunk once n have com
   named and used twice) linked between them. A function placed with levels (`map(&f(&1, k_hw(:value)))`)
   becomes a generated kernel of one argument, its levels wired. A join is the compiler's block `hw__zip` (then a
   generated kernel of the pair), a fork `hw__fork`; another instance called in it is a `call` stage.
+- **Instances chosen by a value**, `flat_map(steps, fn ... end)` (lib/ehls/calls.ex), are read before anything else in the body is. The clauses
+  become one generated kernel, `<instance>__calls`: `{which, values...}`, the instances' arguments sharing the outputs of equal type, each
+  value in the type its instance takes. The block `hw__choose` offers them to the instance `which` and counts what it gives. How many
+  that is for one step, the compiler takes from the instance's graph (`gives`), and refuses one where it depends on more. An
+  instance's inputs, output and `gives` are kept in its module (`__ehls_instances__`), so instances are compiled after those they call.
+- **Values of several shapes**, `{:add, u32, u32} | {:keep, u32} | :none` in a `@spec` (lib/ehls/tagged.ex), are plain tuples before the rest of
+  the compiler sees them: `{the shape's number, places...}`. The shapes share the places: of the values of one sign and packed size the
+  k-th of each shape is on the k-th place, as wide as the widest there; a place a shape does not use is 0. Patterns and results are
+  rewritten where the type is known, from the `@spec`s: a function `f` with such a type becomes `f__t`. A shape's number is its type's own, so
+  a value goes to a place of another type through a `case` that gives each shape its number there, and one whose type is not known goes to none:
+  the compile stops. Between stages and instances only the same type passes (`EHLS.Pipeline.widens?`; between modules gen_manifest.py, by `shapes`). On the CPU `f` stays as Elixir
+  compiled it, and `f__t` is `f` between two conversions, a `case` with a clause for each shape, so the simulation compares the circuit with
+  the function as written. The same conversions stand at an instance's ends on the CPU. Where the clauses have a pattern for every
+  value, the last one takes what is left, as a circuit has no "no clause matches". Two such types of a module, or one and a plain
+  tuple, never look the same: the number of one has a bit more. The checks' random inputs are values of a shape (`legal/3`).
 - **A function with its state** is placed where it is written with `transform(init, &f/2)`: a kernel made there,
   `f__s…`, its second argument the state, in registers behind hls_state_adapter.v, loaded with `init` at the start.
-  A tuple in the state is registers too, `elem` / `put_elem` with a variable index selects. Placed with
-  `memory: [:hist]`, the tuple `hist` (lib/ehls/tuple_state.ex) becomes a memory argument of a kernel `f__m_hist`:
+  A tuple in the state is registers too, `elem` / `put_elem` with a variable index selects. A large tuple `hist`
+  that the function uses as a memory can be is chosen for block RAM (lib/ehls/placement.ex; the marks `block_ram(...)` and `registers(...)` at the
+  initial value come first) and becomes a memory argument of a kernel `f__m_hist` (lib/ehls/tuple_state.ex):
   `elem` its reads, `put_elem`'s writes done at the end of the step, after every read of it, and the rest of the state
   the kernel's state. The memory is a region of the kernel's memory space (priv/gen_space.py), zero-filled at the start.
-  Named, `transform(..., memory: [:hist], name: :f)`, the CPU reads the state whole with `inst(:state, :f)`: the values
-  as any named state's (peek), each memory word by word through the memory space's CPU port (the SoC's `mem_addr` /
-  `mem_data`, first in its next clock, the kernel waiting that one clock), each word as it is when read.
+  Nothing outside the function sees the state: what the CPU reads is an output kept by `hold`, or the state of an `EHLS.Agent` with a name.
+- **A function of lists** (`list(t)` in the `@spec`, lib/ehls/finite_list.ex) is rewritten as a function of an element and a state,
+  `f__list`, before anything else sees it, and placed with `transform`: the paths above are all it needs. On a link a list is its
+  elements, each `{x, some, last}`; an empty list is one element with `some` 0. The list kept is a memory of the state
+  (`f__list__m_hw__kept`), and the block `hw__turns` takes the two lists in turns, the kept one first, and gives
+  `{which, a, b, some, last}`. Two lists in step come from `hw__pairs` as `{a, b, some, last}`, to the end of the shorter one. Before
+  a function that gives nothing for each part's first element, `hw__whole` takes a last part of one element away, so that every list but an empty one ends with an element. A
+  list gone through twice comes from `hw__again`, first as it arrives and then from the block's memory, as `{which, x, some, last}`: the
+  first time the function reduces it, the second time it computes the elements; the device backend may say of which kind that memory
+  is (`list_memory`). A value for a whole list stands beside each of its elements,
+  `{v, element}`, put there by `hw__beside`, which takes the next one with the list's end. A
+  reduction into a list has its accumulator in the function's memory, as many places as the type of `size` can say. The block `hw__rows`
+  puts each part's element of the other list beside the part's own, then asks for the places one after the other, for `Enum.map`'s
+  function and the output; the reductions of either list are done by then. `concat()` is no block: the function made leaves out the marks. `f__list` is a `def`, not cut to its types, so a
+  value that leaves its type is found by the kernel's check, whose random elements follow each other as lists do (`lists` in the
+  `.sig`). From the CPU all the lists of a call go in one transfer, each its length and its elements, packed: the end's
+  `ListsIn` makes the marks, so the CPU may give a list as a binary it has not looked into.
+- **A list made from a value** (`for i <- a..b//1, do: ..`) is two functions and a block between them: `f__list_times` gives the values and how many
+  elements there are, `hw__times` (`Times`) gives the values and a number for each, with the marks, and `f__list` computes the element from them.
+- **A memory as an argument** (an argument of the type `memory`, lib/ehls/memory_args.ex) is, for the circuit, a name: `<module>.<instance>.<argument>`. The instance made is one without it,
+  whose reads and writes go by the name, and what comes out of it says that all is written; the function of the module puts the memory given under
+  the name (lib/ehls/memory_place.ex), calls the circuit and gives `:ok` once all is written. Instances called as steps have the caller's memory: their names
+  are one place.
+- **What it reads** is the block `hw__read`, in hls_litex_blocks.py `ReadLists` on a
+  `ReadEngine`. The engine makes a range into words' addresses and fetches them; the lists' side cuts the words into elements at any byte.
+  Instances chosen by a step's value (`flat_map(steps, fn ... end)`) are at work one at a time, so they share engines (`StorageGroup`): as many
+  as the one with the most readers needs. All of them are one instance's until its lists are read to their ends, then another's that has a range
+  (an instance takes every list to its end: of two in step the rest of the longer one is taken and dropped).
+  Any other instance has its own. The engines share a port of the SoC's for them (`sdram.storage`), of 32, 64, 128 or 256 bits: with one of 128 an
+  element of 16 bytes comes every clock. It may be a list of ports of one width: the k-th `read` of an instance then uses port k modulo how many
+  there are, so that two `read`s next to each other come at once; all writes go by the first. A SoC without one has them on the read port the CPU ends share. The data lies in pages of 2 MiB that may
+  be apart in the memory; the runtime writes their numbers into the name's table and then how many bytes there are (`StorageName`;
+  `storage_give`, with the numbers of `:hw_kernels.storage(name)`, which has the elements of each block that uses that name too), at once where the memory is the one before. The runtime makes the memory (`storage_make`), and the CPU's reads and writes
+  are `storage_get` and `storage_set`. Circuits read only through the table and below that
+  size. To give the name another memory the runtime holds it, waits until nothing reads it, writes both and lets it go on. An instance stopped waits
+  for the words on their way before its links are cleared.
+- **What it writes** is the block `hw__write`, `WriteLists` on a `WriteEngine`, shared likewise, with the
+  same table and registers, the name's. It packs a list's elements into the port's words, with the bytes to write marked, so that what lies beside a range stays. It takes
+  one list after the other and gives the count once each of its words is in the memory: the port says so (`written`, the response on
+  an AXI port), or has it once taken. With a list of ranges it takes the next one when the one before is full and its words are in the memory, and
+  gives one count after the last.
 - **Wiring in the FPGA** (`on: :fpga` with `input` / `output`, lib/ehls/wiring.ex) is written to `.wiring` (JSON), from
   which the SoC backend (hls_wiring.py) builds registers and wiring. Its functions are clockless combinational circuits
   (`<circuit>.comb.mlir`, priv/compile_comb.sh). The state registers of a clocked `transform` may be narrower than the
@@ -200,6 +283,13 @@ running.
   `finished` says it is over: for an input when the last word has left the DMA, for an output when the last word has gone
   towards the SDRAM. `done` (all read requests issued) is too early for an input, as disabling the DMA flushes its FIFO. `buffer:` is
   a block RAM FIFO before the output's DMA.
+- **A memory behind AXI (the processor's, on an SoC FPGA):** a word handed over is not yet in memory; its write response says
+  when. The memory port then has `written`, a clock per response, and `SharedPort` counts the words on their way per end, so
+  that `finished` waits for the end's own: with one count for all, an end that streams on would hold up the others. Where the
+  port's addresses go beyond 32 bits, each end has a register `base_high` beside `base`. Its data comes tens of clocks after the
+  address: the port's `reads` says how many words may be asked for ahead, and with fewer than the clocks of the latency an
+  input waits (SDRAM, a few clocks away, has no `reads`: 8 an end). A bridge that joins words into bus transactions has
+  `burst`, the most words in one: `SharedPort` then gives an end as many turns in a row, as words of two ends in turn do not join.
 - **Interrupt and message (src/hwstream_nif.c):** `finished` rising is an event per end, on one interrupt. The interrupt only hands
   over to the system work queue, which sends the message (as the event queue does). The work reads `finished` again, so that a late
   interrupt of a cancelled transfer is not taken for the next one.
@@ -238,7 +328,9 @@ An instance placed on the CPU (`on: :cpu`, or no FPGA) is not a circuit:
 - **A module placed as C (`use EHLS, on: :nif`, lib/ehls/nif/module.ex):** a `GenServer` of ordinary Elixir, kept as
   written, whose callbacks run as C in its own process. lib/ehls/nif/module/wrap.ex renames them `__ehls_beam_<name>` and makes
   each callback a wrapper calling `hwnif:server/3`; `--target cpu` takes the module's Core Erlang from its .beam
-  (lib/ehls/nif/module/lower.ex) and writes C on terms (lib/ehls/nif/module/c.ex, runtime src/ehls_nif_module.h) into the NIFs' table. What
+  (lib/ehls/nif/module/lower.ex) and writes C on terms (lib/ehls/nif/module/c.ex, runtime src/ehls_nif_module.h) into the NIFs' table.
+  A function with a `@spec` of EHLS's types is not lowered from its Core: the compile writes its MLIR, the one of its circuit with every
+  argument a parameter, into `cpu/calls/`, and its C computes in the types' widths, as the FPGA does. What
   it reaches is C by default: its own functions, those of the build's modules it calls (loaded on the way, from the
   build's .beams and elixir-hls' own, unless `on: :beam`), the runtime's BIFs / NIFs. Elixir's and OTP's modules (AtomVM's
   own on the board) and what must run in the BEAM are call-outs: the C stops with its frames on the process's stack, the call runs as Elixir, and `hwnif:server_resume/2`
@@ -257,11 +349,18 @@ What depends on the hardware is in three kinds of backends: device, SoC and runt
 | kind | backend | module | files (priv/backend/) | what it does |
 |---|---|---|---|---|
 | device | `generic` | `EHLS.Device.Generic` | — | delay estimates and budget for pipeline_buffers.py |
+| device | `ultrascale` | `EHLS.Device.UltraScale` | — | as `generic`; sums of products in DSPs (priv/sums.py) |
 | device | `gowin_gw5a` | `EHLS.Device.GowinGW5A` | gowin/ | delay estimates and budget; check_timing.py (Gowin's timing report), gowin_litex.py (LiteX toolchain settings for Gowin, the constraint for a pin's pull) |
-| SoC | `litex` | `EHLS.SoC.LiteX` | litex/ | hls_litex.py: instances with registered links (a FIFO before a time-multiplexed kernel), instances of levels, levels wired into kernels and state through CSRs (`hwstream_*`), the block packages' Python modules, or ehls_package.py for a package written in elixir-hls (its registers CSRs, its sources FIFOs of the circuits' taps); built-in blocks in hls_litex_blocks.py (`EHLS.SoC.LiteX.Blocks`); `EHLS.GPIO`'s circuit in ehls_gpio.py |
-| runtime | `atomvm` | `EHLS.Runtime.AtomVM` | atomvm/ | the `:hwstream` NIFs (src/hwstream_nif.c) and their stubs, the CSR headers (gen_csr_header.py), `hw_kernels.erl` (gen_hw_kernels.py); needs `litex` |
+| SoC | `litex` | `EHLS.SoC.LiteX` | litex/ | hls_litex.py: instances with registered links (a FIFO before a time-multiplexed kernel; wires from a read through joins and kernels that only pass values on, `priv/wires_only.py`, to the register behind them), instances of levels, levels wired into kernels and state through CSRs (`hwstream_*`), the block packages' Python modules, or ehls_package.py for a package written in elixir-hls (its registers CSRs, its sources FIFOs of the circuits' taps); built-in hardware functions in hls_litex_blocks.py (`EHLS.SoC.LiteX.Blocks`); `EHLS.GPIO`'s circuit in ehls_gpio.py |
+| runtime | — | `EHLS.Runtime.AtomVM` | package `ehls_atomvm` (its directory in this repository) | the `:hwstream` NIFs (priv/src/hwstream_nif.c) and their stubs, the CSR headers (gen_csr_header.py), Elixir as C (priv/src/ehls_nif*); needs `litex` |
+| runtime | — | `EHLS.Runtime.Nerves` | package `ehls_nerves` | the same calls through Linux, on the BEAM; needs `litex` |
 
-`EHLS.Backend` picks one of each kind per build (`EHLS_DEVICE` / `EHLS_SOC` / `EHLS_RUNTIME` or
-the config) and checks that they combine; `use EHLS` also checks that every block
-package is for the SoC backend in use. Without a runtime backend (the default) `defhls` /
+elixir-hls has no runtime of its own: a board's package depends on one and names it. `hw_kernels.erl`
+(priv/gen_hw_kernels.py) is the same for each. `ehls_atomvm` is in this repository because the C that `EHLS.NIF` writes and
+the header it is built with change together.
+
+`EHLS.Backend` picks one of each kind per build: the board's (its package's `EHLS.Target` names them), unless the
+environment (`EHLS_DEVICE` / `EHLS_SOC` / `EHLS_RUNTIME`) or the config says otherwise. On the host (`mix test`) there are
+none. It checks that they combine; `use EHLS` also checks that every block
+package is for the SoC backend in use. Without a runtime backend (the default) a function /
 `definstance` generate only the CPU functions.

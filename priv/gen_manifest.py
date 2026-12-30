@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Collect the kernels (*.sig), pipelines (*.pipeline), block packages (*.packages) and
-peripherals (*.peripherals) written by defhls / definstance / use EHLS into build/hw/
+peripherals (*.peripherals) written by definstance / use EHLS into build/hw/
 kernels.json, pipelines.json, packages.json and peripherals.json: the description the SoC
 backend builds from and the runtime backend numbers its calls by.
 
@@ -17,6 +17,8 @@ import json
 import os
 import sys
 
+from wires_only import wires_only
+
 hw = sys.argv[1]
 wirings = [json.load(open(p)) for p in sorted(glob.glob(os.path.join(hw, "*.wiring")))]
 pipelines = [json.load(open(p)) for p in sorted(glob.glob(os.path.join(hw, "*.pipeline")))]
@@ -25,6 +27,10 @@ kernels = []
 for sig in sorted(glob.glob(os.path.join(hw, "*.sig"))):
     k = json.load(open(sig))
     k.update(sv=os.path.join(hw, k["kernel"] + ".sv"), pipeline=k["kernel"] in in_pipes)
+    # nothing but wires, its results the element's (what follows them is the state it has not): no circuit of its own
+    mlir = os.path.join(hw, k["kernel"] + ".opt.mlir")
+    if k.get("pure") and not k.get("args") and os.path.exists(mlir) and (wires := wires_only(open(mlir).read())):
+        k["wires"] = wires[:k.get("out_words", 1)]
     kernels.append(k)
 
 
@@ -36,6 +42,43 @@ def widens_t(a, b):
     return wb >= wa if sa == sb else (sb and wb > wa)
 
 
+def flat(t):
+    """The values of a type one after the other: a tuple (a list) has several."""
+    return [v for e in t for v in flat(e)] if isinstance(t, list) else [t]
+
+
+def shapes(s):
+    """Where a type has atoms and how that is written (EHLS.Tagged.shapes/2), None where none has."""
+    if isinstance(s, list):
+        s = [shapes(x) for x in s]
+        return s if any(s) else None
+    return s
+
+
+def shown(t, s):
+    """A type as it is written, its shapes in place."""
+    if s is None:
+        return t if isinstance(t, str) else "{" + ", ".join(shown(x, None) for x in t) + "}"
+    return s if isinstance(s, str) else "{" + ", ".join(map(shown, t, s)) + "}"
+
+
+def goes(where, said, t, s, u, r):
+    """Stops where a value of type t (its shapes s) would be another in type u (r): the numbers of the shapes are a type's own.
+    `said`: the two types in a sentence."""
+    def kept(t, u, s):
+        # (the number of a type's shapes may have more bits in another module, for the same numbers)
+        if isinstance(s, str):
+            return True
+        if s is None:
+            return widens_t(t, u)
+        return all(map(kept, t, u, s))
+
+    if shapes(s) != shapes(r):
+        sys.exit(f"{where}: {said.format(shown(t, s), shown(u, r))}")
+    if not (kept(t, u, shapes(s)) if shapes(s) else widens_t(t, u)):
+        sys.exit(f"{where}: {said.format(shown(t, s), shown(u, r))}: that would change the value")
+
+
 # Instances called inside instances (EHLS: `x |> fir_hw()`): the caller's stream goes into the callee's
 # input and the callee's output comes back, wired, so neither is a CPU end. The callee must be an
 # instance of streams of this build, called once, taking a stream if given one and giving one if
@@ -43,39 +86,58 @@ def widens_t(a, b):
 full = {f"{p['module']}.{p['name']}": p for p in pipelines}
 called_by = {}
 calls = {}
+
+
+def callee(where, me, name):
+    """The instance `name`, called by `me`, the only one that does."""
+    q = full.get(name)
+    if not q:
+        sys.exit(f"{where}: {name} is no instance of this build")
+    if "level" in q:
+        sys.exit(f"{where}: {name} is an instance of levels: read it as {name}(:value)")
+    if name in called_by:
+        sys.exit(f"{where}: {name} is called in {called_by[name]} too: an instance exists once")
+    called_by[name] = me
+    calls.setdefault(me, []).append(name)
+    return q
+
+
 for p in pipelines:
     me = f"{p['module']}.{p['name']}"
     for j, st in enumerate(p["stages"]):
+        where = f"gen_manifest: {me}"
+        # one of several for each step (EHLS.Calls): all their inputs and their outputs
+        for c in st.get("calls", []):
+            q = callee(where, me, c["call"])
+            if [i["type"] for i in c["inputs"]] != [i["type"] for n in c["inputs"] for i in q["inputs"] if i["name"] == n["name"]] \
+                    or c["output_type"] != q["output_type"]:
+                sys.exit(f"{where}: {c['call']} has other types than when {me} was compiled")
+            q["wired"] = {"in": [i["name"] for i in c["inputs"]], "out": True}
         if "call" not in st:
             continue
-        where = f"gen_manifest: {me}"
-        q = full.get(st["call"])
-        if not q:
-            sys.exit(f"{where}: {st['call']} is no instance of this build")
-        if "level" in q:
-            sys.exit(f"{where}: {st['call']} is an instance of levels: read it as {st['call']}(:value)")
-        if st["call"] in called_by:
-            sys.exit(f"{where}: {st['call']} is called in {called_by[st['call']]} too: an instance exists once")
-        called_by[st["call"]] = me
-        calls.setdefault(me, []).append(st["call"])
+        q = callee(where, me, st["call"])
         wired = q.setdefault("wired", {})
         feeds = [l for l in p["links"] if l["to"] == j]
         if feeds:
             if len(q.get("inputs", [])) != 1:
                 sys.exit(f"{where}: {st['call']} takes {len(q.get('inputs', []))} streams, and one goes in")
             inp = q["inputs"][0]
-            t = feeds[0].get("type")
-            if t and not widens_t(t, inp["type"]):
-                sys.exit(f"{where}: {t} goes into {st['call']}, which takes {inp['type']}: that would change the value")
-            wired["in"] = inp["name"]
+            t, s = feeds[0].get("type"), feeds[0].get("shapes")
+            before = p["stages"][feeds[0]["from"]]
+            if "call" in before and before["call"] in full:
+                q0 = full[before["call"]]
+                t, s = q0.get("output_type"), q0.get("output_shapes")
+            if t:
+                goes(where, "{} goes into " + st["call"] + ", which takes {}", t, s, inp["type"], inp.get("shapes"))
+            wired["in"] = [inp["name"]]
             st["in_type"] = inp["type"]
         elif q.get("inputs"):
             sys.exit(f"{where}: {st['call']} takes a stream, and none goes in")
         if any(l["from"] == j for l in p["links"]):
             if not q.get("output"):
                 sys.exit(f"{where}: {st['call']} gives no stream back (it ends in a sink)")
-            if st.get("gives_to") and not widens_t(q["output_type"], st["gives_to"]):
-                sys.exit(f"{where}: {st['call']} gives {q['output_type']}, taken as {st['gives_to']}: that would change the value")
+            if st.get("gives_to"):
+                goes(where, st["call"] + " gives {}, taken as {}", q["output_type"], q.get("output_shapes"), st["gives_to"], st.get("gives_to_shapes"))
             wired["out"] = True
             st["out_type"] = q["output_type"]
 
@@ -90,6 +152,41 @@ def loop_from(n, path):
 for n in calls:
     loop_from(n, [])
 
+
+
+JOINS = ("hw__zip", "hw__pairs", "hw__beside", "hw__rows")      # (as in hls_litex.py)
+
+
+def in_branches(p):
+    """The stages between a fork and a join. (Not after a read, whose FIFO holds what comes.)"""
+    kinds = [st.get("block") for st in p["stages"]]
+
+    def reach(start, a, b, end):
+        seen, todo = set(), list(start)
+        while todo:
+            i = todo.pop()
+            for to in {l[b] for l in p["links"] if l[a] == i} - seen:
+                seen.add(to)
+                if end is None or kinds[to] != end:
+                    todo.append(to)
+        return seen
+    return reach([i for i, k in enumerate(kinds) if k == "hw__fork"], "from", "to", "hw__read") \
+        & reach([i for i, k in enumerate(kinds) if k in JOINS], "to", "from", None)
+
+
+def in_branch(name):
+    """`name` and what it calls: the branches of a fork have to hold as much as each other up to the join"""
+    full[name]["wired"]["branch"] = True
+    for m in calls.get(name, []):
+        in_branch(m)
+
+
+for p in pipelines:
+    for j in in_branches(p):
+        st = p["stages"][j]
+        for c in st.get("calls", []) + ([st] if "call" in st else []):
+            in_branch(c["call"])
+
 # the CPU ends: every input and output not wired to another instance
 ei = 0
 for i, p in enumerate(pipelines):
@@ -97,12 +194,31 @@ for i, p in enumerate(pipelines):
     p["ends"] = []
     wired = p.get("wired", {})
     for inp in p.get("inputs", []):
-        if inp["name"] != wired.get("in"):
+        if inp["name"] not in wired.get("in", []):
             p["ends"].append({"name": inp["name"], "dir": "in", "index": ei})
             ei += 1
     if p.get("output") and not wired.get("out"):
         p["ends"].append({"name": "out", "dir": "out", "index": ei})
         ei += 1
+# what reads or writes data by its name: the name's number, and `place`, the name it is one with: a memory an instance gives to
+# those it calls (EHLS.MemoryArgs) has a name in each of them, all one place
+one = {}
+
+
+def place(name):
+    while one.get(name, name) != name:
+        name = one[name]
+    return name
+
+
+for p in pipelines:
+    for same in p.get("same", []):
+        for other in same[1:]:
+            one[place(other)] = place(same[0])
+names = {}
+for st in [st for p in pipelines for st in p["stages"] if st.get("block") in ("hw__read", "hw__write")]:
+    st["place"] = place(st["args"][0])
+    st["reader"] = names.setdefault(st["place"], len(names))
 by_name = {k["kernel"]: k for k in kernels}
 levels = {f"{p['module']}.{p['name']}": p for p in pipelines if "level" in p}
 
@@ -160,6 +276,10 @@ for p in pipelines:
     for i, st in enumerate(p["stages"]):
         k = by_name.get(st.get("kernel"))
         if st.get("state_name") and k and k["state"] and not k.get("pure"):
+            wide = [t for t in k["state"] if int(t[1:]) > 32]
+            if wide:
+                sys.exit(f"gen_manifest: {p['name']}: the agent {st['state_name']} holds a value of {wide[0]}: "
+                         "the CPU reads a state in 32-bit words, so an agent with a name holds values up to 32 bits")
             st.update(peek=si, state_words=len(k["state"]))
             si += 1
         if st.get("block") == "hold":
@@ -168,11 +288,17 @@ for p in pipelines:
                 sys.exit(f"gen_manifest: {p['name']}: two hold({name}) stages")
             holds.add(name)
             before = by_name.get(before_stage.get(i, {}).get("kernel"))
-            if before and before.get("out_words", 1) > 1:
-                sys.exit(f"gen_manifest: {p['name']}: hold({name}) after {before['function']}, which gives several words")
-            if before and before.get("lane", 32) > 32:
-                sys.exit(f"gen_manifest: {p['name']}: hold({name}) after {before['function']}, which gives more than 32 bits")
-            st.update(peek=si, state_words=1, hold_type=before["ret"] if before else "u32")
+            # after a block, what the link carries
+            t = before["ret"] if before else next((l["type"] for l in p["links"] if l["to"] == i and l.get("type")), "u32")
+            values = flat(t)
+            if any(int(v[1:]) > 32 for v in values):
+                after = f" after {before['function']}" if before else ""
+                sys.exit(f"gen_manifest: {p['name']}: hold({name}){after} of {shown(t, None)}: the CPU reads values up to 32 bits")
+            if len(values) > 255:
+                sys.exit(f"gen_manifest: {p['name']}: hold({name}) of {len(values)} values: the CPU reads up to 255 of one element")
+            st.update(peek=si, state_words=len(values), hold_type=t)
+            if len(values) > 1:
+                st["args"] = [name, len(values)]
             si += 1
 # the instances of levels (EHLS.Level): a number each for the CPU's writes (level_start/3), and one
 # for reading the count and the result as a whole (peek/2)
@@ -196,7 +322,7 @@ for p in pipelines:
         if t is None:
             sys.exit(f"{where}: EHLS.PubSub.broadcast({st['args'][0]}): what goes in has no type known here")
         if isinstance(t, list) or int(t[1:]) > 32:
-            sys.exit(f"{where}: EHLS.PubSub.broadcast({st['args'][0]}) of {t}: an event is one value up to 32 bits")
+            sys.exit(f"{where}: EHLS.PubSub.broadcast({st['args'][0]}) of {t}: an event is one value up to 32 bits (an integer: of a tuple or an atom, one made from it by a function before)")
         old = topics.setdefault(st["args"][0], t)
         if old != t:
             sys.exit(f"{where}: EHLS.PubSub.broadcast({st['args'][0]}) of {t}, and of {old} elsewhere: one type per topic")
@@ -260,6 +386,37 @@ for f in sorted(glob.glob(os.path.join(hw, "*.packages"))):
                      f"{old['options']} / {p['options']}")
         if not old or p["options"]:
             packages[p["gateware"]] = p
+# a pin is one package's: the pins of endpoints/1, else those in the options, pins: (name => "j5:1", or EHLS.GPIO's list). As they
+# are written: a ball beside a connector's pin, or a default in a package's Python, only the SoC build knows
+def pins_of(p):
+    if "endpoints" in p:
+        for e in p["endpoints"]:
+            yield from ((pin, e["name"]) for pin in e.get("pins") or [])
+            yield from ((pin, f"{e['name']}.{sub}") for sub, pin in e.get("subsignals") or [])
+        return
+    pins = p["options"].get("pins") if isinstance(p["options"], dict) else None
+    if isinstance(pins, str) or (isinstance(pins, list) and pins and all(isinstance(e, str) for e in pins)):
+        pins = {"pins": pins}
+    named = pins.items() if isinstance(pins, dict) else \
+        [(e["name"], e["pin"]) for e in pins if isinstance(e, dict) and "name" in e and "pin" in e] if isinstance(pins, list) else []
+    for name, given in named:
+        for one in given if isinstance(given, list) else [given]:
+            # (several in one string, as LiteX's Pins takes them)
+            yield from ((pin, name) for pin in (one.split() if isinstance(one, str) else []))
+
+
+pin_users = {}
+for p in packages.values():
+    for pin, name in pins_of(p):
+        # (LiteX's X: on no ball)
+        if pin == "X":
+            continue
+        pin_users.setdefault(pin, {}).setdefault(p["module"], []).append(name)
+shared = [f"  {pin}: " + " and ".join(f"{', '.join(names)} of {module}" for module, names in users.items())
+          for pin, users in pin_users.items() if len(users) > 1]
+if shared:
+    sys.exit("gen_manifest: packages on the same pin:\n" + "\n".join(shared) +
+             "\ngive one of them another pin (the package's options in use EHLS, blocks: [...], or config block_options)")
 # what the pipelines' stages change in their packages' tables (pin_out: a pin no more the CPU's)
 updated = set()
 for pl in pipelines:
@@ -269,7 +426,7 @@ for pl in pipelines:
                 sys.exit(f"gen_manifest: two stages claim {k} of {st['gateware']}")
             updated.add((st["gateware"], k))
             packages[st["gateware"]]["table"][k] = v
-# a package's sink (EHLS.Blocks endpoints/1) holds the values of one stage
+# a package's sink (EHLS.Blocks endpoints/1) takes the values of one stage
 sinks = {}
 for pl in pipelines:
     for st in pl["stages"]:
@@ -278,7 +435,7 @@ for pl in pipelines:
             key = (st["gateware"], st["block"])
             if key in sinks:
                 sys.exit(f"gen_manifest: two pipelines end in the sink {st['block']} of {st['gateware']} "
-                         f"({sinks[key]} and {pl['name']}); it holds the values of one")
+                         f"({sinks[key]} and {pl['name']}); it takes the values of one")
             sinks[key] = pl["name"]
 # a package's source that waits (ready:) gives its words to one pipeline: its FIFO drives the circuits' ready
 waiting = {}
@@ -404,15 +561,17 @@ for p in packages.values():
     for r in p.get("registers", []):
         r["index"] = ri
         ri += 1
-# a package's memory (EHLS.Blocks endpoints/1) is a part of exactly one clocked step (memory: [part: name])
+# a package's memory (EHLS.Blocks endpoints/1) is read, or written, at exactly one place in its circuits: one port
 bound = {}
 for wiring in wirings:
     for node in wiring["nodes"]:
-        for shared in node.get("shared", []):
-            key = (shared["provider"], shared["name"])
+        if "memory" in node:
+            memory = node["memory"]
+            key = (memory["provider"], memory["name"])
+            does = "read" if node["op"] == "memory_read" else "written"
             if key in bound:
-                sys.exit(f"gen_manifest: the memory {shared['name']} of {shared['provider']} is a part of two steps "
-                         f"({bound[key]}, {wiring['name']}); one step has its port")
+                sys.exit(f"gen_manifest: the memory {memory['name']} of {memory['provider']} is {does} at two places "
+                         f"({bound[key]}, {wiring['name']}); it has one port for the circuits")
             bound[key] = wiring["name"]
 # every memory of the packages gets a number (the runtime's memory_read/3, memory_write/3); their window is
 # <gateware>_mem, no other package's name
@@ -423,8 +582,8 @@ for p in packages.values():
         if e["kind"] != "memory":
             continue
         if (p["gateware"], e["name"]) not in bound:
-            sys.exit(f"gen_manifest: the memory {e['name']} of {p['gateware']} is no part of a step of its circuits "
-                     f"(transform(..., memory: [part: :{e['name']}]))")
+            sys.exit(f"gen_manifest: the memory {e['name']} of {p['gateware']} is used by none of its circuits "
+                     f"({'read(:' + e['name'] + ', at)' if e['mode'] == 'w' else 'write(:' + e['name'] + ', at, data)'})")
         memories.append({"name": e["name"], "mode": e["mode"], "offset": e["offset"], "width": e["width"],
                          "signed": e["signed"], "depth": e["depth"], "bytes": e["depth"] * e["width"] // 8, "index": mi})
         mi += 1

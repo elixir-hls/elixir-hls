@@ -334,7 +334,11 @@ defmodule EHLS.Range do
 
   # Enum.reduce(a..b, init, fn k, acc -> body end), unrolled as the circuit is
   defp eval({{:., _, [{:__aliases__, _, [:Enum]}, :reduce]}, _, [{:.., _, [a, b]}, init, {:fn, _, [{:->, _, [[{k, _, kc}, pattern], body]}]}]}, env)
-       when is_integer(a) and is_integer(b) and b >= a and is_atom(k) and is_atom(kc) do
+       when is_atom(k) and is_atom(kc) do
+    # (the bounds are constants, `0..(@lanes - 1)` too: EHLS.MLIR's range!)
+    {{a, _}, env} = constant!(a, env)
+    {{b, _}, env} = constant!(b, env)
+    if b < a, do: throw({:unsupported, "the range #{a}..#{b}"})
     {v0, env} = eval(init, env)
 
     Enum.reduce(a..b, {v0, env}, fn kk, {acc, env} ->
@@ -373,6 +377,13 @@ defmodule EHLS.Range do
   end
 
   defp eval(other, _env), do: throw({:unsupported, "expression #{Macro.to_string(other)}"})
+
+  defp constant!(ast, env) do
+    case scalar(ast, env) do
+      {{c, c}, env} -> {{c, c}, env}
+      _ -> throw({:unsupported, "a range from or to #{Macro.to_string(ast)}"})
+    end
+  end
 
   # a branch with the narrowed variables; its bindings stay in it, the constants it compares with do not
   defp branch(_ast, :none, env), do: {:none, env}

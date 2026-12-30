@@ -48,14 +48,19 @@ defmodule EHLS.ConstantLevelTest do
       use EHLS, blocks: [Const#{n}]
       @cycle 7500
 
-      defhls add({tick, {a, b}, c} :: {u1, {u4, s4}, u16}, n :: u8) :: {u8, u8} do
-        {n, n + tick + a + c}
+      @spec add({u1, {u4, s4}, u16}, u8) :: {[u8], u8}
+      def add({tick, {a, b}, c}, n) do
+        {[n], n + tick + a + c}
       end
 
-      defhls widen(c :: u16) :: u32, do: c
-      defhls flip(b :: u1) :: u1, do: 1 - b
-      defhls count({_tick, _pair} :: {u1, {u1, u1}}, n :: u8) :: {u8, u8}, do: {n, n + 1}
-      defhls step({tick, one} :: {u1, u1}, n :: u8) :: {u8, u8}, do: {n, n + tick + one}
+      @spec widen(u16) :: u32
+      def widen(c), do: c
+      @spec flip(u1) :: u1
+      def flip(b), do: 1 - b
+      @spec count({u1, {u1, u1}}, u8) :: {[u8], u8}
+      def count({_tick, _pair}, n), do: {[n], n + 1}
+      @spec step({u1, u1}, u8) :: {[u8], u8}
+      def step({tick, one}, n), do: {[n], n + tick + one}
 
     #{body}
     end

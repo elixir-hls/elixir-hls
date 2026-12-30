@@ -12,7 +12,7 @@ stated exactly, by code that can be executed.
 
 Elixir fits the FPGA side because it is functional. A pure function with no shared,
 mutable state is a circuit: its expressions are logic, state is explicit (the state of a function
-returning `{output, next_state}` becomes registers), and functions joined with the pipe `|>` are a dataflow of streams.
+returning `{[output], next_state}` becomes registers), and functions joined with the pipe `|>` are a dataflow of streams.
 So one language covers every level, from the application (processes that tune and
 watch the hardware) down to the logic (bit widths such as `s18`, tables, memories, the
 clock-by-clock state of a filter).
@@ -28,7 +28,10 @@ the automated lowering and its checks keep the hardware true to it.
 
 ## What it is
 
-High-level synthesis from Elixir: a function written once runs on the CPU as Elixir and in
+A development environment for writing the whole of a system with an FPGA in Elixir: the aim is one language from the circuits that handle pins' signals
+and clocks, through their work with the CPU, to the application. It is also to serve for offloading, giving a part of the CPU's work to the FPGA.
+
+The circuits that compute are made by high-level synthesis: a function written once runs on the CPU as Elixir and in
 an FPGA as a circuit, and every circuit is checked in simulation against its Elixir
 function. Stream instances (`definstance`) run in the FPGA on their own while the program
 around them, on a VM next to the FPGA, only tunes and watches them, or calls them as functions. Pins with only a
@@ -39,11 +42,12 @@ It synthesizes what its example, an FM radio, needs; the expressiveness more gen
 processing needs is still to come.
 
 The first target is the Sipeed Tang Primer 25K: a LiteX SoC in the FPGA, with AtomVM on its
-CPU (a soft CPU); the program and its circuits fit on one chip.
+CPU (a soft CPU); the program and its circuits fit on one chip. The other is the AMD Kria KR260, where the
+Erlang VM itself runs on Linux (Nerves), on the CPU beside the FPGA.
 
 ## Layers
 
-![The layers: front ends (defhls / definstance, later Nx defn) into the core IR, the back end (MLIR, CIRCT, SystemVerilog) and the verification in elixir-hls' core; the RTL boundary; the device, SoC and runtime backends; targets, blocks and applications on top](images/layers.svg)
+![The layers: front ends (def with @spec / definstance, later Nx defn) into the core IR, the back end (MLIR, CIRCT, SystemVerilog) and the verification in elixir-hls' core; the RTL boundary; the device, SoC and runtime backends; targets, blocks and applications on top](images/layers.svg)
 
 The core knows no board, vendor, SoC or VM: it writes RTL and a description of it. What
 depends on the hardware sits in device, SoC and runtime backends; a target is a board on top
@@ -56,9 +60,8 @@ the size and speed of what it makes, is part of the work.
 ## Repositories
 
 The `elixir-hls` organization holds elixir-hls, the targets (a base and its HLS layer, e.g.
-`atomvm-tang25k` and `atomvm-tang25k-hls`), the block packages and the applications.
+`atomvm-tang25k` and `ehls_tang25k_riscv`), the block packages and the applications.
 
 ## Planned
 
-* Nerves: the full BEAM on embedded Linux next to an FPGA, as another kind of target.
-* Nx: `defn` as a second front end into the core IR, beside `defhls` / `definstance`.
+* Nx: `defn` as a second front end into the core IR, beside `def` with `@spec` / `definstance`. Vectors of integers and a matrix by a vector are there (`EHLS.Nx`); more of Nx follows.

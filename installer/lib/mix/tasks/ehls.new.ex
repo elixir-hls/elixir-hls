@@ -2,7 +2,7 @@ defmodule Mix.Tasks.Ehls.New do
   @shortdoc "Creates a new Elixir HLS application"
 
   @moduledoc """
-  Creates a new Elixir HLS application: a Mix project with the target's dependency, a module with a `defhls`
+  Creates a new Elixir HLS application: a Mix project with the target's dependency, a module with a
   function placed by two `definstance`s, a test of them on the host, and the steps to the board in its README.
 
       mix ehls.new PATH [--app APP] [--module MODULE] [--target TARGET]
@@ -13,12 +13,12 @@ defmodule Mix.Tasks.Ehls.New do
 
     * `--app` - the OTP application name (default: the last part of `PATH`, `-` turned into `_`)
     * `--module` - the module's name (default: the application name camelized)
-    * `--target` - the board: #{Enum.join(~w(tang25k), ", ")} (default: tang25k)
+    * `--target` - the board: #{Enum.join(~w(tang25k_riscv), ", ")} (default: tang25k_riscv)
 
   ## Targets
 
-    * `tang25k` - the Sipeed Tang Primer 25K, AtomVM on its LiteX SoC
-      ([atomvm-tang25k-hls](https://github.com/elixir-hls/atomvm-tang25k-hls))
+    * `tang25k_riscv` - the Sipeed Tang Primer 25K, AtomVM on its LiteX SoC
+      ([ehls_tang25k_riscv](https://github.com/elixir-hls/ehls_tang25k_riscv))
 
   ## Installing
 
@@ -27,7 +27,7 @@ defmodule Mix.Tasks.Ehls.New do
   use Mix.Task
   import Mix.Generator
 
-  @targets ~w(tang25k)
+  @targets ~w(tang25k_riscv)
   @switches [app: :string, module: :string, target: :string]
 
   @impl true
@@ -42,7 +42,7 @@ defmodule Mix.Tasks.Ehls.New do
   defp generate(path, opts) do
     app = opts[:app] || path |> Path.expand() |> Path.basename() |> String.replace("-", "_")
     module = opts[:module] || Macro.camelize(app)
-    target = opts[:target] || "tang25k"
+    target = opts[:target] || "tang25k_riscv"
 
     app =~ ~r/^[a-z][a-z0-9_]*$/ ||
       Mix.raise("mix ehls.new: the application name #{inspect(app)} must start with a letter and have only " <>
@@ -76,12 +76,12 @@ defmodule Mix.Tasks.Ehls.New do
     """)
   end
 
-  defp files("tang25k", a) do
+  defp files("tang25k_riscv", a) do
     [
-      {"mix.exs", tang25k_mix_template(a)},
-      {"config/config.exs", tang25k_config_template(a)},
-      {"README.md", tang25k_readme_template(a)},
-      {"lib/#{a[:app]}.ex", tang25k_lib_template(a)},
+      {"mix.exs", tang25k_riscv_mix_template(a)},
+      {"config/config.exs", tang25k_riscv_config_template(a)},
+      {"README.md", tang25k_riscv_readme_template(a)},
+      {"lib/#{a[:app]}.ex", tang25k_riscv_lib_template(a)},
       {"test/test_helper.exs", test_helper_text()},
       {"test/#{a[:app]}_test.exs", test_template(a)},
       {".formatter.exs", formatter_text()},
@@ -89,7 +89,7 @@ defmodule Mix.Tasks.Ehls.New do
     ]
   end
 
-  embed_template(:tang25k_mix, ~S"""
+  embed_template(:tang25k_riscv_mix, ~S"""
   defmodule <%= @module %>.MixProject do
     use Mix.Project
 
@@ -107,44 +107,48 @@ defmodule Mix.Tasks.Ehls.New do
     defp deps do
       [
         # the target, the Tang Primer 25K: it brings elixir-hls and atomvm-tang25k
-        {:atomvm_tang25k_hls, "~> 0.3"}
+        {:ehls_tang25k_riscv, "~> 0.4"}
       ]
     end
   end
   """)
 
-  embed_template(:tang25k_config, ~S"""
+  embed_template(:tang25k_riscv_config, ~S"""
   import Config
 
-  # the board, the Sipeed Tang Primer 25K (atomvm-tang25k-hls); <%= @module %>.start/0 runs on it
-  config :elixir_hls, target: :tang25k, start: <%= @module %>
+  # the board, the Sipeed Tang Primer 25K (ehls_tang25k_riscv); <%= @module %>.start/0 runs on it
+  config :elixir_hls, target: :tang25k_riscv, start: <%= @module %>
 
   # the target's options, when they are needed:
   #   config :elixir_hls, gowin: [place: 2]        # Gowin's placement, when the default misses the timing
-  #   config :elixir_hls, blocks: [:atomvm_tang25k_i2s]   # the block packages (default: every one among the deps)
+  #   config :elixir_hls, blocks: [:ehls_blocks]   # the block packages (default: every one among the deps)
 
   # this machine's paths (GOWIN_HOME, UART_PORT, ATOMVM_TANG25K, CIRCT_BIN; mix ehls.doctor lists them), kept out of
   # git: config :elixir_hls, gowin_home: "~/Gowin_V1.9.11.03_Education", ...
   if File.exists?(Path.join(__DIR__, "local.exs")), do: import_config("local.exs")
   """)
 
-  embed_template(:tang25k_lib, ~S'''
+  embed_template(:tang25k_riscv_lib, ~S'''
   defmodule <%= @module %> do
     @moduledoc """
-    A `defhls` function, on the CPU and in the FPGA: `scale/1` gives `x * 10 + 3`, so 7 gives 73.
+    A function, on the CPU and in the FPGA: `scale/1` gives `x * 10 + 3`, so 7 gives 73.
     """
     use EHLS
 
-    defhls scale(x :: u32) :: u32 do
+    # the widths in the circuit: x of 16 bits, a result of up to 20
+    @spec scale(u16) :: u20
+    def scale(x) do
       x * 10 + 3
     end
 
     # a value in, a value out: the CPU writes it, the circuit computes, the result is held
-    definstance scale_hw(x :: u32) do
+    @spec scale_hw(u16) :: u20
+    definstance scale_hw(x) do
       scale(x)
     end
 
     # a stream: a list in, each value through scale/1, a list out
+    @spec scale_stream(stream(u16)) :: stream(u20)
     definstance scale_stream(values) do
       values |> map(&scale/1)
     end
@@ -171,10 +175,10 @@ defmodule Mix.Tasks.Ehls.New do
   end
   """)
 
-  embed_template(:tang25k_readme, ~S"""
+  embed_template(:tang25k_riscv_readme, ~S"""
   # <%= @app %>
 
-  An Elixir HLS application for the Sipeed Tang Primer 25K: `lib/<%= @app %>.ex`, its `defhls` functions placed in
+  An Elixir HLS application for the Sipeed Tang Primer 25K: `lib/<%= @app %>.ex`, its functions placed in
   the FPGA by `definstance`, called from Elixir on the board's CPU (AtomVM).
 
   ## On the host
@@ -210,8 +214,8 @@ defmodule Mix.Tasks.Ehls.New do
   ```
 
   `mix ehls.build` builds alone (`--dry-run`: what would run); a change of the CPU's code only builds the
-  application's pack, a change of a `defhls` function or a `definstance` the circuits and the SoC (Gowin, a few
-  minutes) too. If the SoC misses the timing, `deps/atomvm_tang25k_hls/scripts/sweep_soc.sh` finds a placement for
+  application's pack, a change of a function placed or a `definstance` the circuits and the SoC (Gowin, a few
+  minutes) too. If the SoC misses the timing, `deps/ehls_tang25k_riscv/scripts/sweep_soc.sh` finds a placement for
   `config :elixir_hls, gowin: [place: ...]`. If a run fails right after a power-on or a flash write, run it again.
   """)
 

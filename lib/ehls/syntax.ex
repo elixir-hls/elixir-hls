@@ -24,7 +24,7 @@ defmodule EHLS.Syntax do
     {:when, m, [resolve_pattern(pattern, module), guard]}
   end
 
-  # a pattern's attribute is read when the module ends, as everywhere in a defhls: an attribute set twice has its last value
+  # a pattern's attribute is read when the module ends, as everywhere in a function: an attribute set twice has its last value
   defp resolve_pattern(pattern, module) do
     Macro.prewalk(pattern, fn
       {:@, m, [{name, _, context}]} when is_atom(name) and is_atom(context) ->
@@ -176,11 +176,13 @@ defmodule EHLS.Syntax do
 
   def merge(clauses), do: merge_clauses(clauses)
 
+  # (the first parameter, the element, a variable: never the state)
+  defp plain?({:"::", _, [{_, _, [{:"::", _, [{_, _}, _]} | _]}, _]}), do: false
+  defp plain?({:"::", _, [{_, _, [{:"::", _, [{:{}, _, _}, _]} | _]}, _]}), do: false
   defp plain?({:"::", _, [{_, _, params}, _]}) when is_list(params), do: Enum.all?(params, &plain_param?/1)
   defp plain?(_), do: false
 
   defp plain_param?({:"::", _, [{v, _, ctx}, _]}) when is_atom(v) and is_atom(ctx), do: true
-  defp plain_param?({:\\, _, [p, _]}), do: plain_param?(p)
   # a state holding a tuple(t, n), written as its parts: EHLS.TupleState takes it as it is
   defp plain_param?({:"::", _, [pat, type]}), do: tuple_state?(type) and vars?(pat)
   defp plain_param?(_), do: false
@@ -190,7 +192,7 @@ defmodule EHLS.Syntax do
   # parameter becomes a variable, and the match the body's first expression. Only where no name repeats, in the
   # patterns or with the other parameters (a repeated name in a head asks for equal values, a match in the body
   # would rebind it; only `_` matches anything), with a default or not, and not a parameter holding a tuple(t, n)
-  # that is the state (the second, as a transform's step has it) or written as its parts (EHLS.TupleState's own
+  # that is the state (the second, as a transform's step has it) or, after it, written as its parts (EHLS.TupleState's own
   # rules take those).
   defp lift_tuple_patterns({:"::", meta, [{name, name_meta, params}, ret]} = head, body) when is_list(params) do
     typed = Enum.map(params, &typed_param/1)
@@ -201,7 +203,7 @@ defmodule EHLS.Syntax do
         typed
         |> Enum.with_index()
         |> Enum.map_reduce([], fn {{pattern, type, rebuild}, k}, acc ->
-          if var_tuple?(pattern) and not (tuple_state?(type) and (k == 1 or vars?(pattern))) do
+          if var_tuple?(pattern) and not (tuple_state?(type) and (k == 1 or (k > 1 and vars?(pattern)))) do
             var = fresh("param")
             {rebuild.(var), [{:=, [], [pattern, var]} | acc]}
           else
@@ -225,11 +227,6 @@ defmodule EHLS.Syntax do
   defp lift_tuple_patterns(head, body), do: {head, body}
 
   # a parameter as {pattern, type, a function giving it back with another pattern}
-  defp typed_param({:\\, default_meta, [param, default]}) do
-    {pattern, type, rebuild} = typed_param(param)
-    {pattern, type, &{:\\, default_meta, [rebuild.(&1), default]}}
-  end
-
   defp typed_param({:"::", meta, [pattern, type]}), do: {pattern, type, &{:"::", meta, [&1, type]}}
   defp typed_param(param), do: {param, nil, fn _ -> param end}
 
@@ -261,25 +258,14 @@ defmodule EHLS.Syntax do
 
   defp merge_clauses(clauses) do
     parsed = for {head, body, line} <- clauses, do: EHLS.Error.at(line, fn -> parse(head, body, line) end)
-    [%{name: name, types: types, defaults: defaults, ret: ret} | _] = parsed
-
-    keys = fn ts -> Enum.map(ts, & &1.key) end
-
-    for %{types: t, ret: r, line: line} <- parsed, keys.(t) != keys.(types) or r.key != ret.key do
-      EHLS.Error.at(line, fn -> raise ArgumentError, "defhls #{name}: every clause has the same types" end)
-    end
+    [%{name: name, types: types, ret: ret} | _] = parsed
 
     vars = for i <- 1..length(types), do: {:"hw__a#{i}", [], nil}
 
-    params =
-      Enum.zip([vars, types, defaults])
-      |> Enum.map(fn
-        {v, t, nil} -> {:"::", [], [v, t.ast]}
-        {v, t, d} -> {:\\, [], [{:"::", [], [v, t.ast]}, d]}
-      end)
+    params = Enum.zip_with(vars, types, &{:"::", [], [&1, &2]})
 
-    for t <- types, t.key =~ ~r/tuple\(/ do
-      raise ArgumentError, "defhls #{name}: a function with a tuple(t, n) in its state has one clause and no guard: test its parts in the body"
+    for t <- types, tuple_state?(t) do
+      raise ArgumentError, "#{name}: a function with a tuple(t, n) in its state has one clause and no guard: test its parts in the body"
     end
 
     arms =
@@ -288,7 +274,7 @@ defmodule EHLS.Syntax do
         {:->, [line: line], [[if(g, do: {:when, [], [tuple, g]}, else: tuple)], b]}
       end
 
-    {{:"::", [], [{name, [], params}, ret.ast]}, {:case, [], [{:{}, [], vars}, [do: arms]]}}
+    {{:"::", [], [{name, [], params}, ret]}, {:case, [], [{:{}, [], vars}, [do: arms]]}}
   end
 
   defp parse(head, body, line) do
@@ -308,19 +294,15 @@ defmodule EHLS.Syntax do
           guard: guard,
           body: body,
           patterns: Enum.map(parts, &elem(&1, 0)),
-          types: Enum.map(parts, &type(elem(&1, 1))),
-          defaults: Enum.map(parts, &elem(&1, 2)),
-          ret: type(ret)
+          types: Enum.map(parts, &elem(&1, 1)),
+          ret: ret
         }
 
       _ ->
-        raise ArgumentError, "defhls expects `name(arg :: type) :: type`, got: #{Macro.to_string(head)}"
+        raise ArgumentError, "a circuit's function is `name(arg :: type) :: type`, got: #{Macro.to_string(head)}"
     end
   end
 
-  defp param({:\\, _, [{:"::", _, [p, t]}, d]}), do: {p, t, d}
-  defp param({:"::", _, [p, t]}), do: {p, t, nil}
-  defp param(p), do: raise(ArgumentError, "defhls: bad parameter #{Macro.to_string(p)}")
-
-  defp type(ast), do: %{ast: ast, key: Macro.to_string(ast)}
+  defp param({:"::", _, [p, t]}), do: {p, t}
+  defp param(p), do: raise(ArgumentError, "bad parameter #{Macro.to_string(p)}")
 end

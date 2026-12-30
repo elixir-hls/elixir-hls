@@ -49,7 +49,7 @@
 
   <!-- front ends -->
   <rect class="core" x="150" y="20" width="420" height="56" rx="8"/>
-  <text class="t" x="166" y="44">front end: defhls / definstance</text>
+  <text class="t" x="166" y="44">front end: def with @spec / definstance</text>
   <text class="s" x="166" y="63">Elixir AST</text>
   <rect class="later" x="590" y="20" width="290" height="56" rx="8"/>
   <text class="t" x="606" y="44">front end: Nx defn (later)</text>
@@ -105,7 +105,7 @@
   <!-- targets, blocks -->
   <rect class="tgt" x="150" y="488" width="470" height="60" rx="8"/>
   <text class="t" x="166" y="511">target: a board on the backends</text>
-  <text class="s" x="166" y="531">pins, memory, clocks, the VM build — atomvm-tang25k-hls</text>
+  <text class="s" x="166" y="531">pins, memory, clocks, the VM build — ehls_tang25k_riscv</text>
   <rect class="tgt" x="640" y="488" width="240" height="60" rx="8"/>
   <text class="t" x="656" y="511">blocks</text>
   <text class="s" x="656" y="531">block packages, per SoC backend</text>

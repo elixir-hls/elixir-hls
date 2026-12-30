@@ -61,19 +61,10 @@ defmodule EHLS.VerilogTest do
     defmodule #{m}.Circuit do
       use EHLS, blocks: [#{m}.Package, #{m}.Ports]
 
-      defhls step({raddr, we, waddr, wbyte} :: {u3, u1, u3, u8},
-                  {addr, tx, rx} :: {u3, tuple(u8, 8), tuple(u8, 8)}) :: {u8, {u3, tuple(u8, 8), tuple(u8, 8)}} do
-        rx2 = if we == 1, do: put_elem(rx, waddr, wbyte), else: rx
-        {elem(tx, addr), {raddr, tx, rx2}}
-      end
-
       definstance vbuf, on: :fpga do
         clock_domain(:io, clock: :clk)
-
-        {input(:raddr, clock: :io), input(:we, clock: :io), input(:waddr, clock: :io), input(:wbyte, clock: :io)}
-        |> to_clocked(:io)
-        |> transform({0, Tuple.duplicate(0, 8), Tuple.duplicate(0, 8)}, &step/2, output: :comb, memory: [tx: :tx, rx: :rx])
-        |> output(:rbyte_level)
+        read(:tx, input(:raddr, clock: :io)) |> output(:rbyte_level)
+        write(:rx, input(:waddr, clock: :io), input(:wbyte, clock: :io), when: input(:we, clock: :io))
       end
 
       definstance vctrl, on: :fpga do

@@ -1,0 +1,1 @@
+error: dot/zip expects shapes to be compatible, dimension 0 of left-side (32416) does not equal dimension 0 of right-side (1009)

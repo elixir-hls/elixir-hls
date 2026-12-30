@@ -5,11 +5,12 @@ defmodule EHLS.Data do
   A table is a list of integers in a module attribute, read with `Enum.at(@t, i)`, on the CPU as in the circuit. A
   large one (an image, a waveform) can come from a file:
 
-      @external_resource "priv/panel_art.mem"
-      @art EHLS.Data.read!("priv/panel_art.mem", width: 32, depth: 600)
+      @art_file Path.expand("../priv/panel_art.mem", __DIR__)
+      @external_resource @art_file
+      @art EHLS.Data.read!(@art_file, width: 32, depth: 600)
 
   `@external_resource` makes the module compile again when the file changes. A relative path is taken from the
-  current directory, the project's root under Mix, as for `@external_resource`.
+  current directory, which in a build for a board need not be the project's root, so write the path from the source file, `__DIR__`.
   """
 
   @doc """

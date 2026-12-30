@@ -2,28 +2,26 @@
 
 English | [日本語](README.ja.md)
 
-Elixir HLS makes FPGA circuits from functions written in Elixir: high-level synthesis (HLS).
+Elixir HLS is a development environment for writing the whole of a system with an FPGA in Elixir. Its aim is one language, Elixir, from the parts
+that must be described for the FPGA, such as the connection to a USB PHY (the part that sends and receives the signals), to the application.
 
-## High-level synthesis
+The aim is to develop these three in one Elixir program:
 
-FPGA circuits are usually written in a hardware description language such as Verilog or
-VHDL, register by register: which value goes into which register at which clock. This is
-called RTL (register transfer level). High-level synthesis generates that RTL from code in a
-software language: the author says what to compute, and the tool decides the clocks and the
-registers.
+- **Circuits in the FPGA:** both those that handle pins' signals and clocks and those that compute on data are written in Elixir.
+- **The CPU and the FPGA working together:** Elixir on the CPU calls a circuit as a function, and data and events pass between them. What
+  joins the two is developed along with them.
+- **Offloading to hardware:** of the work that runs on the CPU, only the parts to be made faster are given to the FPGA.
 
-In Elixir HLS that language is Elixir. A function defined with `defhls` stays an ordinary
-Elixir function that runs on the CPU, and also becomes an FPGA circuit. Each circuit is
-simulated against its Elixir function and used only if the results match, so the Elixir
-function is the circuit's specification. Why it is built this way: [vision](docs/vision.md).
+Why it is built this way: [vision](docs/vision.md). What works today is next.
 
 ## Status
 
-Elixir HLS 0.3.0 is an early release: it synthesizes integer functions, with state, tables, memories and fixed loops,
-and instances joining them with streams, levels and events, in the FPGA or on the CPU. In the FPGA, circuits can also
+Elixir HLS 0.4.0 is an early release: it makes circuits of integer functions, with lists, state, tables and fixed loops,
+and what joins them with streams and events, and runs them in the FPGA or on the CPU. On the KR260 the CPU and the circuits both use the board's memory, held by an `Agent`.
+Some integer calculations written in [Nx](docs/syntax_and_rules.md#nx) become circuits too (in development). In the FPGA, circuits can also
 be wired directly, on clocks of their own, to pins; on the CPU, an instance or a whole `GenServer` module can run as C
 generated from its Elixir; a placed instance, or the whole design without its CPU, can be written out as Verilog for
-another tool flow. Its first target is the Sipeed Tang Primer 25K with AtomVM, and its working example the FM radio
+another tool flow. It runs on the Sipeed Tang Primer 25K with AtomVM and on the AMD Kria KR260 with Nerves. A working example is the FM radio
 ([atomvm-fm-radio](https://github.com/elixir-hls/atomvm-fm-radio)), whose whole demodulator runs in the FPGA. Not there
 yet, among others: division, floats, recursion, and of Elixir's streams what needs the whole collection.
 What changed between releases: [CHANGELOG](CHANGELOG.md).
@@ -34,126 +32,104 @@ What changed between releases: [CHANGELOG](CHANGELOG.md).
 defmodule KernelDemo do
   use EHLS
 
-  defhls stream_kernel(x :: u32) :: u32 do
+  @spec stream_kernel(u32) :: s18
+  def stream_kernel(x) do
     a = signed(x &&& 0xFFFF, 16)
     b = signed(x >>> 16, 16)
     if a > b, do: a * 3 + b, else: a + b * 2
   end
+
+  # a value in, a value out: the CPU writes it, the circuit computes, the result is held
+  @spec kernel_hw(u32) :: s18
+  definstance kernel_hw(x) do
+    stream_kernel(x)
+  end
+
+  # a stream: data without an end, given and computed a part at a time
+  @spec accel(stream(u32)) :: stream(s18)
+  definstance accel(words) do
+    words |> map(&stream_kernel/1)
+  end
 end
 
-KernelDemo.stream_kernel(123)        # => 369 (computed on the CPU)
+KernelDemo.stream_kernel(0x0002_0001)       # 5, on the CPU
+KernelDemo.kernel_hw(0x0002_0001)           # 5, computed in the FPGA
+KernelDemo.accel([0x0002_0001])             # [5]: a list in, a list out
+KernelDemo.accel(<<1, 0, 2, 0>>)            # or a binary in, a binary out
 ```
 
 `stream_kernel` takes a 32-bit value, compares its low and high 16 bits as signed numbers and
 computes its result depending on which is larger. Given an integer, it computes on the CPU,
-as an Elixir function. How the same function runs as a circuit in the FPGA:
-[On a board](#on-a-board).
+as an Elixir function.
+
+A `definstance` places one circuit in the FPGA. One that takes a value, as `kernel_hw`, is called like a function from the CPU. One can also
+take a stream, values one after another, as `accel`. It runs from reset, and data can flow from devices through it without the CPU.
+
+What needs no board, and the steps on a board: [Getting started](docs/getting_started.md).
 
 A type such as `u32` (unsigned, 32 bits) is the circuit's bit width. A circuit spends wiring
-and logic on every bit, so narrower widths make it smaller and faster. On the CPU the values
-are cut to the same widths, so the CPU and the circuit compute the same results.
+and logic on every bit, so narrower widths make it smaller and faster. On the CPU the function
+computes with Elixir's integers. A value that does not fit its type, and so changes a result, is
+found in the simulation below.
 
 ```sh
 mix ehls.compile --out build lib/kernel_demo.ex
 ```
 
-`mix ehls.compile` turns each `defhls` function of the files into a SystemVerilog circuit and
+`mix ehls.compile` turns each such function of the files into a SystemVerilog circuit and
 then simulates every circuit against its function; it stops at a circuit that does not
 match.
 
+## High-level synthesis (HLS)
+
+FPGA circuits are usually written in a language such as Verilog, down to which value goes into which register at which clock. High-level synthesis
+makes such circuits from code in a software language. Elixir HLS makes the circuits that compute this way, from Elixir functions.
+
+The function still runs on the CPU as it is. Each circuit is compared with its function in simulation, so the Elixir function is the
+circuit's specification.
+
 ## Elixir and Elixir HLS
 
-### What can be written
+It is written as ordinary Elixir. Two things are added, mainly:
 
-What can be written with `defhls` (a function, which runs both on the CPU and as a circuit) and `definstance` (an
-instance: functions placed as circuits), beside Elixir. ✗: not in Elixir HLS. Details:
-[How Elixir HLS works](docs/concepts.md), `EHLS.defhls/2`, `EHLS.Pipeline`, `EHLS.Stream`.
+- **Integer types in the `@spec`.** `u8` is unsigned, 8 bits; `s16` is signed, 16 bits.
+- **`definstance`.** It places a function as a circuit in the FPGA. It is called as any function is.
 
-**Values and types** (`defhls`)
+This example gives the total of a list of prices.
 
-| | Elixir | Elixir HLS |
-|---|---|---|
-| Integers | `integer()` (of any size) | `u8`, `s16` and so on (`u` unsigned, `s` signed, the number the bits, 1 to 64); beyond the width they wrap |
-| Types | `@spec f(integer()) :: integer()` (may be left out) | `defhls f(x :: u8) :: u16` (always written) |
-| Tuples | `{integer(), integer()}` | `{u8, s16}`; of one type also `tuple(s16, 32)` |
-| Floats | `float()` | ✗ |
-| Atoms, strings, maps | `atom()`, `String.t()`, `map()` | ✗ |
-| Lists | `[integer()]` | ✗ (from the CPU an instance is called with a list) |
-| Tables of constants | `Enum.at(@t, i)` | The same (a table in the circuit) |
+```elixir
+defmodule Shop do
+  use EHLS
 
-**Defining a function** (`defhls`)
+  @spec total(list(u16)) :: u32
+  def total(prices), do: Enum.reduce(prices, 0, fn yen, sum -> sum + yen end)
 
-| | Elixir | Elixir HLS |
-|---|---|---|
-| Definition | `def f(x) do ... end` | `defhls f(x :: u8) :: u8 do ... end` (an Elixir function too) |
-| Operators | `+ - *`, `Bitwise`, `== <`, `and or not` | The same |
-| Division | `div`, `rem`, `/` | ✗ |
-| Choices | `if`, `case`, `cond`, clauses and guards | The same (the last clause matches everything) |
-| Calls | `g(x)` | Of `defhls` of the same module only (a circuit for each place of a call) |
-| for loops | `for k <- 0..15, reduce: acc do ... end` | The same (a constant range; one circuit used again) |
-| reduce | `Enum.reduce(0..15, acc, fn k, acc -> ... end)` | The same (a constant range; as many circuits side by side) |
-| Tuples in the state | `elem(t, i)`, `put_elem(t, i, v)` | The same (registers in the circuit; the FPGA's memory with `transform`'s `memory:`) |
-| Recursion | `def f(n), do: f(n - 1)` | ✗ |
-| Anonymous functions | `fn x -> x + 1 end` | ✗ |
-| Exceptions, messages, I/O | `raise`, `receive`, `IO.puts` | ✗ |
+  @spec total_hw(list(u16)) :: u32
+  definstance total_hw(prices), do: total(prices)
+end
 
-**Functions on streams**
+Shop.total([100, 200, 300])          # 600, computed on the CPU
+Shop.total_hw([100, 200, 300])       # 600, computed in the FPGA
+```
 
-| | Elixir | Elixir HLS |
-|---|---|---|
-| map | `Stream.map(&f/1)` | `EHLS.Stream.map(&f/1)` (the module may be left out: `map(&f/1)`) |
-| filter | `Stream.filter(&f/1)` | `EHLS.Stream.filter(&f/1)` |
-| transform | `Stream.transform(0, &f/2)` | `EHLS.Stream.transform(0, &f/2)` (`f` a `defhls` function) |
-| zip_with | `Stream.zip_with(a, b, &f/2)` | `EHLS.Stream.zip_with(a, b, &f/2)` |
-| chunk_every | `Stream.chunk_every(32, 4, :discard)` | `EHLS.Stream.chunk_every(32, 4, :discard)` (gives tuples of 32; Elixir gives lists, so the types differ) |
-| run | `Stream.run()` | `EHLS.Stream.run()` |
-| At an interval | `Stream.interval(1)` | `ticks(1000)` (times per second) |
-| More elements | `Stream.flat_map(fn x -> [x, x] end)` | ✗ |
-| The whole collection | `Enum.sort()`, `Enum.take(n)` | ✗ |
-| One stream after another | `Stream.concat(a, b)` | ✗ |
+Without an FPGA `total_hw` runs on the CPU too, so `mix test` checks it as it is.
 
-**Shared state and events** (`definstance`)
+| Can become a circuit | Cannot in 0.4.0 |
+|---|---|
+| adding, subtracting and multiplying integers, bit operations, comparisons | division, floats |
+| tuples, lists, tables of constants | strings, maps |
+| `if`, `case`, `cond`, pattern matching, loops of a fixed count | recursion, exceptions |
+| calculations on lists, such as `Enum.map` and `Enum.reduce` | `Enum.sort`, `Enum.filter` and others |
+| work on streams, such as `map`, `filter` and `transform` | making processes |
 
-| | Elixir | Elixir HLS |
-|---|---|---|
-| A shared state | `Agent` | `EHLS.Agent` (how it differs: `EHLS.Agent`) |
-| Events | `Phoenix.PubSub` | `EHLS.PubSub` (how it differs: `EHLS.PubSub`) |
-| Making processes | `spawn`, `Task` | ✗ |
-
-### What it adds to Elixir
-
-`definstance` places functions as circuits (or, without an FPGA, as processes on the CPU), and gives an application new
-things to call:
-
-- **Calling an instance** is calling a function: `my_inst(x)` gives the result of the function placed, `my_inst(list)`
-  (or a binary) a list of results; the calling process waits in a `receive`, the others go on. With messages instead:
-  `my_inst(:send, :x, data)`, `my_inst(:request, :out, n)`; one element, without DMA, `my_inst(:send, :x, 5)`. Its
-  state read: `my_inst(:state, n)`.
-- **Using a value the CPU sets:** the CPU sets an instance of values (`definstance gain_hw(g :: u9)`, `gain_hw(12)`),
-  and the circuit's functions take it as an argument (`map(&volume(&1, gain_hw(:value)))`). Its changes can be a stream
-  too, an element each time it changes (`changes(gain_hw(:value))`).
-- **Where it runs:** in the FPGA where there is one, else on the CPU, with the same calls; `on: :cpu | :fpga` says
-  otherwise, also for one function of an instance.
-- **Pins and devices in the circuit:** buttons' and sensors' pins, sound, USB, joined with the circuit's functions
-  without the CPU. `changes(:button0, :rising) |> transform(0, &count/2) |> pin_out(:led0)` is a circuit counting the
-  presses and putting the count's lowest bit on the LED (on and off at each press). Sound and USB are blocks of
-  packages placed in a pipe (`x |> i2s_out()`, `usb_bulk_in()`). From the CPU, `EHLS.GPIO.read(:pin)` and
-  `EHLS.GPIO.write(:pin, v)` read and write pins.
-- **Testing:** the `defhls` functions are Elixir functions, and in `mix test` the instances run on the CPU; `mix
-  ehls.compile` and `mix ehls.sim` check each circuit against its function.
-- **An instance as a GenServer:** wrapped in `EHLS.Server`, an instance is handled as a GenServer (in a supervision
-  tree, started with the application, its callers waiting their turn). How it differs from `GenServer`: `EHLS.Server`.
-- **Elixir as C on the CPU:** `use EHLS, on: :nif` on a module of ordinary Elixir (a `GenServer` and what it calls)
-  runs it as C written from its Elixir, which stays the definition and runs as such in `mix test`; an instance placed
-  on the CPU takes `on: :nif` too. `EHLS.NIF.Module`.
-- **Verilog for another tool flow:** `mix ehls.verilog --instance NAME` writes one placed instance as a self-contained
-  Verilog module, `mix ehls.verilog --soc` the whole design as the board's SoC without its CPU, for a testbench.
+What circuit each way of writing becomes is in [Elixir code and hardware](docs/elixir_to_hardware.md). All that can be written, with its rules, is in
+[Syntax and rules](docs/syntax_and_rules.md).
 
 ## FPGA wiring
 
-Connect GPIO or virtual panel endpoints directly with `input` and `output`. A clocked `transform` updates state on each edge, and streams transfer elements using `valid/ready`. Convert between values, clocked signals, FPGA events, and streams with `to_value`, `to_clocked`, `to_event`, and `to_stream`. Use `cdc` to cross clock domains.
+Connect pins, such as GPIO, and other circuits directly in the FPGA with `input` and `output`. A clocked `transform` updates state on each edge, and streams transfer elements using `valid/ready`. Convert between values, clocked signals, FPGA events, and streams with `to_value`, `to_clocked`, `to_event`, and `to_stream`. Use `cdc` to cross clock domains.
 
-[Compare connections](docs/concepts.md#fpga-connections) · [Stream-to-GPIO example](docs/concepts.md#stream-acceptance) · [External clock wiring and constraints](docs/concepts.md#cdc-board) · [SPI example](https://github.com/elixir-hls/elixir-hls/blob/main/examples/clocked_spi.ex)
+[Compare connections](docs/describing_hardware.md#fpga-connections) · [Stream-to-GPIO example](docs/describing_hardware.md#stream-acceptance) · [External clocks and timing constraints](docs/circuit_examples.md#cdc-board) · [SPI example](https://github.com/elixir-hls/elixir-hls/blob/main/examples/clocked_spi.ex)
 
 ## Requirements
 
@@ -165,60 +141,22 @@ Connect GPIO or virtual panel endpoints directly with `input` and `output`. A cl
 - Icarus Verilog (iverilog, tested 12.0), for the circuit simulations: `sudo apt install iverilog`
   on Ubuntu / Debian, `brew install icarus-verilog` on macOS
 
-## An example program
-
-A `defhls` function runs in the FPGA where a `definstance` places it. The simplest instance takes a value and gives a
-value, called like a function from the CPU; an instance can also take a stream, values one after another, and run on
-its own, with the data flowing from devices through the kernels without the CPU.
-
-```elixir
-defmodule InstanceDemo do
-  use EHLS
-
-  defhls stream_kernel(x :: u32) :: u32 do
-    a = signed(x &&& 0xFFFF, 16)
-    b = signed(x >>> 16, 16)
-    if a > b, do: a * 3 + b, else: a + b * 2
-  end
-
-  # a value in, a value out: the CPU writes it, the circuit computes, the result is held
-  definstance kernel_hw(x :: u32) do
-    stream_kernel(x)
-  end
-
-  # a stream: the CPU's values through the kernel one after another, and back
-  definstance accel(words) do
-    words |> map(&stream_kernel/1)
-  end
-
-  # ticks gives a count 1,000 times a second, through the kernel, to the CPU
-  definstance demo do
-    ticks(1000) |> map(&stream_kernel/1)
-  end
-end
-
-InstanceDemo.stream_kernel(0x0002_0001)       # 5, on the CPU
-InstanceDemo.kernel_hw(0x0002_0001)           # 5, computed in the FPGA
-InstanceDemo.accel([0x0002_0001])            # [5]: a stream, a list in, a list out
-InstanceDemo.accel(<<1, 0, 2, 0>>)            # or a binary in, a binary out
-InstanceDemo.demo(:out, 4)                    # takes 4 values
-```
-
-What comes next (what needs no board, the steps on a board): [Getting started](docs/getting_started.md).
-
 ## Documents
 
+- [Elixir code and hardware](docs/elixir_to_hardware.md): read this first. What is written in Elixir and what circuit it becomes
 - [Getting started](docs/getting_started.md): from a function to the circuit on the board
-- The reference, in the modules' documentation on HexDocs: `EHLS.defhls/2` (the types and expressions, state, memories,
-  levels, loops, stream functions), `EHLS.Pipeline` (instances, levels, events and streams, calling from the CPU),
-  `EHLS.Stream` (the functions an instance joins, as `Stream`'s), `EHLS.Agent` (one state for several lines), `EHLS.PubSub` (topics: events), `EHLS.GPIO` (pins), `EHLS.Server` (an instance as a GenServer), `EHLS.NIF.Module` (a module as C on the CPU),
-  `EHLS.Blocks` (block packages: their circuits, pins and memories), `EHLS.Backend` (choosing the backends, the files a
+- The reference, in the modules' documentation on HexDocs: `EHLS` (what a function can hold, stream functions), `EHLS.Pipeline` (instances, levels, events and streams, calling from the CPU),
+  `EHLS.Stream` (the functions an instance joins, as `Stream`'s), `EHLS.Memory` (the board's memory, which circuits read and write), `EHLS.Agent` (one state for several functions in a circuit), `EHLS.PubSub` (topics: events), `EHLS.GPIO` (pins), `EHLS.Server` (an instance as a GenServer), `EHLS.NIF.Module` (a module as C on the CPU),
+  `EHLS.Blocks` (block packages: their circuits, pins and memories), `EHLS.Wiring` (circuits that run at each clock, and the wiring of pins), `EHLS.Nx` (calculations in Nx, in development), `EHLS.Backend` (choosing the backends, the files a
   target gets), the Mix tasks (`mix ehls.compile`, `mix ehls.verilog`, `mix ehls.build`, ...)
-- [How Elixir HLS works](docs/concepts.md): `defhls` and `definstance`, values, what can become hardware (FPGA wiring,
-  clock domains, a package's circuits and pins), streams (joins, forks, instances in instances), talking to the CPU,
-  events, the FPGA or the CPU (Elixir or C), what happens until a read
+- [Syntax and rules](docs/syntax_and_rules.md): all that can be written, lists, memory, Nx, streams, events, easy mistakes
+- [Running on the CPU and as NIFs](docs/running_on_the_cpu.md): choosing NIFs, how fast they are, what to watch for
+- [Elixir that describes hardware](docs/describing_hardware.md): pins, clocks, kinds of signals
+- [Often found in circuits](docs/circuit_examples.md): short examples of edge detection, waveforms, ROM, RAM, clock domains and more
+- [Making block packages](docs/block_packages.md): making your own circuit a part that is used by name
 - [Glossary](docs/glossary.md)
-- This repository's tests: `mix test` (the MLIR and descriptions written, CPU semantics), `EHLS_TEST_CIRCT=1 mix test` (also every case through CIRCT and iverilog; minutes)
+- This repository's tests: `mix test` (the MLIR and descriptions written, CPU semantics), `EHLS_TEST_CIRCT=1 mix test` (also every case through CIRCT and iverilog; minutes).
+  Before a merge, `test/check.sh` runs all of the checks on your computer: these, `ehls_atomvm`'s and the simulations in Migen. GitHub runs none by itself
 - [Vision](docs/vision.md): why, the layers, what is planned
 - [Design](docs/design.md): how a function becomes a circuit, inside
 - [CHANGELOG](CHANGELOG.md): what each release added

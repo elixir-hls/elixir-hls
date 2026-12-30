@@ -1,125 +1,260 @@
 defmodule EHLS.Memory do
   @moduledoc """
-  A memory of a block package seen from the CPU (an endpoint `{:memory, mode, type, depth}`,
-  `c:EHLS.Blocks.endpoints/1`), as the tuple a `defmem` function takes.
+  A memory that circuits and the CPU read and write. It is an `Agent`'s, as anything in Elixir is that processes share and change:
 
-  `of/2` gives a handle to it: nothing is read then. A `defmem` function reads an element with
-  `elem/2` and writes one with `put_elem/3`, on the handle as on a tuple (`EHLS.defmem/2`): with a
-  tuple, the function is the plain Elixir one (for tests); with a handle, each `elem` reads the element
-  from the memory and each `put_elem` writes it (the 32-bit word holding it). The handle stands for the
-  memory as the CPU holds it: the package's registers hand the words over between the CPU and the
-  circuit, and while a function runs on them the CPU has them, so the handle behaves as the tuple.
+  ```elixir
+  @type range :: {u32, u32}
+
+  @spec add(memory, stream(range), stream(range), stream(range)) :: :ok
+  definstance add(mem, xs, ys, to) do
+    sums = zip_with(read(mem, xs), read(mem, ys), &sum/2)
+    write(mem, to, sums)
+  end
+
+  {:ok, _} = Agent.start_link(fn -> EHLS.Memory.new(:s16, 1000) end, name: Vectors)
+
+  Agent.update(Vectors, fn mem ->
+    EHLS.Memory.write(mem, [{0, 3}, {10, 3}], [[1, 2, 3], [4, 5, 6]])
+    add(mem, [{0, 3}], [{10, 3}], [{20, 3}])
+    mem
+  end)
+
+  Agent.get(Vectors, &EHLS.Memory.read(&1, [{20, 3}]))    #=> [[5, 7, 9]]
+  ```
+
+  `mem` is a reference, as an ETS table or `:atomics`: `write/3`, and an instance that writes, change what is there and give `:ok`. What is calculated
+  stays in functions (`sum`), what changes the memory is in the agent's. Each function given to the agent has the memory to itself until it is through.
+
+  Such a reference is made in the process that has it, an agent or a `GenServer`, and used there. Elsewhere it raises.
+  Several memories one function needs are one agent's, in a map. The rest is as with any `Agent`: a function that takes longer than
+  5 seconds needs its `timeout`, `Agent.update(Vectors, fun, :infinity)`; an error in it ends the agent, and a supervisor starts it anew with a memory of zeros.
+
+  Where the memory is, how it is made says: `new/2` in the board's memory (the DDR), `of/2` in the FPGA, a block package's, for its circuit and the CPU.
+  `load/3` is data in the board's memory that nobody writes, the weights of a model: a value like any other, needing no agent, for every process at any time.
   """
   @compile {:no_warn_undefined, :hw_kernels}
   import Bitwise
 
-  defstruct [:package, :name, :index, :width, :signed, :depth, :writable, :version, :owner]
+  # (package...: a block package's. place...: one of new/2, `id` its own, or, without, of load/3)
+  defstruct [:package, :name, :index, :width, :signed, :depth, :writable, :owner, :place, :layout, :bytes, :id]
 
   @type t :: %__MODULE__{}
 
-  @doc "A handle to the memory `name` of `package` (a module of `EHLS.Blocks`); reads nothing."
+  @doc """
+  The memory `name` of `package` (a module of `EHLS.Blocks`, an endpoint `{:memory, mode, type, depth}`), which its circuit and the CPU share. The
+  package's registers hand the words over between the two: while a function here uses them, the CPU has them.
+  """
   def of(package, name) when is_atom(package) and is_atom(name) do
+    held!("EHLS.Memory.of")
     {index, width, signed, depth, writable} = :hw_kernels.memory(String.to_atom(package.gateware()), name)
-    m = %__MODULE__{package: package, name: name, index: index, width: width, signed: signed, depth: depth, writable: writable}
-    newest(m)
+    %__MODULE__{package: package, name: name, index: index, width: width, signed: signed, depth: depth, writable: writable, owner: self()}
   end
 
-  # The handle is a version of the memory, as a tuple is: put_elem gives a new one, and the process remembers the
-  # newest of each memory. A handle older than it (one put_elem was given, one of an earlier of/2) is refused, as
-  # the versions' rule refuses it in the code: the memory no longer holds what that version held. A handle is the
-  # process's that made it: a tuple is a value of one process, the memory one place.
-  defp newest(m) do
-    version = make_ref()
-    Process.put({__MODULE__, m.index}, version)
-    %{m | version: version, owner: self()}
-  end
-
-  defp current!(m) do
-    unless m.owner == self(),
-      do: raise(ArgumentError, "the handle of the memory #{m.name} of #{inspect(m.package)} is another process's: " <>
-                               "EHLS.Memory.of in the process that uses it")
-
-    unless Process.get({__MODULE__, m.index}) == m.version,
-      do: raise(ArgumentError, "an older version of the memory #{m.name} of #{inspect(m.package)}: a newer one was " <>
-                               "made from it (put_elem, or EHLS.Memory.of again); use the newer one")
+  @doc """
+  A memory of `count` elements, all 0, for circuits and the CPU. `type`: an element's, `:s16` or a tuple of types, as for `EHLS.pack/2`. It is what `read/2` and
+  `write/3` outside an instance go by; in an instance an element is what the `@spec` of the function next to `read` or `write` says.
+  """
+  def new(type, count) when is_integer(count) and count > 0 do
+    held!("EHLS.Memory.new")
+    layout = EHLS.Packing.bits!(type)
+    bytes = count * EHLS.MemoryPlace.__size__(layout)
+    __at__(EHLS.MemoryPlace.__make__(bytes), layout, bytes)
   end
 
   @doc false
-  # at the start of a defmem function: each handle the newest version of its memory, no memory given twice
-  def enter!(memories) do
-    handles = for %__MODULE__{index: i} = m <- memories, do: (current!(m); i)
+  # one to write at a place there is: {a module with storage_give/2, storage_get/3 and storage_set/3, what it knows it by} (a runtime's package)
+  def __at__(place, layout, bytes) do
+    held!("EHLS.Memory")
+    %__MODULE__{place: place, layout: layout, bytes: bytes, writable: true, id: make_ref(), owner: self()}
+  end
 
-    if length(handles) != length(Enum.uniq(handles)),
-      do: raise(ArgumentError, "a defmem function takes one memory as two of its arguments: give each memory once")
+  @doc """
+  Data for circuits and the CPU, a binary as `EHLS.pack/2` makes it, `type` an element's: a memory that is only read, by any process.
+
+  It is to be removed after 0.4.0, when an ordinary value given as an argument will do.
+
+  What is too large to be a binary too comes in pieces, one after the other, from any enumerable, `bytes:` of them in all:
+
+  ```elixir
+  weights = File.stream!("model.bin", 2_097_152)
+  model = EHLS.Memory.load(weights, Tuple.duplicate(:s8, 16), bytes: File.stat!("model.bin").size)
+  ```
+
+  A piece may end within an element. A circuit whose elements are of another type than the data's raises.
+  """
+  def load(data, type, opts \\ []) do
+    layout = EHLS.Packing.bits!(type)
+    {place, bytes} = EHLS.MemoryPlace.__load__(data, layout, Keyword.validate!(opts, [:bytes])[:bytes])
+    %__MODULE__{place: place, layout: layout, bytes: bytes, writable: false}
+  end
+
+  # Only an agent (or a GenServer) makes one, and only it uses it: whoever wants something of the memory asks it, as with an ETS table that is private.
+  # (its process says by what it was started; a Task's says who called it, too)
+  defp held!(what) do
+    unless :erlang.get(:"$ehls_holds_memories") == true or (:erlang.get(:"$initial_call") != :undefined and :erlang.get(:"$callers") == :undefined),
+      do: raise(ArgumentError, "#{what}: a memory is an agent's: {:ok, agent} = Agent.start_link(fn -> #{what}(...) end), and Agent.update(agent, fn mem -> ... end) uses it")
+  end
+
+  @doc """
+  What is in the memory now: for each range `{at, count}` the list of the `count` elements from number `at`.
+
+      iex> mem = EHLS.Memory.load(<<0, 1, 4, 9, 16>>, :u8)
+      iex> EHLS.Memory.read(mem, [{1, 2}, {4, 1}])
+      [[1, 4], [16]]
+
+  In an instance, `read(mem, ranges)`, the ranges are a stream of two `u32`, the circuit reads the memory itself, and a function of a list takes what
+  it gives (`docs/syntax_and_rules.md`, "Memory").
+
+  `type`: elements of another type than the memory was made for, as for `EHLS.pack/2`. In an instance the `@spec` of the next function says it.
+  """
+  def read(mem, ranges, type \\ nil)
+
+  def read(%__MODULE__{place: nil} = m, ranges, nil) do
+    current!(m)
+    Enum.map(ranges, &words(m, &1))
+  end
+
+  def read(%__MODULE__{place: place} = m, ranges, type) when place != nil do
+    current!(m)
+    layout = type && EHLS.Packing.bits!(type)
+    if m.id == nil and layout not in [nil, m.layout], do: raise(ArgumentError, "read(mem, ranges, type): the data's elements are #{inspect(EHLS.Packing.type(m.layout))}, not #{inspect(type)}")
+    Enum.map(ranges, &EHLS.MemoryPlace.__get__(place, m.bytes, &1, layout || m.layout))
+  end
+
+  @doc """
+  Puts each list in the place of its range `{at, count}`, and gives `:ok`. A list as long as its range: another one raises.
+
+      iex> {:ok, agent} = Agent.start_link(fn -> EHLS.Memory.new(:s16, 100) end)
+      iex> Agent.get(agent, &EHLS.Memory.write(&1, [{0, 3}, {7, 1}], [[1, 2, 3], [-4]]))
+      :ok
+      iex> Agent.get(agent, &EHLS.Memory.read(&1, [{1, 2}, {7, 1}]))
+      [[2, 3], [-4]]
+
+  In an instance, `write(mem, ranges, lists)`, the circuit writes the memory itself.
+  `type` as for `read/3`.
+  """
+  def write(mem, ranges, lists, type \\ nil)
+
+  def write(%__MODULE__{} = m, ranges, lists, type) when m.place != nil or type == nil do
+    current!(m)
+    written!(m)
+    layout = type && EHLS.Packing.bits!(type)
+    {ranges, lists} = {Enum.to_list(ranges), Enum.to_list(lists)}
+    if length(ranges) != length(lists), do: raise(ArgumentError, "write(mem, ranges, lists): #{length(ranges)} ranges for #{length(lists)} lists")
+    put = if m.place, do: &EHLS.MemoryPlace.__put__(m.place, m.bytes, &1, &2, layout || m.layout), else: &put_words(m, &1, &2)
+    # (AtomVM has no Enum.zip/2)
+    ranges |> :lists.zip(lists) |> Enum.each(fn {range, list} -> put.(range, list) end)
+  end
+
+  @doc false
+  # an instance's memories under the names its circuit has them by, [{memory, names, written?}], while `fun` runs
+  def __with__(memories, fun) do
+    for {%{place: nil} = m, _, _} <- memories,
+        do: raise(ArgumentError, "the memory #{m.name} of #{inspect(m.package)} is that package's circuit's, and an instance takes one of EHLS.Memory.new(type, count)")
+
+    memories =
+      for {m, names, written?} <- memories do
+        if written?, do: written!(m)
+        {m, EHLS.MemoryPlace.__places__(names, m.place, data(m)), written?}
+      end
+
+    run = fn ->
+      for {m, places, _} <- memories, do: EHLS.MemoryPlace.__attach__(places, m.place, m.bytes, data(m))
+      fun.()
+    end
+
+    # (another process may call the same circuit with a memory of its own)
+    memories |> Enum.flat_map(&Kernel.elem(&1, 1)) |> alone(run)
+  end
+
+  # `run` while no other process has these places
+  defp alone(places, run),
+    do: places |> Enum.uniq() |> Enum.sort() |> Enum.reduce(run, fn place, run -> fn -> :global.trans({{__MODULE__, place}, self()}, run, [node()]) end end) |> then(& &1.())
+
+  @doc false
+  # an instance that stopped has its memories no more: one nobody else has is given back. (Those it calls may be at work for another process)
+  def __let_go__(names), do: names |> EHLS.MemoryPlace.__places__() |> then(fn places -> alone(places, fn -> EHLS.MemoryPlace.__let_go__(places) end) end)
+
+  # the layout of data, its one type; nil of a memory circuits write
+  defp data(m), do: if(m.id == nil, do: m.layout)
+
+  defp written!(%{writable: true}), do: :ok
+  defp written!(%{place: nil} = m), do: raise(ArgumentError, "the memory #{m.name} of #{inspect(m.package)} is one the CPU reads (:r)")
+  defp written!(_), do: raise(ArgumentError, "a memory of EHLS.Memory.load is only read: EHLS.Memory.new(type, count) makes one to write")
+
+  @doc false
+  # under these names from now on (EHLS.SimCalls)
+  def __attach__(m, names), do: names |> EHLS.MemoryPlace.__places__(m.place, data(m)) |> EHLS.MemoryPlace.__attach__(m.place, m.bytes, data(m))
+
+  # (data)
+  defp current!(%{place: place, id: nil}) when place != nil, do: :ok
+
+  defp current!(m) do
+    unless m.owner == self(),
+      do: raise(ArgumentError, "a memory is used in the agent that made it, Agent.update(agent, fn mem -> ... end) or Agent.get, and another process uses this one")
+
+    if :erlang.get({__MODULE__, m.id}) == :lost,
+      do: raise(ArgumentError, "a call that writes this memory ended in an error, and its circuit may still be writing: let the error end the agent, which begins anew with a new memory")
+  end
+
+  @doc false
+  # not to be used any more: in the process that has it
+  def __lost__(m), do: :erlang.put({__MODULE__, m.id}, :lost)
+
+  @doc false
+  # the memories an instance is given: this process's, none twice (data may be)
+  def enter!(memories) do
+    Enum.each(memories, &current!/1)
+    ids = for %{id: id} when id != nil <- memories, do: id
+    if ids != Enum.uniq(ids), do: raise(ArgumentError, "an instance takes one memory as two of its arguments: give each memory once")
+  end
+
+  # ---- a package's: words of 32 bits over the bus, the elements in them little-endian
+
+  defp words(_, {_, 0}), do: []
+
+  defp words(m, range) do
+    inside!(m, range, "read(mem, ranges)")
+    {first, skip, bytes} = span(m, range)
+    <<_::binary-size(^skip), bin::binary-size(^bytes), _::binary>> = runtime().memory_read(m.index, first, padded(skip + bytes))
+    size = m.width
+    if m.signed, do: for(<<v::little-signed-size(^size) <- bin>>, do: v), else: for(<<v::little-size(^size) <- bin>>, do: v)
+  end
+
+  defp put_words(m, {at, count} = range, list) do
+    if length(list) != count, do: raise(ArgumentError, "write(mem, ranges, lists): a list of #{length(list)} for the range {#{at}, #{count}}")
+    {lo, hi} = if m.signed, do: {-(1 <<< (m.width - 1)), (1 <<< (m.width - 1)) - 1}, else: {0, (1 <<< m.width) - 1}
+
+    for v <- list, not (is_integer(v) and v >= lo and v <= hi),
+        do: raise(ArgumentError, "the memory #{m.name} holds #{if m.signed, do: "s", else: "u"}#{m.width}: cannot put #{inspect(v)}")
+
+    if count > 0 do
+      inside!(m, range, "write(mem, ranges, lists)")
+      {first, skip, bytes} = span(m, range)
+      size = m.width
+      all = padded(skip + bytes)
+      rest = all - skip - bytes
+      # (a word is written whole: what stands beside the elements in the first and the last is read before)
+      before = if skip > 0, do: binary_part(runtime().memory_read(m.index, first, 4), 0, skip), else: ""
+      later = if rest > 0, do: binary_part(runtime().memory_read(m.index, first + all - 4, 4), 4 - rest, rest), else: ""
+      runtime().memory_write(m.index, first, <<before::binary, for(v <- list, into: "", do: <<v::little-size(size)>>)::binary, later::binary>>)
+    end
 
     :ok
   end
 
-  @doc false
-  # the enumerable of Enum.reduce in a defmem function: data (a list, a range, a map, a MapSet); an Enumerable of
-  # code (a function, another struct) would be given the accumulator, a memory
-  def data!(enum) when is_list(enum) or is_struct(enum, Range) or is_struct(enum, MapSet), do: enum
-  def data!(enum) when is_map(enum) and not is_struct(enum), do: enum
-
-  def data!(enum),
-    do: raise(ArgumentError, "Enum.reduce in a defmem goes over a list, a range, a map or a MapSet, got #{inspect(enum)}")
-
-  @doc false
-  # elem/2 in a defmem function
-  def elem(tuple, i) when is_tuple(tuple), do: Kernel.elem(tuple, i)
-
-  def elem(%__MODULE__{} = m, i) do
-    current!(m)
-    index!(m, i)
-    {word, shift} = place(m, i)
-    lane(read_word(m, word) >>> shift, m)
+  defp inside!(m, {at, count}, what) do
+    unless is_integer(at) and is_integer(count) and at >= 0 and count >= 0 and at + count <= m.depth,
+      do: raise(ArgumentError, "#{what}: {#{inspect(at)}, #{inspect(count)}} is beyond the #{m.depth} elements of the memory #{m.name} of #{inspect(m.package)}")
   end
 
-  @doc false
-  # put_elem/3 in a defmem function: the handle back, the memory written
-  def put_elem(tuple, i, v) when is_tuple(tuple), do: Kernel.put_elem(tuple, i, v)
-
-  def put_elem(%__MODULE__{} = m, i, v) do
-    current!(m)
-    index!(m, i)
-
-    unless m.writable,
-      do: raise(ArgumentError, "the memory #{m.name} of #{inspect(m.package)} is one the CPU reads (:r): put_elem cannot write it")
-
-    {lo, hi} = if m.signed, do: {-(1 <<< (m.width - 1)), (1 <<< (m.width - 1)) - 1}, else: {0, (1 <<< m.width) - 1}
-
-    unless is_integer(v) and v >= lo and v <= hi,
-      do: raise(ArgumentError, "the memory #{m.name} holds #{if m.signed, do: "s", else: "u"}#{m.width}: cannot put #{inspect(v)}")
-
-    {word, shift} = place(m, i)
-    mask = ((1 <<< m.width) - 1) <<< shift
-    bits = (v &&& ((1 <<< m.width) - 1)) <<< shift
-    old = if m.width == 32, do: 0, else: read_word(m, word)
-    new = Bitwise.bor(Bitwise.band(old, Bitwise.bnot(mask)), bits) &&& 0xFFFFFFFF
-    runtime().memory_write(m.index, word * 4, <<new::little-32>>)
-    newest(m)
+  # {the first word's place in bytes, the bytes before the elements in it, the elements' bytes}
+  defp span(m, {at, count}) do
+    from = div(at * m.width, 8)
+    {from - rem(from, 4), rem(from, 4), div(count * m.width, 8)}
   end
 
-  defp index!(m, i) do
-    unless is_integer(i) and i >= 0 and i < m.depth,
-      do: raise(ArgumentError, "the memory #{m.name} of #{inspect(m.package)} has #{m.depth} elements: no element #{inspect(i)}")
-  end
-
-  # the word holding element i and the element's bits in it (little-endian)
-  defp place(m, i) do
-    per = div(32, m.width)
-    {div(i, per), rem(i, per) * m.width}
-  end
-
-  defp read_word(m, word) do
-    <<w::little-32>> = runtime().memory_read(m.index, word * 4, 4)
-    w
-  end
-
-  defp lane(bits, m) do
-    v = bits &&& ((1 <<< m.width) - 1)
-    if m.signed and v >= 1 <<< (m.width - 1), do: v - (1 <<< m.width), else: v
-  end
+  defp padded(bytes), do: div(bytes + 3, 4) * 4
 
   defp runtime, do: :hw_kernels.runtime()
 end

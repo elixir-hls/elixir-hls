@@ -45,12 +45,18 @@ defmodule EHLS.GPIOTest do
     assert Enum.find(pins, &(&1.name == :sda)).active_low
   end
 
+  test "the I/O standard: a pin's own, else LVCMOS33 (#268)" do
+    %{pins: pins} = EHLS.GPIO.options(out: [a: {"x:0", io_standard: "LVCMOS18"}, b: "x:1"])
+    assert Enum.map(pins, & &1.io_standard) == ["LVCMOS18", "LVCMOS33"]
+  end
+
   test "options that cannot be built raise" do
     for {opts, msg} <- [
           {[nope: []], ~r/unknown option/},
           {[out: [a: {"j5:1", pull: :up}]], ~r/an output takes no pull/},
           {[in: [a: {"j5:1", pull: :sideways}]], ~r/pull/},
           {[in: [a: {"j5:1", speed: 1}]], ~r/unknown option/},
+          {[in: [a: {"j5:1", io_standard: :lvcmos18}]], ~r/io_standard: is a string/},
           {[in: [a: "j5:1"], out: [a: "j5:2"]], ~r/same name twice/},
           {[in: [a: "j5:1"], out: [b: "j5:1"]], ~r/same pin twice/},
           {[in: for(i <- 0..32, do: {:"p#{i}", "x:#{i}"})], ~r/at most 32/},
@@ -62,13 +68,15 @@ defmodule EHLS.GPIOTest do
 
   test "board names come from the target's description" do
     file = Path.join(System.tmp_dir!(), "ehls_board_gpio_test.json")
-    File.write!(file, ~s({"led0": {"dir": "out", "pin": "J1:17"}, "b": {"dir": "in", "pin": "J1:37", "pull": "down"}}))
+    File.write!(file, ~s({"led0": {"dir": "out", "pin": "J1:17"}, "b": {"dir": "in", "pin": "J1:37", "pull": "down",
+                      "io_standard": "LVCMOS18"}}))
     System.put_env("EHLS_BOARD_GPIO", file)
 
     try do
       %{pins: [a, b]} = EHLS.GPIO.options(board: [:led0, :b])
       assert {a.name, a.dir, a.pin, a.board} == {:led0, :out, "J1:17", true}
       assert {b.dir, b.pull} == {:in, :down}
+      assert {a.io_standard, b.io_standard} == {"LVCMOS33", "LVCMOS18"}
       assert_raise ArgumentError, ~r/no part :x/, fn -> EHLS.GPIO.options(board: [:x]) end
     after
       System.delete_env("EHLS_BOARD_GPIO")
@@ -145,8 +153,9 @@ defmodule EHLS.GPIOTest do
         Code.compile_string("""
         defmodule PipeCase#{System.unique_integer([:positive])} do
           use EHLS, blocks: [{EHLS.GPIO, in: [b: "x:1"], out: [l: "x:2"]}]
-          defhls count(_p :: u1, n :: u16) :: {u16, u16} do
-            {n + 1, n + 1}
+          @spec count(u1, u16) :: {[u16], u16}
+          def count(_p, n) do
+            {[n + 1], n + 1}
           end
           definstance p do
             #{stage}
@@ -171,10 +180,12 @@ defmodule EHLS.GPIOTest do
           Code.compile_string("""
           defmodule CutPin#{System.unique_integer([:positive])} do
             use EHLS, blocks: [{EHLS.GPIO, in: [b: "x:1"], out: [l: "x:2"]}]
-            defhls count(_p :: u1, n :: u16) :: {u16, u16} do
-              {n + 1, n + 1}
+            @spec count(u1, u16) :: {[u16], u16}
+            def count(_p, n) do
+              {[n + 1], n + 1}
             end
-            defhls big(x :: u16) :: u16 do
+            @spec big(u16) :: u16
+            def big(x) do
               x * 3
             end
             definstance p#{opts} do

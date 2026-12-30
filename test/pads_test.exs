@@ -72,12 +72,14 @@ defmodule EHLS.PadsTest do
       use EHLS, blocks: [#{pkg}]
 
       # {dir, byte on the bus} -> {{byte, stp}, the byte taken}
-      defhls echo({dir, d} :: {u1, u8}, r :: u8) :: {{u8, u1}, u8} do
-        if dir == 1, do: {{r + 1, 0}, d}, else: {{r + 1, 1}, r}
+      @spec echo({u1, u8}, u8) :: {[{u8, u1}], u8}
+      def echo({dir, d}, r) do
+        if dir == 1, do: {[{r + 1, 0}], d}, else: {[{r + 1, 1}], r}
       end
 
       # the bus's enable: driven while dir is 0
-      defhls let_go(dir :: u1) :: u1 do
+      @spec let_go(u1) :: u1
+      def let_go(dir) do
         if dir == 1, do: 0, else: 1
       end
 
@@ -325,5 +327,30 @@ defmodule EHLS.PadsTest do
     {log, status} = System.cmd("python3", [script, out, gw], stderr_to_stdout: true)
     assert status == 0, log
     assert log =~ "sim_pads: passed"
+  end
+
+  @tag :circt
+  test "a board whose build takes no SDC: mix ehls.compile warns of timing:, the Tang does not (elixir-hls-dev#436)", %{dir: dir} do
+    {pkg, _} = package(dir)
+    device = System.get_env("EHLS_DEVICE")
+    on_exit(fn -> if device, do: System.put_env("EHLS_DEVICE", device), else: System.delete_env("EHLS_DEVICE") end)
+
+    warnings = fn device ->
+      System.put_env("EHLS_DEVICE", device)
+      args = ["--out", Path.join(dir, "o"), "--vectors", "10", Path.join(dir, "pkg.ex"), Path.join(dir, "circuits.ex")]
+      log = ExUnit.CaptureIO.capture_io(:stderr, fn -> ExUnit.CaptureIO.capture_io(fn -> Mix.Tasks.Ehls.Compile.run(args) end) end)
+      for line <- String.split(log, "\n"), line =~ "Vivado", do: line
+    end
+
+    lines = warnings.("ultrascale")
+    assert length(lines) == 3
+    for pin <- ~w(dir data stp), do: assert(Enum.any?(lines, &(&1 =~ "#{pkg}: timing: of the pin :#{pin} has no effect on this board: it is not given to Vivado")))
+    assert warnings.("gowin_gw5a") == []
+  end
+
+  test "a Verilog module's sdc: is named with its package" do
+    module = fn sdc -> %{"module" => "Elixir.My.Phy", "gateware" => "phy", "endpoints" => [%{"name" => "led"}], "verilog" => [%{"name" => "pll", "module" => "my_pll", "sdc" => sdc}]} end
+    assert ["My.Phy: sdc: of the Verilog module :pll (my_pll) has no effect on this board" <> _] = Mix.Tasks.Ehls.Compile.no_sdc([module.(["create_clock"])])
+    assert Mix.Tasks.Ehls.Compile.no_sdc([module.([])]) == []
   end
 end

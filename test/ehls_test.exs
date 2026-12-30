@@ -47,8 +47,8 @@ defmodule EHLSTest do
   setup_all do
     File.rm_rf!(@tmp)
     System.put_env("EHLS_OUT_DIR", Path.join(@tmp, "hw"))
-    Code.require_file("cases/defhls_cases.ex", __DIR__)
-    Code.require_file("cases/defhls_mem_cases.ex", __DIR__)
+    Code.require_file("cases/def_cases.ex", __DIR__)
+    Code.require_file("cases/def_mem_cases.ex", __DIR__)
     System.delete_env("EHLS_OUT_DIR")
     :ok
   end
@@ -72,15 +72,20 @@ defmodule EHLSTest do
         Code.compile_string("""
         defmodule #{mod} do
           use EHLS
-          defhls g(x :: u32) :: u32 do
+          import EHLS.Stream
+          @spec g(u32) :: u32
+          def g(x) do
             x + 1
           end
-          defhls h(x :: u32) :: u16 do
+          @spec h(u32) :: u16
+          def h(x) do
             x
           end
-          defhls gh(x :: stream(u32)) :: stream(u16) do
-            h(g(x))
+          @spec gh(stream(u32)) :: stream(u16)
+          def gh(x) do
+            x |> map(&g/1) |> map(&h/1)
           end
+          @spec i(stream(u32)) :: stream(u16)
           definstance i(words) do
             #{body}
           end
@@ -96,7 +101,7 @@ defmodule EHLSTest do
     piped = pipeline.("words |> map(&g/1) |> map(&h/1)")
     assert pipeline.("words |> gh()") == piped
     assert pipeline.("gh(words)") == piped
-    assert pipeline.("h(g(words))") == piped
+    assert pipeline.("words |> map(&g/1) |> map(&h/1)") == piped
   end
 
   test "without a runtime backend an instance can be called from its module, and the call says where it runs" do
@@ -106,9 +111,11 @@ defmodule EHLSTest do
       Code.compile_string("""
       defmodule #{mod} do
         use EHLS
-        defhls g(x :: u32) :: u32 do
+        @spec g(u32) :: u32
+        def g(x) do
           x + 1
         end
+        @spec g_hw(stream(u32)) :: stream(u32)
         definstance g_hw(words) do
           words |> map(&g/1)
         end
@@ -120,13 +127,6 @@ defmodule EHLSTest do
     assert_raise ArgumentError, ~r/g_hw: an instance runs on a board/, fn -> m.start() end
     assert_raise ArgumentError, ~r/mix ehls.sim/, fn -> m.g_hw(:out, 4) end
     assert_raise ArgumentError, ~r/runs on a board/, fn -> m.g_hw(:request, :out, 4) end
-  end
-
-    test "EHLS.Check packs values as a scalar's bytes" do
-    Code.require_file("../priv/backend/atomvm/lib/hls_check.ex", __DIR__)
-    assert apply(EHLS.Check, :to_binary, [[1, 0x0102]]) == <<1, 0, 0, 0, 2, 1, 0, 0>>
-    assert apply(EHLS.Check, :to_binary, [[1, -2], 2]) == <<1, 0, 0xFE, 0xFF>>
-    assert apply(EHLS.Check, :to_binary, [[7], 1]) == <<7>>
   end
 
   test "at the CPU each scalar takes 1, 2, 4 or 8 bytes, a tuple left to right" do
@@ -147,33 +147,22 @@ defmodule EHLSTest do
         do: assert(EHLS.packed_size(spec) == bytes)
   end
 
-  test "defhls writes MLIR and a signature per kernel" do
+  test "a function writes MLIR and a signature per kernel" do
     hw = Path.join(@tmp, "hw")
-    assert File.exists?(Path.join(hw, "defhls_cases_mix.mlir"))
-    sig = Path.join(hw, "defhls_cases_mix.sig") |> File.read!() |> JSON.decode!()
+    assert File.exists?(Path.join(hw, "def_cases_mix.mlir"))
+    sig = Path.join(hw, "def_cases_mix.sig") |> File.read!() |> JSON.decode!()
     assert sig["arg"] == "u32" and sig["ret"] == "u32" and sig["state"] == []
-    assert File.read!(Path.join(hw, "defhls_cases_mix.mlir")) =~ "func.func @defhls_cases_mix"
-  end
-
-  test "the CPU function wraps its argument and result to their types" do
-    # wrap8(x :: u8) :: s8
-    for x <- [0, 1, 127, 128, 255, 256, -1] do
-      y = DefhlsCases.wrap8(x)
-      assert y in -128..127
-    end
-
-    assert DefhlsCases.mix(0x0001_0000) == DefhlsCases.mix(0x1_0001_0000)
+    assert File.read!(Path.join(hw, "def_cases_mix.mlir")) =~ "func.func @def_cases_mix"
   end
 
   test "a function with a tuple in its state steps on the CPU as written" do
-    {y, {1, hist}} = DefhlsMemCases.fir4(1, {0, Tuple.duplicate(0, 8)})
-    assert y == 1 and elem(hist, 0) == 1
+    {y, {1, hist}} = DefMemCases.fir4(1, {0, Tuple.duplicate(0, 8)})
+    assert y == [1] and elem(hist, 0) == 1
 
-    # a tuple of more than 16 (cut element by element at run time): a value over its type wraps
-    {_, {1, hist}} = DefhlsMemCases.pairs4(-3, {0, Tuple.duplicate(0, 8)})
+    {_, {1, hist}} = DefMemCases.pairs4(-3, {0, Tuple.duplicate(0, 8)})
     assert elem(hist, 0) == -3
-    {_, {1, 1, hist}} = DefhlsMemCases.audio_fir(5, {0, 0, put_elem(Tuple.duplicate(0, 256), 3, 0x20000)})
-    assert elem(hist, 0) == 5 and elem(hist, 3) == -0x20000
+    {_, {1, 1, hist}} = DefMemCases.audio_fir(5, {0, 0, Tuple.duplicate(0, 256)})
+    assert elem(hist, 0) == 5
   end
 
   test "block package options become JSON maps" do
@@ -181,70 +170,52 @@ defmodule EHLSTest do
     assert EHLS.Blocks.json_options([]) == []
   end
 
-  test "the AtomVM runtime's index: a named state holding a memory over 32 bits stops the build (#116)" do
-    out = Path.join(@tmp, "hw_kernels_wide")
+  test "the index module names the runtime backend's module, any backend's (#264)" do
+    out = Path.join(@tmp, "hw_kernels_runtime")
     hw = Path.join(out, "hw")
     File.rm_rf!(out)
     File.mkdir_p!(hw)
-
-    kernel = %{
-      "kernel" => "m_d__m_line", "state" => ["u8"],
-      "shape" => [%{"val" => 0}, %{"mem" => "line", "n" => 256}],
-      "memories" => [%{"name" => "hw__m_line", "size" => 256, "elem" => "u36"}],
-      "schedule" => "static",
-      "static_mem" => %{"aw" => 8, "regions" => [%{"name" => "hw__m_line", "size" => 256, "width" => 36, "base" => 0, "kind" => "ram"}]}
-    }
-
-    pipeline = %{"module" => "M", "name" => "p", "index" => 0, "ends" => [],
-                 "stages" => [%{"kernel" => "m_d__m_line", "peek" => 0, "state_name" => "d"}]}
-
-    File.write!(Path.join(hw, "kernels.json"), JSON.encode!([kernel]))
+    pipeline = %{"module" => "M", "name" => "p", "index" => 0, "ends" => [], "stages" => []}
+    File.write!(Path.join(hw, "kernels.json"), "[]")
     File.write!(Path.join(hw, "pipelines.json"), JSON.encode!([pipeline]))
+    erl = Path.join([out, "gen", "hw_kernels.erl"])
 
-    assert_raise RuntimeError, ~r/the state d holds the memory line of u36: the CPU reads a memory in 32-bit words/, fn ->
-      EHLS.Runtime.AtomVM.generate(out)
+    for {write, module} <- [
+          {fn -> EHLS.TestRuntime.generate(out) end, :hwstream},
+          {fn -> EHLS.Runtime.write_indices(out, Some.Runtime) end, Some.Runtime}
+        ] do
+      assert write.() == :ok
+      assert {:ok, :hw_kernels, beam} = :compile.file(String.to_charlist(erl), [:binary])
+      {:module, :hw_kernels} = :code.load_binary(:hw_kernels, ~c"hw_kernels", beam)
+      assert :hw_kernels.runtime() == module
+      assert :hw_kernels.pipeline(:"M.p") == 0
     end
-  end
-
-  test "the AtomVM runtime's index: a named state holding a memory of a fixed-schedule kernel (#113)" do
-    out = Path.join(@tmp, "hw_kernels_static")
-    hw = Path.join(out, "hw")
-    File.rm_rf!(out)
-    File.mkdir_p!(hw)
-
-    kernel = %{
-      "kernel" => "m_render__m_shown", "state" => ["u32"],
-      "shape" => [%{"val" => 0}, %{"mem" => "shown", "n" => 512}],
-      "memories" => [%{"name" => "hw__m_shown", "size" => 512, "elem" => "u32"}],
-      "schedule" => "static",
-      "static_mem" => %{"aw" => 9, "regions" => [%{"name" => "hw__m_shown", "size" => 512, "width" => 32, "base" => 0, "kind" => "ram"}]}
-    }
-
-    pipeline = %{"module" => "M", "name" => "spectrum", "index" => 0, "ends" => [],
-                 "stages" => [%{"kernel" => "m_render__m_shown", "peek" => 0, "state_name" => "render"}]}
-
-    File.write!(Path.join(hw, "kernels.json"), JSON.encode!([kernel]))
-    File.write!(Path.join(hw, "pipelines.json"), JSON.encode!([pipeline]))
-    assert EHLS.Runtime.AtomVM.generate(out) == :ok
-    erl = File.read!(Path.join([out, "gen", "hw_kernels.erl"]))
-    assert erl =~ "state('M.spectrum', 'render') -> {0, [{32, false}], [{val, 0}, {mem, 0, 512, {32, false}}]};"
+  after
+    :code.purge(:hw_kernels)
+    :code.delete(:hw_kernels)
+    :code.purge(:hw_kernels)
   end
 
   test "the backends come from the environment: generic device, no SoC, no runtime by default" do
     assert EHLS.Backend.check!() == {EHLS.Device.Generic, nil, nil}
     assert EHLS.runtime() == nil and EHLS.Blocks.defaults() == [EHLS.Blocks.Own]
     # CPU only: no hardware clauses
-    assert_raise FunctionClauseError, fn -> DefhlsCases.mix(<<1, 0, 0, 0>>) end
+    assert_raise ArithmeticError, fn -> DefCases.mix(<<1, 0, 0, 0>>) end
 
-    with_env(%{"EHLS_DEVICE" => "gowin_gw5a", "EHLS_SOC" => "litex", "EHLS_RUNTIME" => "atomvm"}, fn ->
-      assert EHLS.Backend.check!() == {EHLS.Device.GowinGW5A, EHLS.SoC.LiteX, EHLS.Runtime.AtomVM}
+    with_env(%{"EHLS_DEVICE" => "gowin_gw5a", "EHLS_SOC" => "litex", "EHLS_RUNTIME" => "EHLS.TestRuntime"}, fn ->
+      assert EHLS.Backend.check!() == {EHLS.Device.GowinGW5A, EHLS.SoC.LiteX, EHLS.TestRuntime}
       assert EHLS.runtime() == :hwstream
       assert EHLS.Blocks.defaults() == [EHLS.Blocks.Own, EHLS.SoC.LiteX.Blocks]
     end)
 
-    # the AtomVM runtime needs the LiteX SoC
-    with_env(%{"EHLS_RUNTIME" => "atomvm"}, fn ->
+    # this runtime needs the LiteX SoC
+    with_env(%{"EHLS_RUNTIME" => "EHLS.TestRuntime"}, fn ->
       assert_raise ArgumentError, ~r/needs a SoC backend/, fn -> EHLS.Backend.check!() end
+    end)
+
+    # its package depends on this one: not there yet while this one is compiled for a board's first build
+    with_env(%{"EHLS_SOC" => "litex", "EHLS_RUNTIME" => "EHLS.NotCompiledYet"}, fn ->
+      assert {_, EHLS.SoC.LiteX, EHLS.NotCompiledYet} = EHLS.Backend.check!()
     end)
 
     with_env(%{"EHLS_SOC" => "nope"}, fn ->
@@ -269,12 +240,13 @@ defmodule EHLSTest do
     end)
   end
 
-  test "with a runtime backend, a defhls stays a function: a binary is no call of a circuit" do
-    with_env(%{"EHLS_SOC" => "litex", "EHLS_RUNTIME" => "atomvm"}, fn ->
+  test "with a runtime backend, a function stays one: a binary is no call of a circuit" do
+    with_env(%{"EHLS_SOC" => "litex", "EHLS_RUNTIME" => "EHLS.TestRuntime"}, fn ->
       Code.compile_string("""
       defmodule RuntimeCase do
         use EHLS
-        defhls inc(x :: u32) :: u32 do
+        @spec inc(u32) :: u32
+        def inc(x) do
           x + 1
         end
       end
@@ -282,18 +254,20 @@ defmodule EHLSTest do
     end)
 
     assert RuntimeCase.inc(1) == 2
-    assert_raise FunctionClauseError, fn -> RuntimeCase.inc(<<1, 0, 0, 0>>) end
+    assert_raise ArithmeticError, fn -> RuntimeCase.inc(<<1, 0, 0, 0>>) end
   end
 
   test "with a runtime backend, an instance in and out of tuples of 3 and 4 values compiles (#111)" do
-    with_env(%{"EHLS_SOC" => "litex", "EHLS_RUNTIME" => "atomvm"}, fn ->
+    with_env(%{"EHLS_SOC" => "litex", "EHLS_RUNTIME" => "EHLS.TestRuntime"}, fn ->
       Code.compile_string("""
       defmodule RuntimeTupleCase do
         use EHLS
-        defhls spread(x :: {u8, u8, u8}) :: {u9, u8, u8, u8} do
+        @spec spread({u8, u8, u8}) :: {u9, u8, u8, u8}
+        def spread(x) do
           {a, b, c} = x
           {a + 1, b, c, a}
         end
+        @spec i(stream({u8, u8, u8})) :: stream({u9, u8, u8, u8})
         definstance i(x) do
           x |> map(&spread/1)
         end
@@ -306,6 +280,8 @@ defmodule EHLSTest do
 
   describe "errors" do
     defp compile_error(source, env \\ %{"EHLS_SOC" => "litex"}) do
+      source = placed(source)
+
       with_env(env, fn ->
         try do
           Code.compile_string(source, "errors.ex")
@@ -316,6 +292,18 @@ defmodule EHLSTest do
       end)
     end
 
+    # (a function no instance places need not be a circuit)
+    defp placed(source) do
+      with false <- source =~ "definstance", [_, f, args] <- Regex.run(~r/def (\w+)\((.*)\) do/, source) do
+        stage = if args =~ ",", do: "transform(xs, 0, &#{f}/2)", else: "map(xs, &#{f}/1)"
+        [_, types, ret] = Regex.run(~r/@spec #{f}\((.*)\) :: (.*)/, source)
+        {takes, gives} = if args =~ ",", do: {"u8", "u8"}, else: {types, ret}
+        String.replace(source, ~r/end\n\z/, "  @spec i(stream(#{takes})) :: stream(#{gives})\n  definstance i(xs), do: #{stage}\nend\n")
+      else
+        _ -> source
+      end
+    end
+
     defp hw_env, do: %{"EHLS_SOC" => "litex", "EHLS_OUT_DIR" => Path.join(@tmp, "errors")}
 
     test "at the line of the expression that cannot become a circuit" do
@@ -324,7 +312,8 @@ defmodule EHLSTest do
           """
           defmodule ErrorCase1 do
             use EHLS
-            defhls f(x :: u32) :: u32 do
+            @spec f(u32) :: u32
+            def f(x) do
               y = x + 1
               rem(y, 3)
             end
@@ -333,7 +322,7 @@ defmodule EHLSTest do
           hw_env()
         )
 
-      assert message =~ "errors.ex:5:"
+      assert message =~ "errors.ex:6:"
       assert message =~ "cannot call rem/2"
     end
 
@@ -343,7 +332,8 @@ defmodule EHLSTest do
           """
           defmodule WideCase1 do
             use EHLS
-            defhls unused_wide(x :: u55) :: u22 do
+            @spec unused_wide(u55) :: u22
+            def unused_wide(x) do
               _v1 = (x - x) <<< 14
               x + 1
             end
@@ -352,7 +342,7 @@ defmodule EHLSTest do
           hw_env()
         )
 
-      assert message =~ "errors.ex:4:"
+      assert message =~ "errors.ex:5:"
       assert message =~ "intermediate value wider than 64 bits"
     end
 
@@ -362,7 +352,8 @@ defmodule EHLSTest do
           """
           defmodule WideShiftCase1 do
             use EHLS
-            defhls f(p :: {u10, u6}) :: u16 do
+            @spec f({u10, u6}) :: u16
+            def f(p) do
               {x, k} = p
               (x <<< k) &&& 0xFFFF
             end
@@ -371,7 +362,7 @@ defmodule EHLSTest do
           hw_env()
         )
 
-      assert message =~ "errors.ex:5:"
+      assert message =~ "errors.ex:6:"
       assert message =~ "<<< by a value of 6 bits makes a value of 73 bits, wider than 64: narrow the amount (k &&& 31)"
     end
 
@@ -382,7 +373,8 @@ defmodule EHLSTest do
             """
             defmodule WideShiftCase2 do
               use EHLS
-              defhls f(p :: {#{x}, #{k}}) :: u16 do
+              @spec f({#{x}, #{k}}) :: u16
+              def f(p) do
                 {x, k} = p
                 (x <<< k) &&& 0xFFFF
               end
@@ -395,13 +387,14 @@ defmodule EHLSTest do
       end
     end
 
-    test "an output list longer than its type, in the circuit at its function and on the CPU when it comes" do
+    test "an output list longer than its type, at its function" do
       message =
         compile_error(
           """
           defmodule ListErrorCase1 do
             use EHLS
-            defhls f(x :: u8, n :: u8) :: {list(u8, 2), u8} do
+            @spec f(u8, u8) :: {list(u8, 2), u8}
+            def f(x, n) do
               ys = if x > 3, do: [x, x + 1], else: [x]
               {ys ++ [n], n + 1}
             end
@@ -410,56 +403,18 @@ defmodule EHLSTest do
           hw_env()
         )
 
-      assert message =~ "errors.ex:3:"
+      assert message =~ "errors.ex:4:"
       assert message =~ "may have 3 elements (each of its parts counted at its longest), its type list(_, 2) at most 2"
-
-      assert compile_error("""
-             defmodule ListErrorCase4 do
-               use EHLS
-               defhls f(x :: list(u8, 2), n :: u8) :: {u8, u8} do
-                 {n, n}
-               end
-             end
-             """) =~ "list(u8, 2) is the type of an output only"
 
       assert compile_error("""
              defmodule ListErrorCase2 do
                use EHLS
-               defhls f(x :: u8, n :: u8) :: {list(u8, 0), u8} do
+               @spec f(u8, u8) :: {list(u8, 0), u8}
+               def f(x, n) do
                  {[x], n}
                end
              end
              """) =~ "the bound is an integer from 1 to 64"
-
-      with_env(%{"EHLS_SOC" => "litex"}, fn ->
-        Code.compile_string("""
-        defmodule ListCase3 do
-          use EHLS
-          defhls f(x :: u8, n :: u8) :: {list(u8, 2), u8} do
-            ys = if x > 3, do: [x, x + 1], else: [x]
-            {ys ++ [n], n + 1}
-          end
-        end
-        """)
-      end)
-
-      # the list as long as the function makes it, up to its bound
-      assert ListCase3.f(1, 7) == {[1, 7], 8}
-      assert ListCase3.f(3, 255) == {[3, 255], 0}
-      assert_raise ArgumentError, ~r/a list of 3 elements as the output, of type list\(_, 2\)/, fn -> ListCase3.f(4, 7) end
-
-      with_env(%{"EHLS_SOC" => "litex"}, fn ->
-        Code.compile_string("""
-        defmodule ListCase5 do
-          use EHLS
-          defhls f(x :: u8, n :: u8) :: {list(u8, 2), u8} do
-            {x, n}
-          end
-        end
-        """)
-      end)
-
-      assert_raise ArgumentError, ~r/the output, of type list\(_, 2\), is a list, got 5/, fn -> ListCase5.f(5, 1) end
     end
 
     test "at the line of the stage" do
@@ -467,7 +422,8 @@ defmodule EHLSTest do
         compile_error("""
         defmodule ErrorCase2 do
           use EHLS
-          defhls f(x :: u32) :: u32 do
+          @spec f(u32) :: u32
+          def f(x) do
             x
           end
           definstance i do
@@ -479,14 +435,15 @@ defmodule EHLSTest do
         end
         """)
 
-      assert message =~ "errors.ex:9:"
+      assert message =~ "errors.ex:10:"
       assert message =~ "nope is neither"
 
       message =
         compile_error("""
         defmodule ErrorCase3 do
           use EHLS
-          defhls f(x :: u32) :: u32 do
+          @spec f(u32) :: u32
+          def f(x) do
             x
           end
           definstance i do
@@ -497,7 +454,7 @@ defmodule EHLSTest do
         end
         """)
 
-      assert message =~ "errors.ex:9:"
+      assert message =~ "errors.ex:10:"
       assert message =~ "gives a level"
     end
 
@@ -514,24 +471,10 @@ defmodule EHLSTest do
         """)
 
       assert message =~ "errors.ex:4:"
-
-      message =
-        compile_error("""
-        defmodule ErrorCase5 do
-          use EHLS
-
-          defhls f(x :: u99) :: u32 do
-            x
-          end
-        end
-        """)
-
-      assert message =~ "errors.ex:4:"
-      assert message =~ "up to 64 bits"
     end
   end
 
-  describe "a defhls calling a defhls" do
+  describe "a function calling another" do
     defp calling(source, env \\ %{}) do
       mod = "CallCase#{System.unique_integer([:positive])}"
 
@@ -547,28 +490,6 @@ defmodule EHLSTest do
       Module.concat([mod])
     end
 
-    test "on the CPU, wrapped to the callee's types" do
-      m =
-        calling("""
-        defhls low(x :: u32) :: u8 do
-          x
-        end
-        defhls add(a :: s8, b :: {u4, u4}) :: s8 do
-          {c, d} = b
-          a + c + d
-        end
-        defhls f(x :: u32) :: u32 do
-          add(low(x), {x, x >>> 4}) + 1000
-        end
-        """)
-
-      assert m.low(0x1FF) == 0xFF
-      assert m.add(127, {1, 0}) == -128
-      assert m.add(0x1FF, {0x13, 0}) == 2
-      # low(0x7F) == 0x7F, wrapped to s8 at add's argument: 127; +{15, 7} wraps again
-      assert m.f(0x7F) == EHLS.signed(127 + 15 + 7, 8) + 1000
-    end
-
     test "in the circuit, the callee's body with its own names" do
       hw = Path.join(@tmp, "calls")
       File.rm_rf!(hw)
@@ -576,11 +497,13 @@ defmodule EHLSTest do
       calling(
         """
         @t [1, 2, 3, 4]
-        defhls look(i :: u2, x :: u8) :: u8 do
+        @spec look(u2, u8) :: u8
+        def look(i, x) do
           y = Enum.at(@t, i)
           y + x
         end
-        defhls twice(x :: u8) :: u8 do
+        @spec twice(u8) :: u8
+        def twice(x) do
           y = look(x, x)
           y = look(x, y)
           y
@@ -598,13 +521,14 @@ defmodule EHLSTest do
 
     test "what cannot be called stops the compile" do
       for {source, msg} <- [
-            {"defhls f(x :: u8) :: u8 do\nf(x)\nend", ~r/calls.ex:\d+: defhls f: it calls itself/},
-            {"defhls s(x :: u8, n :: u8) :: {[u8], u8} do\n{[x], n}\nend\ndefhls f(x :: u8) :: u8 do\ns(x, x)\nend",
-             ~r/cannot call s, which has a state/},
-            {"defhls a(x :: u8, y :: u8) :: u8 do\nx + y\nend\ndefhls f(x :: u8) :: u8 do\na(x)\nend", ~r/a takes 2 argument/},
-            {"defhls a(x :: u8, y :: u8) :: u8 do\nx + y\nend\ndefinstance i do\nticks(1) |> map(&a/2) |> run()\nend",
+            {"@spec f(u8) :: u8\ndef f(x) do\nf(x)\nend", ~r/calls.ex:\d+: f: it calls itself/},
+            {"@spec s(u8, u8) :: {[u8], u8}\ndef s(x, n) do\n{[x], n}\nend\n@spec f(u8) :: u8\ndef f(x) do\ns(x, x)\nend",
+             ~r/f: s gives {\[y\], next_state}, a list: {\[y\], s} = s\(x, x\), then y/},
+            {"@spec a(u8, u8) :: u8\ndef a(x, y) do\nx + y\nend\n@spec f(u8) :: u8\ndef f(x) do\na(x)\nend", ~r/a takes 2 argument/},
+            {"@spec a(u8, u8) :: u8\ndef a(x, y) do\nx + y\nend\ndefinstance i do\nticks(1) |> map(&a/2) |> run()\nend",
              ~r/a takes 2 arguments: transform\(init, &a\/2\)/}
           ] do
+        source = if source =~ "definstance", do: source, else: source <> "\n@spec i(stream(u8)) :: stream(u8)\ndefinstance i(xs), do: map(xs, &f/1)"
         assert_raise CompileError, msg, fn -> calling(source, %{"EHLS_SOC" => "litex"}) end
       end
     end
@@ -629,16 +553,18 @@ defmodule EHLSTest do
     test "several clauses on the CPU, a callee defined below its caller" do
       m =
         syntax("""
-        defhls f(x :: u8) :: u8 do
+        @spec f(u8) :: u8
+        def f(x) do
           g(x) + 1
         end
-        defhls g(0 :: u8) :: u8 do
+        @spec g(u8) :: u8
+        def g(0) do
           200
         end
-        defhls g(x :: u8) :: u8 when x < 16 do
+        def g(x) when x < 16 do
           x * 2
         end
-        defhls g(x :: u8) :: u8 do
+        def g(x) do
           x >>> 1
         end
         """)
@@ -647,13 +573,14 @@ defmodule EHLSTest do
       assert m.f(0) == 201
     end
 
-    test "integer module attributes in nested case patterns and typed clause heads" do
+    test "integer module attributes in nested case patterns and clause heads" do
       hw = Path.join(@tmp, "attribute_patterns")
 
       source = """
         @high_bit 1 <<< 23
 
-        defhls next_leds(move_left :: u1, move_right :: u1, leds :: u32) :: u32 do
+        @spec next_leds(u1, u1, u32) :: u32
+        def next_leds(move_left, move_right, leds) do
           case {move_left, {move_right, leds}} do
             {0, {1, @high_bit}} -> 1
             {0, {1, _}} -> leds <<< 1
@@ -661,19 +588,21 @@ defmodule EHLSTest do
           end
         end
 
-        defhls next_leds_by_clause(0 :: u1, 1 :: u1, @high_bit :: u32) :: u32 do
+        @spec next_leds_by_clause(u1, u1, u32) :: u32
+        def next_leds_by_clause(0, 1, @high_bit) do
           1
         end
 
-        defhls next_leds_by_clause(0 :: u1, 1 :: u1, leds :: u32) :: u32 do
+        def next_leds_by_clause(0, 1, leds) do
           leds <<< 1
         end
 
-        defhls next_leds_by_clause(_left :: u1, _right :: u1, leds :: u32) :: u32 do
+        def next_leds_by_clause(_left, _right, leds) do
           leds
         end
 
-        defhls step(leds :: u32) :: u32 do
+        @spec step(u32) :: u32
+        def step(leds) do
           next_leds(0, 1, leds) + next_leds_by_clause(0, 1, leds)
         end
       """
@@ -690,41 +619,43 @@ defmodule EHLSTest do
       assert File.read!(mlir) =~ "arith.constant 8388608"
     end
 
-    test "boolean and tuple module attributes in patterns; an attribute's last value" do
+    test "boolean and tuple module attributes in patterns" do
       source = """
         @on true
         @origin {5, 0}
-        @k 5
+        @k 7
 
-        defhls pick(x :: u8, _y :: u8) :: u8 do
+        @spec pick(u8, u8) :: u8
+        def pick(x, _y) do
           case x == 5 do
             @on -> 1
             _ -> 0
           end
         end
 
-        defhls at_origin(@origin :: {u8, u8}) :: u8 do
+        @spec at_origin({u8, u8}) :: u8
+        def at_origin(@origin) do
           1
         end
 
-        defhls at_origin(_p :: {u8, u8}) :: u8 do
+        def at_origin(_p) do
           0
         end
 
-        defhls last(@k :: u8) :: u8 do
+        @spec last(u8) :: u8
+        def last(@k) do
           1
         end
 
-        defhls last(_x :: u8) :: u8 do
+        def last(_x) do
           0
         end
 
         # one argument: a circuit of its own, with every pattern above in it
-        defhls step({x, y} :: {u8, u8}) :: u8 do
+        @spec step({u8, u8}) :: u8
+        def step({x, y}) do
           pick(x, y) + at_origin({x, y}) + last(x)
         end
-
-        @k 7
       """
 
       hw = Path.join(@tmp, "attribute_patterns2")
@@ -733,7 +664,6 @@ defmodule EHLSTest do
 
       assert {m.pick(5, 0), m.pick(4, 0)} == {1, 0}
       assert {m.at_origin({5, 0}), m.at_origin({5, 1})} == {1, 0}
-      # as in a defhls's body, the attribute is read when the module ends
       assert {m.last(7), m.last(5)} == {1, 0}
       assert {m.step({5, 0}), m.step({7, 1}), m.step({5, 1})} == {2, 1, 1}
 
@@ -745,12 +675,14 @@ defmodule EHLSTest do
       assert mlir =~ ~r/arith.constant 7 : i8/
     end
 
-    test "a pattern's attribute undefined, or not an integer, a boolean or a tuple of them, stops the compile at its line" do
+    # the function placed: one no instance places need not be a circuit
+    defp mapped(source, stage \\ "map(xs, &f/1)"), do: source <> "\n@spec i(stream(u32)) :: stream(u32)\ndefinstance i(xs), do: #{stage}"
+
+    test "a pattern's attribute that is not an integer, a boolean or a tuple of them stops the compile at its line" do
       for {source, msg} <- [
-            {"@k [1]\ndefhls f(x :: u8) :: u8 do\ncase x do\n@k -> 1\n_ -> 0\nend\nend", ~r/syntax.ex:6: a pattern cannot match @k \(\[1\]\)/},
-            {"defhls f(@k :: u8) :: u8 do\n1\nend\ndefhls f(_x :: u8) :: u8 do\n0\nend", ~r/syntax.ex:3: a pattern's @k is not defined/}
+            {"@k [1]\n@spec f(u8) :: u8\ndef f(x) do\ncase x do\n@k -> 1\n_ -> 0\nend\nend", ~r/syntax.ex:7: a pattern cannot match @k \(\[1\]\)/}
           ] do
-        assert_raise CompileError, msg, fn -> syntax(source) end
+        assert_raise CompileError, msg, fn -> syntax(mapped(source)) end
       end
     end
 
@@ -758,27 +690,22 @@ defmodule EHLSTest do
       hw = %{"EHLS_OUT_DIR" => Path.join(@tmp, "syntax")}
 
       for {source, msg} <- [
-            {"defhls f(x :: u8) :: u8 do\ncase x do\n0 -> 1\n1 -> 2\nend\nend", ~r/syntax.ex:6: case: the last clause must match everything/},
-            {"defhls f(x :: u8) :: u8 do\ncond do\nx > 1 -> 1\nend\nend", ~r/cond: the last clause must be true/},
-            {"defhls g(0 :: u8) :: u8 do\n1\nend\ndefhls g(1 :: u8) :: u8 do\n2\nend", ~r/the last clause must match everything/},
-            {"defhls f(x :: u8) :: u8 do\ncase x do\n[] -> 1\n_ -> 2\nend\nend", ~r/cannot match \[\]/}
+            {"@spec f(u8) :: u8\ndef f(x) do\ncase x do\n0 -> 1\n1 -> 2\nend\nend", ~r/syntax.ex:7: case: the last clause must match everything/},
+            {"@spec f(u8) :: u8\ndef f(x) do\ncond do\nx > 1 -> 1\nend\nend", ~r/cond: the last clause must be true/},
+            {"@spec g(u8) :: u8\ndef g(0) do\n1\nend\n@spec g(u8) :: u8\ndef g(1) do\n2\nend\n@spec f(u8) :: u8\ndef f(x), do: g(x)", ~r/the last clause must match everything/},
+            {"@spec f(u8) :: u8\ndef f(x) do\ncase x do\n[] -> 1\n_ -> 2\nend\nend", ~r/cannot match \[\]/}
           ] do
-        assert_raise CompileError, msg, fn -> syntax(source, hw) end
+        assert_raise CompileError, msg, fn -> syntax(mapped(source), hw) end
       end
     end
 
     test "what cannot be merged or called stops the compile" do
       for {source, msg} <- [
-            {"defhls f(0 :: u8) :: u8 do\n1\nend\ndefhls f(x :: u16) :: u8 do\nx\nend", ~r/syntax.ex:\d+: defhls f: every clause has the same types/},
-            {"defhls f(x :: u8) :: u8 do\ng(x)\nend\ndefhls g(x :: u8) :: u8 do\nf(x)\nend", ~r/it calls itself, through/},
-            {"defhls f(x :: u8, m :: tuple(u8, 4)) :: {u8, tuple(u8, 4)} when x > 1 do\n{x, m}\nend", ~r/a function with a tuple\(t, n\) in its state has one clause/},
-            {"defhls f(x :: u99) :: u8 do\nx\nend", ~r/up to 64 bits/},
-            {"defhls f(x :: u8, n :: u40) :: {[u8], u40} do\n{[x], n}\nend", ~r/a state or a level is up to 32 bits/},
-            {"defhls f(x :: u8, n :: u8, p :: u40) :: {[u8], u8} do\n{[x], n}\nend", ~r/up to 32 bits/},
-            {"defhls f(x :: u8, n :: u40) :: {u8, u40} do\n{x, n}\nend\ndefinstance i(s) do\ns |> transform(0, &f/2)\nend",
-             ~r/the state of f \(u40\) is up to 32 bits/}
+            {"@spec f(u8) :: u8\ndef f(x) do\ng(x)\nend\n@spec g(u8) :: u8\ndef g(x) do\nf(x)\nend", ~r/it calls itself, through/},
+            {"@spec f(u8, tuple(u8, 4)) :: {[u8], tuple(u8, 4)}\ndef f(x, m) when x > 1 do\n{[x], m}\nend", ~r/a function with a tuple\(t, n\) in its state has one clause/},
+            {"@spec f(u8, u8, u40) :: {[u8], u8}\ndef f(x, n, p) do\nif x > p, do: {[x], n}, else: {[], n}\nend", ~r/a level is up to 32 bits/}
           ] do
-        assert_raise CompileError, msg, fn -> syntax(source) end
+        assert_raise CompileError, msg, fn -> syntax(mapped(source, if(source =~ "def f(x)", do: "map(xs, &f/1)", else: "transform(xs, 0, &f/2)"))) end
       end
     end
 
@@ -789,13 +716,16 @@ defmodule EHLSTest do
       m =
         syntax(
           """
-          defhls mul48(a :: u24, b :: u24) :: u48 do
+          @spec mul48(u24, u24) :: u48
+          def mul48(a, b) do
             a * b
           end
-          defhls wider(x :: u40) :: u40 do
-            x + 1
+          @spec wider(u40) :: u40
+          def wider(x) do
+            x + 1 &&& 0xFF_FFFF_FFFF
           end
-          defhls k(x :: u32) :: u32 do
+          @spec k(u32) :: u32
+          def k(x) do
             wider(mul48(x, 1000)) >>> 8
           end
           """,
@@ -813,34 +743,42 @@ defmodule EHLSTest do
   end
 
   describe "types at the links" do
-    defp linked(body) do
+    defp linked(body, spec \\ "stream(u8)) :: stream(u8)") do
       mod = "LinkCase#{System.unique_integer([:positive])}"
 
       with_env(%{"EHLS_SOC" => "litex"}, fn ->
         Code.compile_string("""
         defmodule #{mod} do
           use EHLS
-          defhls wide(x :: u32) :: u32 do
+          @spec wide(u32) :: u32
+          def wide(x) do
             x
           end
-          defhls small(x :: u8) :: u8 do
+          @spec small(u8) :: u8
+          def small(x) do
             x
           end
-          defhls u16f(x :: u16) :: u16 do
+          @spec u16f(u16) :: u16
+          def u16f(x) do
             x
           end
-          defhls s16f(x :: s16) :: s16 do
+          @spec s16f(s16) :: s16
+          def s16f(x) do
             x
           end
-          defhls pair(x :: {u8, u8}) :: {u8, u8} do
+          @spec pair({u8, u8}) :: {u8, u8}
+          def pair(x) do
             x
           end
-          defhls pair16(x :: {u16, s16}) :: {u16, s16} do
+          @spec pair16({u16, s16}) :: {u16, s16}
+          def pair16(x) do
             x
           end
-          defhls low(x :: u32) :: u8 do
+          @spec low(u32) :: u8
+          def low(x) do
             x
           end
+          @spec i(#{spec}
           definstance i(x) do
             #{body}
           end
@@ -859,9 +797,12 @@ defmodule EHLSTest do
       assert EHLS.Pipeline.widens?({:tuple, [{8, false}, {8, false}]}, {:tuple, [{16, false}, {16, true}]})
       refute EHLS.Pipeline.widens?({:tuple, [{8, false}]}, {8, false})
 
-      for body <- ["x |> map(&small/1) |> map(&u16f/1)", "x |> map(&small/1) |> map(&s16f/1)", "x |> map(&pair/1) |> map(&pair16/1)",
-                   "x |> map(&wide/1) |> map(&low/1)", "x |> map(&wide/1) |> hold(:v)", "x |> map(&small/1) |> run()"] do
-        assert [{_, _}] = linked(body)
+      for {body, spec} <- [{"x |> map(&small/1) |> map(&u16f/1)", "stream(u8)) :: stream(u16)"}, {"x |> map(&small/1) |> map(&s16f/1)", "stream(u8)) :: stream(s16)"},
+                           {"x |> map(&pair/1) |> map(&pair16/1)", "stream({u8, u8})) :: stream({u16, s16})"}, {"x |> map(&wide/1) |> map(&low/1)", "stream(u32)) :: stream(u8)"},
+                           {"x |> map(&wide/1) |> hold(:v)", "stream(u32)) :: :ok"}, {"x |> map(&small/1) |> run()", "stream(u8)) :: :ok"},
+                           # and at the instance's ends
+                           {"x |> map(&wide/1) |> map(&low/1)", "stream(u8)) :: stream(u32)"}, {"x |> map(&s16f/1)", "stream(u8)) :: stream(s18)"}] do
+        assert [{_, _}] = linked(body, spec)
       end
     end
 
@@ -869,6 +810,8 @@ defmodule EHLSTest do
       for {body, msg} <- [
             {"x\n|> map(&wide/1)\n|> map(&small/1)", ~r/links.ex:\d+: definstance: wide gives u32 and small takes u8, which would change the value/},
             {"x |> map(&s16f/1) |> map(&u16f/1)", ~r/s16f gives s16 and u16f takes u16/},
+            {"x |> map(&wide/1)", ~r/its @spec says `:: stream\(u8\)`, and its functions give stream\(u32\), which would change the value/},
+            {"x |> map(&s16f/1) |> map(&wide/1)", ~r/s16f gives s16 and wide takes u32/},
             {"x |> map(&pair/1) |> map(&small/1)", ~r/pair gives \{u8, u8\} and small takes u8/},
             {"x |> map(&small/1) |> map(&pair/1)", ~r/small gives u8 and pair takes \{u8, u8\}/}
           ] do
@@ -884,13 +827,16 @@ defmodule EHLSTest do
         Code.compile_string("""
         defmodule LatestCase do
           use EHLS
-          defhls pair(x :: u8) :: {u9, s8} do
+          @spec pair(u8) :: {u9, s8}
+          def pair(x) do
             {x + 1, -x}
           end
-          defhls wide(p :: {u16, s16}) :: s17 do
+          @spec wide({u16, s16}) :: s17
+          def wide(p) do
             {a, b} = p
             a + b
           end
+          @spec i(stream(u8)) :: stream(s17)
           definstance i(x) do
             x |> map(&pair/1) |> latest(480) |> map(&wide/1)
           end
@@ -906,13 +852,16 @@ defmodule EHLSTest do
       Code.compile_string("""
       defmodule LatestCPUCase do
         use EHLS
-        defhls pair(x :: u8) :: {u9, s8} do
+        @spec pair(u8) :: {u9, s8}
+        def pair(x) do
           {x + 1, -x}
         end
-        defhls wide(p :: {u16, s16}) :: s17 do
+        @spec wide({u16, s16}) :: s17
+        def wide(p) do
           {a, b} = p
           a + b
         end
+        @spec i(stream(u8)) :: stream(s17)
         definstance i(x), on: :cpu do
           x |> map(&pair/1) |> latest(480) |> map(&wide/1)
         end
@@ -929,13 +878,16 @@ defmodule EHLSTest do
         """
         defmodule #{mod} do
           use EHLS
-          defhls mix(a :: u8, b :: u8) :: {u9, s8} do
+          @spec mix(u8, u8) :: {u9, s8}
+          def mix(a, b) do
             {a + b, -a}
           end
-          defhls wide(p :: {u16, s16}) :: s17 do
+          @spec wide({u16, s16}) :: s17
+          def wide(p) do
             {a, b} = p
             a + b
           end
+          @spec i(stream(u8), stream(u8)) :: stream(s17)
           definstance i(a, b)#{place} do
             zip_with(a, b, &mix/2) |> latest(4) |> map(&wide/1)
           end
@@ -950,22 +902,28 @@ defmodule EHLSTest do
       Code.compile_string(source.("LatestJoinCPUCase", ", on: :cpu"), "latest_join_cpu.ex")
       assert LatestJoinCPUCase.i([1, 2], [3, 4]) == [3, 4]
 
-      # right after the instance's input its type is not known
-      assert_raise CompileError, ~r/latest gives what comes into it, whose type is not known here/, fn ->
-        with_env(%{"EHLS_SOC" => "litex"}, fn ->
-          Code.compile_string("""
-          defmodule LatestCase4 do
-            use EHLS
-            defhls pair(x :: u8) :: u8 do
-              x
-            end
-            definstance i(x) do
-              x |> latest(4) |> map(&pair/1)
-            end
+      # first after the instance's input: the type of the @spec
+      hw4 = Path.join(@tmp, "latest_first")
+      File.rm_rf!(hw4)
+
+      with_env(%{"EHLS_SOC" => "litex", "EHLS_OUT_DIR" => hw4}, fn ->
+        Code.compile_string("""
+        defmodule LatestCase4 do
+          use EHLS
+          @spec half(u12) :: u11
+          def half(x) do
+            x >>> 1
           end
-          """, "latest4.ex")
-        end)
-      end
+          @spec i(stream(u12)) :: stream(u11)
+          definstance i(x) do
+            x |> latest(4) |> map(&half/1)
+          end
+        end
+        """, "latest4.ex")
+      end)
+
+      p = Path.wildcard(Path.join(hw4, "*.pipeline")) |> hd() |> File.read!() |> JSON.decode!()
+      assert %{"fields" => [[12, false]]} = Enum.find(p["stages"], &(&1["block"] == "latest"))
 
       # what comes out of it goes on as what came in: a type it would change stops the compile
       assert_raise CompileError, ~r/latest gives \{u9, s8\} and narrow takes \{u8, s8\}/, fn ->
@@ -973,13 +931,16 @@ defmodule EHLSTest do
           Code.compile_string("""
           defmodule LatestCase2 do
             use EHLS
-            defhls pair(x :: u8) :: {u9, s8} do
+            @spec pair(u8) :: {u9, s8}
+            def pair(x) do
               {x + 1, -x}
             end
-            defhls narrow(p :: {u8, s8}) :: u8 do
+            @spec narrow({u8, s8}) :: u8
+            def narrow(p) do
               {a, _} = p
               a
             end
+            @spec i(stream(u8)) :: stream(u8)
             definstance i(x) do
               x |> map(&pair/1) |> latest(4) |> map(&narrow/1)
             end
@@ -993,9 +954,11 @@ defmodule EHLSTest do
           Code.compile_string("""
           defmodule LatestCase3 do
             use EHLS
-            defhls pair(x :: u8) :: u8 do
+            @spec pair(u8) :: u8
+            def pair(x) do
               x
             end
+            @spec i(stream(u8)) :: stream(u32)
             definstance i(x) do
               x |> map(&pair/1) |> latest(0)
             end
@@ -1013,12 +976,15 @@ defmodule EHLSTest do
         Code.compile_string("""
         defmodule LinkTypesCase do
           use EHLS
-          defhls small(x :: u8) :: u8 do
+          @spec small(u8) :: u8
+          def small(x) do
             x
           end
-          defhls s(x :: u16) :: s18 do
+          @spec s(u16) :: s18
+          def s(x) do
             x
           end
+          @spec i(stream(u8)) :: stream(s18)
           definstance i(x) do
             x |> map(&small/1) |> map(&s/1)
           end
@@ -1037,17 +1003,22 @@ defmodule EHLSTest do
     @remote_lib """
     defmodule RemoteLib do
       use EHLS
+      import EHLS.Stream
       @taps [1, 2, 3, 4]
       @shift 1
-      defhls tap(x :: u8, {pos, h} :: {u2, tuple(u8, 4)}, k :: u8) :: {u16, {u2, tuple(u8, 4)}} do
-        {(elem(h, pos) * Enum.at(@taps, pos) + k) >>> @shift, {pos + 1, put_elem(h, pos, x)}}
+      @spec tap(u8, {u2, tuple(u8, 4)}, u8) :: {[u16], {u2, tuple(u8, 4)}}
+      def tap(x, {pos, h}, k) do
+        {[(elem(h, pos) * Enum.at(@taps, pos) + k) >>> @shift], {pos + 1 &&& 3, put_elem(h, pos, x)}}
       end
-      defhls odd?(x :: u16) :: u1 do
+      @spec odd?(u16) :: u1
+      def odd?(x) do
         x &&& 1
       end
-      defhls chain(x :: stream(u8), k :: u8) :: stream(u16) do
-        x |> transform({0, Tuple.duplicate(0, 4)}, &tap(&1, &2, k), memory: [:h]) |> filter(&odd?/1)
+      @spec chain(stream(u8), u8) :: stream(u16)
+      def chain(x, k) do
+        x |> transform({0, block_ram(Tuple.duplicate(0, 4))}, &tap(&1, &2, k)) |> filter(&odd?/1)
       end
+      @spec own(stream(u8)) :: stream(u16)
       definstance own(x), on: :cpu do
         x |> chain(3)
       end
@@ -1062,9 +1033,11 @@ defmodule EHLSTest do
         Code.compile_string(@remote_lib <> """
         defmodule RemoteUser do
           use EHLS
-          defhls double(x :: u16) :: u17 do
+          @spec double(u16) :: u17
+          def double(x) do
             x * 2
           end
+          @spec mine(stream(u8)) :: stream(u17)
           definstance mine(x), on: :cpu do
             x |> RemoteLib.chain(3) |> map(&double/1)
           end
@@ -1081,13 +1054,15 @@ defmodule EHLSTest do
     end
 
     test "a name both here and in the other module stops the compile" do
-      assert_raise CompileError, ~r/RemoteLib2's functions used here come with its defhls functions, and RemoteUser2 has tap too/, fn ->
+      assert_raise CompileError, ~r/RemoteLib2's functions used here come with its other ones, and RemoteUser2 has tap too/, fn ->
         Code.compile_string(String.replace(@remote_lib, "RemoteLib", "RemoteLib2") <> """
         defmodule RemoteUser2 do
           use EHLS
-          defhls tap(x :: u8) :: u8 do
+          @spec tap(u8) :: u8
+          def tap(x) do
             x
           end
+          @spec mine(stream(u8)) :: stream(u16)
           definstance mine(x), on: :cpu do
             x |> RemoteLib2.chain(3)
           end
@@ -1097,17 +1072,19 @@ defmodule EHLSTest do
     end
   end
 
-  describe "defhls functions of another module (#181)" do
-    test "&Mod.f/n placed in a definstance, Mod.f(x) called in a defhls: as Mod's own" do
+  describe "functions of another module (#181)" do
+    test "&Mod.f/n placed in a definstance, Mod.f(x) called in a function: as Mod's own" do
       with_env(%{"EHLS_OUT_DIR" => Path.join(@tmp, "remote3")}, fn ->
         Code.compile_string(String.replace(@remote_lib, "RemoteLib", "RemoteLib3") <> """
         defmodule RemoteUser3 do
           use EHLS
-          defhls plus_odd(x :: u16) :: u17 do
+          @spec plus_odd(u16) :: u17
+          def plus_odd(x) do
             x + RemoteLib3.odd?(x)
           end
+          @spec mine(stream(u8)) :: stream(u17)
           definstance mine(x), on: :cpu do
-            x |> transform({0, Tuple.duplicate(0, 4)}, &RemoteLib3.tap(&1, &2, 3), memory: [:h]) |> filter(&RemoteLib3.odd?/1)
+            x |> transform({0, block_ram(Tuple.duplicate(0, 4))}, &RemoteLib3.tap(&1, &2, 3)) |> filter(&RemoteLib3.odd?/1)
             |> map(&plus_odd/1)
           end
         end
@@ -1121,16 +1098,18 @@ defmodule EHLSTest do
       assert RemoteUser3.mine(xs) == expected
     end
 
-    test "on the FPGA: another module's step placed, and called in a defhls, make the circuits of local ones" do
+    test "on the FPGA: another module's step placed, and called in a function, make the circuits of local ones" do
       hw = Path.join(@tmp, "remote_fpga")
       File.rm_rf!(hw)
 
       funs = """
-        defhls inc(x :: u8) :: u8 do
+        @spec inc(u8) :: u8
+        def inc(x) do
           x + 1
         end
-        defhls step(x :: u8, s :: u8) :: {u8, u8} do
-          {s, inc(x) + s}
+        @spec step(u8, u8) :: {[u8], u8}
+        def step(x, s) do
+          {[s], inc(x) + s}
         end
       """
 
@@ -1157,8 +1136,9 @@ defmodule EHLSTest do
         #{package.("RemoteStepPkg", "RemoteStepUser")}
         defmodule RemoteStepUser do
           use EHLS, blocks: [RemoteStepPkg]
-          defhls outer(x :: u8, s :: u8) :: {u8, u8} do
-            {s, RemoteStep.inc(x) * s}
+          @spec outer(u8, u8) :: {[u8], u8}
+          def outer(x, s) do
+            {[s], RemoteStep.inc(x) * s}
           end
           definstance x, on: :fpga do
             input(:a) |> to_clocked(:sys) |> transform(0, &RemoteStep.step/2) |> output(:b)
@@ -1171,8 +1151,9 @@ defmodule EHLSTest do
         defmodule LocalStepUser do
           use EHLS, blocks: [LocalStepPkg]
         #{funs}
-          defhls outer(x :: u8, s :: u8) :: {u8, u8} do
-            {s, inc(x) * s}
+          @spec outer(u8, u8) :: {[u8], u8}
+          def outer(x, s) do
+            {[s], inc(x) * s}
           end
           definstance x, on: :fpga do
             input(:a) |> to_clocked(:sys) |> transform(0, &step/2) |> output(:b)
@@ -1198,13 +1179,15 @@ defmodule EHLSTest do
     defmodule PROVIDER do
       use EHLS
       @shift 1
-      defhls pick(0 :: u8) :: u8 do
+      @spec pick(u8) :: u8
+      def pick(0) do
         7
       end
-      defhls pick(x :: u8) :: u8 do
+      def pick(x) do
         (x + 1) >>> @shift
       end
       def pick(x, y), do: x + y
+      @spec own(stream(u8)) :: stream(u8)
       definstance own(x), on: :cpu do
         x |> map(&pick/1)
       end
@@ -1218,6 +1201,7 @@ defmodule EHLSTest do
       defmodule RemoteUser5 do
         use EHLS
         alias Provider5, as: Steps
+        @spec mine(stream(u8)) :: stream(u8)
         definstance mine(x), on: :cpu do
           x |> map(&Steps.pick/1)
         end
@@ -1231,11 +1215,12 @@ defmodule EHLSTest do
       assert RemoteUser5.mine(xs) == expected
     end
 
-    test "only a defhls of the arity written: &Mod.f/2 of a plain def f/2 is not the defhls f/1" do
-      assert_raise CompileError, ~r/map\(&f\/1\) expected/, fn ->
+    test "only a function of a circuit of the arity written: &Mod.f/2 of a def without a @spec is not f/1" do
+      assert_raise CompileError, ~r/&Provider6.pick\/1 is no function of a circuit/, fn ->
         Code.compile_string(provider("Provider6") <> """
         defmodule RemoteUser6 do
           use EHLS
+          @spec mine(stream(u8)) :: stream(u8)
           definstance mine(x), on: :cpu do
             x |> map(&Provider6.pick/2)
           end
@@ -1250,6 +1235,7 @@ defmodule EHLSTest do
         defmodule RemoteUser7 do
           use EHLS
           @shift nil
+          @spec mine(stream(u8)) :: stream(u8)
           definstance mine(x), on: :cpu do
             x |> map(&Provider7.pick/1)
           end
@@ -1259,11 +1245,12 @@ defmodule EHLSTest do
     end
 
     test "a plain function here of a name brought in stops the compile" do
-      assert_raise CompileError, ~r/Provider8's functions used here come with its defhls functions, and RemoteUser8 has pick too/, fn ->
+      assert_raise CompileError, ~r/Provider8's functions used here come with its other ones, and RemoteUser8 has pick too/, fn ->
         Code.compile_string(provider("Provider8") <> """
         defmodule RemoteUser8 do
           use EHLS
           def pick(x), do: x + 11
+          @spec mine(stream(u8)) :: stream(u8)
           definstance mine(x), on: :cpu do
             x |> map(&Provider8.pick/1)
           end
@@ -1278,13 +1265,15 @@ defmodule EHLSTest do
         defmodule NilFlag do
           use EHLS
           @flag nil
-          defhls f(x :: u8) :: u8 do
+          @spec f(u8) :: u8
+          def f(x) do
             if @flag, do: x + 1, else: x + 2
           end
         end
         defmodule NilFlagUser do
           use EHLS
           @flag true
+          @spec mine(stream(u8)) :: stream(u8)
           definstance mine(x), on: :cpu do
             x |> map(&NilFlag.f/1)
           end
@@ -1293,20 +1282,22 @@ defmodule EHLSTest do
       end
     end
 
-    test "a piped call of a plain function is not taken for the defhls of one argument less" do
+    test "a piped call of a plain function is not taken for the function of one argument less" do
       Code.compile_string(provider("Provider9") <> """
       defmodule RemoteUser9 do
         use EHLS
-        defhls plain(x :: u8) :: u8 do
+        @spec plain(u8) :: u8
+        def plain(x) do
           x |> Provider9.pick(2)
         end
+        @spec mine(stream(u8)) :: stream(u8)
         definstance mine(x), on: :cpu do
           x |> map(&Provider9.pick/1)
         end
       end
       """, "remote9.ex")
 
-      # (on the CPU a defhls runs as Elixir: Provider9's plain pick/2)
+      # (on the CPU a function runs as Elixir: Provider9's plain pick/2)
       assert RemoteUser9.plain(5) == 7
       assert RemoteUser9.mine([4]) == [2]
     end
@@ -1316,6 +1307,7 @@ defmodule EHLSTest do
         Code.compile_string(provider("Provider10") <> String.replace(provider("Provider11"), "x + 1", "x + 3") <> """
         defmodule RemoteUser10 do
           use EHLS
+          @spec mine(stream(u8)) :: stream(u8)
           definstance mine(x), on: :cpu do
             x |> map(&Provider10.pick/1) |> map(&Provider11.pick/1)
           end
@@ -1331,18 +1323,21 @@ defmodule EHLSTest do
       end
       defmodule EhlsSteps do
         use EHLS
-        defhls f(x :: u8) :: u8 do
+        @spec f(u8) :: u8
+        def f(x) do
           x + 1
         end
       end
       defmodule LateAlias do
         use EHLS
         alias PlainSteps, as: Steps
-        defhls g(x :: u8) :: u8 do
+        @spec g(u8) :: u8
+        def g(x) do
           Steps.f(x)
         end
         alias EhlsSteps, as: Steps
-        defhls h(x :: u8) :: u8 do
+        @spec h(u8) :: u8
+        def h(x) do
           Steps.f(x)
         end
       end
@@ -1356,14 +1351,16 @@ defmodule EHLSTest do
       Code.compile_string("""
       defmodule TenProvider do
         use EHLS
-        defhls ten(x :: u8) :: u8 do
+        @spec ten(u8) :: u8
+        def ten(x) do
           x
         end
         def ten(), do: 10
       end
       defmodule Divides do
         use EHLS
-        defhls h(x :: u8) :: u8 do
+        @spec h(u8) :: u8
+        def h(x) do
           x + trunc(TenProvider.ten() / 1)
         end
       end
@@ -1376,7 +1373,8 @@ defmodule EHLSTest do
       Code.compile_string("""
       defmodule SameA do
         use EHLS
-        defhls f(x :: u8) :: u8 do
+        @spec f(u8) :: u8
+        def f(x) do
           x + 1
         end
       end
@@ -1384,12 +1382,14 @@ defmodule EHLSTest do
         use EHLS
 
 
-        defhls f(x :: u8) :: u8 do
+        @spec f(u8) :: u8
+        def f(x) do
           x + 1
         end
       end
       defmodule SameUser do
         use EHLS
+        @spec mine(stream(u8)) :: stream(u8)
         definstance mine(x), on: :cpu do
           x |> map(&SameA.f/1) |> map(&SameB.f/1)
         end
@@ -1405,13 +1405,15 @@ defmodule EHLSTest do
         defmodule IntAttr do
           use EHLS
           @v 1
-          defhls f(x :: u8) :: u8 do
+          @spec f(u8) :: u8
+          def f(x) do
             x + @v
           end
         end
         defmodule IntAttrUser do
           use EHLS
           @v 1.0
+          @spec mine(stream(u8)) :: stream(u8)
           definstance mine(x), on: :cpu do
             x |> map(&IntAttr.f/1)
           end
@@ -1426,10 +1428,12 @@ defmodule EHLSTest do
         use EHLS
         defmodule Inner do
           use EHLS
-          defhls f(x :: u8) :: u8 do
+          @spec f(u8) :: u8
+          def f(x) do
             x + 1
           end
         end
+        @spec mine(stream(u8)) :: stream(u8)
         definstance mine(x), on: :cpu do
           x |> map(&__MODULE__.Inner.f/1)
         end
@@ -1443,19 +1447,22 @@ defmodule EHLSTest do
       Code.compile_string("""
       defmodule TupleA do
         use EHLS
-        defhls step(x :: u8, {a, b} :: tuple(u8, 2)) :: {u8, tuple(u8, 2)} do
-          {a + b, {b, x}}
+        @spec step(u8, tuple(u8, 2)) :: {[u8], tuple(u8, 2)}
+        def step(x, {a, b}) do
+          {[a + b], {b, x}}
         end
       end
       defmodule TupleB do
         use EHLS
 
-        defhls step(x :: u8, {a, b} :: tuple(u8, 2)) :: {u8, tuple(u8, 2)} do
-          {a + b, {b, x}}
+        @spec step(u8, tuple(u8, 2)) :: {[u8], tuple(u8, 2)}
+        def step(x, {a, b}) do
+          {[a + b], {b, x}}
         end
       end
       defmodule TupleUser do
         use EHLS
+        @spec mine(stream(u8)) :: stream(u8)
         definstance mine(x), on: :cpu do
           x |> transform({0, 0}, &TupleA.step/2) |> transform({0, 0}, &TupleB.step/2)
         end
@@ -1470,18 +1477,21 @@ defmodule EHLSTest do
         Code.compile_string("""
         defmodule LitA do
           use EHLS
-          defhls f(x :: u8) :: u8 do
+          @spec f(u8) :: u8
+          def f(x) do
             if is_integer(1), do: x + 1, else: x + 2
           end
         end
         defmodule LitB do
           use EHLS
-          defhls f(x :: u8) :: u8 do
+          @spec f(u8) :: u8
+          def f(x) do
             if is_integer(1.0), do: x + 1, else: x + 2
           end
         end
         defmodule LitUser do
           use EHLS
+          @spec mine(stream(u8)) :: stream(u8)
           definstance mine(x), on: :cpu do
             x |> map(&LitA.f/1) |> map(&LitB.f/1)
           end
@@ -1490,34 +1500,17 @@ defmodule EHLSTest do
       end
     end
 
-    test "a parameter's default leaves no arity out: Mod.f() is the plain f/0" do
-      Code.compile_string("""
-      defmodule DefaultProvider do
-        use EHLS
-        defhls f(x :: u8 \\\\ 0) :: u8 do
-          x + 1
-        end
-        def f(), do: 42
-      end
-      defmodule DefaultUser do
-        use EHLS
-        defhls g(x :: u8) :: u8 do
-          x + DefaultProvider.f()
-        end
-      end
-      """, "default.ex")
-
-      assert DefaultUser.g(1) == 43
-    end
-
-    test "a defhls name with __ is kept for the circuits EHLS makes" do
-      assert_raise CompileError, ~r/defhls step__s: a name with __ is kept for the circuits EHLS makes/, fn ->
+    test "a name with __ is kept for the circuits EHLS makes" do
+      assert_raise CompileError, ~r/a name with __ is kept for the circuits EHLS makes/, fn ->
         Code.compile_string("""
         defmodule Reserved do
           use EHLS
-          defhls step__s(x :: u8) :: u8 do
+          @spec step__s(u8) :: u8
+          def step__s(x) do
             x
           end
+          @spec i(stream(u8)) :: stream(u8)
+          definstance i(xs), do: map(xs, &step__s/1)
         end
         """, "reserved.ex")
       end
@@ -1528,18 +1521,21 @@ defmodule EHLSTest do
         Code.compile_string("""
         defmodule NamesA do
           use EHLS
-          defhls pick?(x :: u8) :: u8 do
+          @spec pick?(u8) :: u8
+          def pick?(x) do
             x
           end
         end
         defmodule NamesB do
           use EHLS
-          defhls pick!(x :: u8) :: u8 do
+          @spec pick!(u8) :: u8
+          def pick!(x) do
             x + 1
           end
         end
         defmodule NamesUser do
           use EHLS
+          @spec mine(stream(u8)) :: stream(u8)
           definstance mine(x), on: :cpu do
             x |> map(&NamesA.pick?/1) |> map(&NamesB.pick!/1)
           end
@@ -1549,13 +1545,15 @@ defmodule EHLSTest do
     end
 
     test "a captured function's name both here and in its module stops the compile" do
-      assert_raise CompileError, ~r/RemoteLib4's functions used here come with its defhls functions, and RemoteUser4 has odd\? too/, fn ->
+      assert_raise CompileError, ~r/RemoteLib4's functions used here come with its other ones, and RemoteUser4 has odd\? too/, fn ->
         Code.compile_string(String.replace(@remote_lib, "RemoteLib", "RemoteLib4") <> """
         defmodule RemoteUser4 do
           use EHLS
-          defhls odd?(x :: u16) :: u1 do
+          @spec odd?(u16) :: u1
+          def odd?(x) do
             x &&& 1
           end
+          @spec mine(stream(u16)) :: stream(u1)
           definstance mine(x), on: :cpu do
             x |> map(&RemoteLib4.odd?/1)
           end
@@ -1573,25 +1571,33 @@ defmodule EHLSTest do
         Code.compile_string("""
         defmodule #{mod} do
           use EHLS
-          defhls double(x :: s16) :: s18 do
+          import EHLS.Stream
+          @spec double(s16) :: s18
+          def double(x) do
             x * 2
           end
-          defhls sum(x :: s16, s :: s32) :: {s32, s32} do
-            {s + x, s + x}
+          @spec sum(s16, s32) :: {[s32], s32}
+          def sum(x, s) do
+            {[s + x], s + x}
           end
-          defhls scaled(x :: s16, k :: u8) :: s32 do
+          @spec scaled(s16, u8) :: s32
+          def scaled(x, k) do
             x * k
           end
-          defhls every2(x :: s16, on :: u1) :: {[s16], u1} do
+          @spec every2(s16, u1) :: {[s16], u1}
+          def every2(x, on) do
             if on == 1, do: {[x], 0}, else: {[], 1}
           end
-          defhls upto3(x :: s16, n :: u2) :: {list(s16, 3), u2} do
-            {if(n == 0, do: [], else: if(n == 1, do: [x], else: [x, -x | if(n == 3, do: [n], else: [])])), n + 1}
+          @spec upto3(s16, u2) :: {list(s16, 3), u2}
+          def upto3(x, n) do
+            {if(n == 0, do: [], else: if(n == 1, do: [x], else: [x, -x | if(n == 3, do: [n], else: [])])), n + 1 &&& 3}
           end
-          defhls avg(w :: tuple(s16, 2)) :: s18 do
+          @spec avg(tuple(s16, 2)) :: s18
+          def avg(w) do
             elem(w, 0) + elem(w, 1)
           end
-          defhls tup(x :: s16) :: {s16, s16} do
+          @spec tup(s16) :: {s16, s16}
+          def tup(x) do
             {x, -x}
           end
           #{source}
@@ -1605,49 +1611,56 @@ defmodule EHLSTest do
     test "on the CPU: a list in, a list out, from the initial state each call" do
       m =
         streams("""
-        defhls doubled(x :: stream(s16)) :: stream(s18) do
+        @spec doubled(stream(s16)) :: stream(s18)
+        def doubled(x) do
           x |> map(&double/1)
         end
-        defhls running(x :: stream(s16)) :: stream(s32) do
+        @spec running(stream(s16)) :: stream(s32)
+        def running(x) do
           x |> transform(0, &sum/2)
         end
-        defhls from_ten(x :: stream(s16)) :: stream(s32) do
+        @spec from_ten(stream(s16)) :: stream(s32)
+        def from_ten(x) do
           x |> transform(10, &sum/2)
         end
-        defhls with_level(x :: stream(s16), k :: u8) :: stream(s32) do
+        @spec with_level(stream(s16), u8) :: stream(s32)
+        def with_level(x, k) do
           x |> map(&scaled(&1, k))
         end
-        defhls halves(x :: stream(s16)) :: stream(s16) do
+        @spec halves(stream(s16)) :: stream(s16)
+        def halves(x) do
           x |> transform(0, &every2/2)
         end
-        defhls windowed(x :: stream(s16)) :: stream(s18) do
+        @spec windowed(stream(s16)) :: stream(s18)
+        def windowed(x) do
           x |> chunk_every(2, 2, :discard) |> map(&avg/1)
         end
-        defhls nested(x :: stream(s16)) :: stream(s32) do
+        @spec nested(stream(s16)) :: stream(s32)
+        def nested(x) do
           x |> halves() |> running()
         end
-        defhls tuples(x :: stream(s16)) :: stream({s16, s16}) do
-          x |> tup()
+        @spec tuples(stream(s16)) :: stream({s16, s16})
+        def tuples(x) do
+          x |> map(&tup/1)
         end
-        defhls lists(x :: stream(s16)) :: stream(s32) do
+        @spec lists(stream(s16)) :: stream(s32)
+        def lists(x) do
           x |> transform(0, &upto3/2) |> transform(0, &sum/2)
         end
         """)
 
-      assert m.doubled([1, -2, 3]) == [2, -4, 6]
-      assert m.doubled([]) == []
-      # wrapped to the argument's type, as a function's
-      assert m.doubled([0x18000]) == [-65536]
-      assert m.running([1, 2, 3]) == [1, 3, 6]
-      assert m.running([1, 2, 3]) == [1, 3, 6]
-      assert m.from_ten([1, 2]) == [11, 13]
-      assert m.with_level([1, 2], 3) == [3, 6]
-      assert m.halves([1, 2, 3, 4, 5]) == [2, 4]
-      assert m.windowed([1, 2, 3, 4]) == [3, 7]
-      assert m.nested([1, 2, 3, 4]) == [2, 6]
-      assert m.tuples([1, -2]) == [{1, -1}, {-2, 2}]
+      assert Enum.to_list(m.doubled([1, -2, 3])) == [2, -4, 6]
+      assert Enum.to_list(m.doubled([])) == []
+      assert Enum.to_list(m.running([1, 2, 3])) == [1, 3, 6]
+      assert Enum.to_list(m.running([1, 2, 3])) == [1, 3, 6]
+      assert Enum.to_list(m.from_ten([1, 2])) == [11, 13]
+      assert Enum.to_list(m.with_level([1, 2], 3)) == [3, 6]
+      assert Enum.to_list(m.halves([1, 2, 3, 4, 5])) == [2, 4]
+      assert Enum.to_list(m.windowed([1, 2, 3, 4])) == [3, 7]
+      assert Enum.to_list(m.nested([1, 2, 3, 4])) == [2, 6]
+      assert Enum.to_list(m.tuples([1, -2])) == [{1, -1}, {-2, 2}]
       # an output list: none, one, two, three elements (2, 3 -3, 4 -4 3), then none again; their running sum
-      assert m.lists([1, 2, 3, 4, 5]) == [2, 5, 2, 6, 2, 5]
+      assert Enum.to_list(m.lists([1, 2, 3, 4, 5])) == [2, 5, 2, 6, 2, 5]
     end
 
     test "in an instance: its stages in place, one circuit per use" do
@@ -1656,35 +1669,43 @@ defmodule EHLSTest do
 
       streams(
         """
-        defhls running(x :: stream(s16)) :: stream(s32) do
+        @spec running(stream(s16)) :: stream(s32)
+        def running(x) do
           x |> transform(0, &sum/2)
         end
-        defhls windowed(x :: stream(s16)) :: stream(s18) do
+        @spec windowed(stream(s16)) :: stream(s18)
+        def windowed(x) do
           x |> chunk_every(2, 2, :discard) |> map(&avg/1)
         end
+        @spec a(stream(s16)) :: :ok
         definstance a(x) do
           x |> running() |> run()
         end
         definstance b do
-          ticks(10) |> low16() |> windowed() |> widen() |> windowed2() |> run()
+          ticks(10) |> map(&low16/1) |> windowed() |> map(&widen/1) |> map(&windowed2/1) |> run()
         end
-        defhls low16(x :: u32) :: s16 do
+        @spec low16(u32) :: s16
+        def low16(x) do
           x
         end
-        defhls widen(x :: s18) :: s16 do
+        @spec widen(s18) :: s16
+        def widen(x) do
           x
         end
-        defhls windowed2(x :: s16) :: s16 do
+        @spec windowed2(s16) :: s16
+        def windowed2(x) do
           x
         end
+        @spec twice(stream(s16)) :: stream(s32)
         definstance twice(x) do
-          x |> running() |> low() |> running()
+          x |> running() |> map(&low/1) |> running()
         end
-        defhls low(x :: s32) :: s16 do
+        @spec low(s32) :: s16
+        def low(x) do
           x
         end
         """,
-        %{"EHLS_SOC" => "litex", "EHLS_RUNTIME" => "atomvm", "EHLS_OUT_DIR" => hw}
+        %{"EHLS_SOC" => "litex", "EHLS_RUNTIME" => "EHLS.TestRuntime", "EHLS_OUT_DIR" => hw}
       )
 
       priv = :code.priv_dir(:elixir_hls) |> to_string()
@@ -1700,16 +1721,12 @@ defmodule EHLSTest do
 
     test "what cannot be stops the compile" do
       for {source, msg} <- [
-            {"defhls f(x :: stream(s16)) :: stream(s16) do\nticks(1) |> tup()\nend", ~r/the body starts with its argument x/},
-            {"defhls f(x :: stream(s16)) :: stream(s16) do\nx\nend", ~r/nothing happens to x/},
-            {"defhls f(x :: stream(s16)) :: stream(s16) do\nx |> hold(:v)\nend", ~r/hold is a block, which cannot run on the CPU/},
-            {"defhls f(x :: stream(s16)) :: stream(s16) do\nx |> map(&double/1)\nend", ~r/gives s16 and its last stage gives s18/},
-            {"defhls f(x :: stream(s32)) :: stream(s32) do\nx |> map(&double/1)\nend", ~r/takes s32 and its first stage takes s16/},
-            {"defhls f(x :: stream(s16)) :: stream(s18) do\nx |> map(&double/1)\nend\ndefinstance i do\nticks(1) |> f() |> run()\nend", ~r/ticks gives u32 and f|ticks gives u32 and double takes s16/},
-            {"defhls f(x :: stream(s16)) :: stream(s18) do\nx |> map(&double/1)\nend\ndefhls g(x :: s16) :: s16 do\nf(x)\nend", ~r/cannot call f/},
-            # a named state read by that name: used twice, the names meet, at the compile
-            {"defhls f(x :: stream(s16)) :: stream(s32) do\nx |> transform(0, &sum/2, name: :total)\nend\ndefhls l(x :: s32) :: s16 do\nx\nend\ndefinstance i(y) do\ny |> f() |> l() |> f()\nend", ~r/total/},
-            {"defhls f(x :: stream(s16)) :: stream(s18) do\nx |> map(&double/1)\nend\ndefinstance i(y) do\ny |> f(1) |> run()\nend", ~r/takes its stream from the stage before it/}
+            {"@spec f(stream(s16)) :: stream(s16)\ndef f(x) do\nx\nend\n@spec i(stream(s16)) :: :ok\ndefinstance i(y) do\ny |> f() |> run()\nend", ~r/nothing happens to x/},
+            {"@spec f(stream(s16)) :: stream(s16)\ndef f(x) do\nx |> map(&double/1)\nend\n@spec i(stream(s16)) :: :ok\ndefinstance i(y) do\ny |> f() |> run()\nend", ~r/gives s16 and its last stage gives s18/},
+            {"@spec f(stream(s32)) :: stream(s32)\ndef f(x) do\nx |> map(&double/1)\nend\n@spec i(stream(s32)) :: :ok\ndefinstance i(y) do\ny |> f() |> run()\nend", ~r/takes s32 and its first stage takes s16/},
+            {"@spec f(stream(s16)) :: stream(s18)\ndef f(x) do\nx |> map(&double/1)\nend\ndefinstance i do\nticks(1) |> f() |> run()\nend", ~r/ticks gives u32 and f|ticks gives u32 and double takes s16/},
+            {"@spec f(stream(s16)) :: stream(s18)\ndef f(x) do\nx |> map(&double/1)\nend\n@spec g(s16) :: s16\ndef g(x) do\nf(x)\nend\n@spec i(stream(s16)) :: :ok\ndefinstance i(y) do\ny |> map(&g/1) |> run()\nend", ~r/cannot call f/},
+            {"@spec f(stream(s16)) :: stream(s18)\ndef f(x) do\nx |> map(&double/1)\nend\n@spec i(stream(u8)) :: :ok\ndefinstance i(y) do\ny |> f(1) |> run()\nend", ~r/takes its stream from the stage before it/}
           ] do
         assert_raise CompileError, msg, fn -> streams(source) end
       end
@@ -1724,17 +1741,21 @@ defmodule EHLSTest do
         Code.compile_string("""
         defmodule #{mod} do
           use EHLS
-          defhls gray(x :: u32) :: u16 do
+          @spec gray(u32) :: u16
+          def gray(x) do
             x + 1
           end
-          defhls two(x :: {u32, u32}) :: u32 do
+          @spec two({u32, u32}) :: u32
+          def two(x) do
             {a, b} = x
             a + b
           end
-          defhls every_other(x :: u32, on :: u1) :: {[u32], u1} do
+          @spec every_other(u32, u1) :: {[u32], u1}
+          def every_other(x, on) do
             if on == 1, do: {[x], 0}, else: {[], 1}
           end
-          defhls fir(w :: tuple(s16, 4)) :: s16 do
+          @spec fir(tuple(s16, 4)) :: s16
+          def fir(w) do
             elem(w, 0) + elem(w, 3)
           end
           #{source}
@@ -1757,9 +1778,11 @@ defmodule EHLSTest do
     test "the argument is the input, a stream at the end the output" do
       [both, sink, source, closed] =
         description("""
+        @spec a_both(stream(u32)) :: stream(u16)
         definstance a_both(pixels), buffer: 64 do
           pixels |> map(&gray/1)
         end
+        @spec b_sink(stream(u32)) :: :ok
         definstance b_sink(samples) do
           samples |> map(&gray/1) |> hold(:v)
         end
@@ -1786,9 +1809,11 @@ defmodule EHLSTest do
       m =
         instance(
           """
+          @spec both(stream(u32)) :: stream(u16)
           definstance both(x) do
             x |> map(&gray/1)
           end
+          @spec sink(stream(u32)) :: :ok
           definstance sink(x) do
             x |> map(&gray/1) |> hold(:v)
           end
@@ -1799,7 +1824,7 @@ defmodule EHLSTest do
             ticks(10) |> map(&gray/1) |> run()
           end
           """,
-          %{"EHLS_SOC" => "litex", "EHLS_RUNTIME" => "atomvm"}
+          %{"EHLS_SOC" => "litex", "EHLS_RUNTIME" => "EHLS.TestRuntime"}
         )
 
       f = fn name, args -> function_exported?(m, name, args) end
@@ -1815,12 +1840,12 @@ defmodule EHLSTest do
 
     test "what cannot work stops the compile" do
       for {source, msg} <- [
-            {"definstance gray(x) do\nx |> map(&two/1)\nend", ~r/a defhls of this module has that name/},
-            {"definstance out(out) do\nout |> map(&gray/1)\nend", ~r/cannot be called out/},
-            {"definstance f(a, b) do\na |> map(&gray/1)\nend", ~r/nothing happens to b/},
-            {"definstance f(x) do\nticks(10) |> map(&gray/1)\nend", ~r/nothing happens to x/},
-            {"definstance f(x) do\nx\nend", ~r/nothing happens to x/},
-            {"definstance f(x) do\nx |> ticks(10)\nend", ~r/ticks takes nothing/},
+            {"@spec gray(stream({u32, u32})) :: stream(u32)\ndefinstance gray(x) do\nx |> map(&two/1)\nend", ~r/a function of this module has that name/},
+            {"@spec out(stream(u32)) :: stream(u16)\ndefinstance out(out) do\nout |> map(&gray/1)\nend", ~r/cannot be called out/},
+            {"@spec f(stream(u32), stream(u32)) :: stream(u16)\ndefinstance f(a, b) do\na |> map(&gray/1)\nend", ~r/nothing happens to b/},
+            {"@spec f(stream(u32)) :: stream(u16)\ndefinstance f(x) do\nticks(10) |> map(&gray/1)\nend", ~r/nothing happens to x/},
+            {"@spec f(stream(u32)) :: stream(u16)\ndefinstance f(x) do\nx\nend", ~r/nothing happens to x/},
+            {"@spec f(stream(u32)) :: stream(u16)\ndefinstance f(x) do\nx |> ticks(10)\nend", ~r/ticks takes nothing/},
             {"definstance f do\nmap(&gray/1)\nend", ~r/gray takes a stream, and nothing comes before it/},
             {"definstance f, buffer: -1 do\nticks(1)\nend", ~r/number of elements/},
             {"definstance f, buffer: 8 do\nticks(1) |> run()\nend", ~r/is about a result/},
@@ -1830,18 +1855,21 @@ defmodule EHLSTest do
         assert_raise CompileError, msg, fn -> instance(source) end
       end
 
-      assert_raise CompileError, ~r/a defhls of this module has that name/, fn ->
+      assert_raise CompileError, ~r/a function of this module has that name/, fn ->
         with_env(%{"EHLS_SOC" => "litex"}, fn ->
           Code.compile_string("""
           defmodule NameClashCase do
             use EHLS
-            defhls g(x :: u32) :: u32 do
+            @spec g(u32) :: u32
+            def g(x) do
               x
             end
+            @spec h(stream(u32)) :: stream(u32)
             definstance h(x) do
               x |> map(&g/1)
             end
-            defhls h(x :: u32) :: u32 do
+            @spec h(u32) :: u32
+            def h(x) do
               x
             end
           end
@@ -1864,14 +1892,12 @@ defmodule EHLSTest do
       assert rate.("chunk_every(4, 6, :discard) |> map(&fir/1)") == {1, 6}
       assert rate.("g() |> transform(0, &e/2)") == nil
       assert rate.("g() |> blk()") == nil
-      assert EHLS.__out_size__(<<0::96>>, [], 1, 1, 4) == 3
-      assert EHLS.__out_size__(<<0::128>>, [], 1, 4, 4) == 1
-      assert EHLS.__out_size__(<<0::128>>, [out: 20], 0, 0, 4) == 20
-      assert EHLS.__out_size__(<<0::24>>, [], 1, 1, 1) == 3
-      assert EHLS.__out_size__(<<0::72>>, [], 1, 1, 3) == 3
-      assert_raise ArgumentError, fn -> EHLS.__out_size__(<<0::24>>, [], 1, 1, 2) end
-      assert_raise ErlangError, ~r/out_size_needed/, fn -> EHLS.__out_size__(<<0::32>>, [], 0, 0, 4) end
-      assert_raise ArgumentError, fn -> EHLS.__out_size__(<<0::32>>, [], 1, 4, 4) end
+      assert EHLS.__out_size__([], <<0::96>>, 4, 1) == 3
+      assert EHLS.__out_size__([], [1, 2, 3], 4, 2) == 6
+      assert EHLS.__out_size__([out: 20], <<0::128>>, 4, nil) == 20
+      assert EHLS.__out_size__([], <<0::72>>, 3, 1) == 3
+      assert_raise ArgumentError, fn -> EHLS.__out_size__([], <<0::24>>, 2, 1) end
+      assert_raise ErlangError, ~r/out_size_needed/, fn -> EHLS.__out_size__([], <<0::32>>, 4, nil) end
     end
 
     # what the driver does, for the code on the CPU
@@ -1928,31 +1954,39 @@ defmodule EHLSTest do
 
   describe "lists at the CPU ends" do
     test "pack and unpack: the packed format, values wrapped to their type, tuples as tuples" do
-      for {layout, values, bin} <- [
-            {8, [0, 255, 256, -1], <<0, 255, 0, 255>>},
-            {-16, [-1, 32767, 32768], <<255, 255, 255, 127, 0, 128>>},
-            {-18, [-1, 131_071, 131_072], <<255, 255, 255, 255, 255, 255, 1, 0, 0, 0, 254, 255>>},
-            {32, [0xDEADBEEF], <<0xEF, 0xBE, 0xAD, 0xDE>>},
-            {64, [0xFFFF_FFFF_FFFF_FFFF], :binary.copy(<<255>>, 8)},
-            {-64, [-2], <<254>> <> :binary.copy(<<255>>, 7)},
-            {{8, -16}, [{1, -2}], <<1, 254, 255>>},
-            {{1, {-18, 20}}, [{3, {-1, 1}}], <<1, 255, 255, 255, 255, 1, 0, 0, 0>>}
+      for {type, values, bin} <- [
+            {:u8, [0, 255, 256, -1], <<0, 255, 0, 255>>},
+            {:s16, [-1, 32767, 32768], <<255, 255, 255, 127, 0, 128>>},
+            {:s18, [-1, 131_071, 131_072], <<255, 255, 255, 255, 255, 255, 1, 0, 0, 0, 254, 255>>},
+            {:u32, [0xDEADBEEF], <<0xEF, 0xBE, 0xAD, 0xDE>>},
+            {:u64, [0xFFFF_FFFF_FFFF_FFFF], :binary.copy(<<255>>, 8)},
+            {:s64, [-2], <<254>> <> :binary.copy(<<255>>, 7)},
+            {{:u8, :s16}, [{1, -2}], <<1, 254, 255>>},
+            {{:u1, {:s18, :u20}}, [{3, {-1, 1}}], <<1, 255, 255, 255, 255, 1, 0, 0, 0>>}
           ] do
-        assert EHLS.pack(values, layout) == bin
+        assert EHLS.pack(values, type) == bin
       end
 
-      assert EHLS.unpack(<<255, 255, 255, 127, 0, 128>>, -16) == [-1, 32767, -32768]
-      assert EHLS.unpack(:binary.copy(<<255>>, 8), 64) == [0xFFFF_FFFF_FFFF_FFFF]
-      assert EHLS.unpack(<<1, 254, 255, 2, 0, 128>>, {8, -16}) == [{1, -2}, {2, -32768}]
+      assert EHLS.unpack(<<255, 255, 255, 127, 0, 128>>, :s16) == [-1, 32767, -32768]
+      assert EHLS.unpack(:binary.copy(<<255>>, 8), :u64) == [0xFFFF_FFFF_FFFF_FFFF]
+      assert EHLS.unpack(<<1, 254, 255, 2, 0, 128>>, {:u8, :s16}) == [{1, -2}, {2, -32768}]
       # the circuit may leave the upper bits of a scalar as it likes: only its own bits are read
-      assert EHLS.unpack(<<255, 255, 3, 0>>, -18) == [-1]
-      assert EHLS.unpack(<<>>, 8) == []
-      assert EHLS.pack([], {8, 8}) == <<>>
+      assert EHLS.unpack(<<255, 255, 3, 0>>, :s18) == [-1]
+      assert EHLS.unpack(<<>>, :u8) == []
+      assert EHLS.pack([], {:u8, :u8}) == <<>>
 
-      assert_raise ArgumentError, fn -> EHLS.unpack(<<1, 2>>, {8, -16}) end
-      assert_raise ArgumentError, fn -> EHLS.pack([{1, 2, 3}], {8, -16}) end
-      assert_raise ArgumentError, fn -> EHLS.pack([:a], 8) end
-      assert_raise ArgumentError, fn -> EHLS.pack([1 | 2], 8) end
+      assert_raise ArgumentError, fn -> EHLS.unpack(<<1, 2>>, {:u8, :s16}) end
+      assert_raise ArgumentError, fn -> EHLS.pack([{1, 2, 3}], {:u8, :s16}) end
+      assert_raise ArgumentError, fn -> EHLS.pack([:a], :u8) end
+      assert_raise ArgumentError, fn -> EHLS.pack([1 | 2], :u8) end
+
+      # a type is written as in endpoints/1; as a number, bits negative when signed, it was before 0.4.0
+      for {type, message} <- [{-16, "a type is written :s16, not -16"}, {{:s8, 8}, "a type is written :u8, not 8"}, {:u65, ":u65 is no type of an element"},
+                              {:s0, ":s0 is no type"}, {:unsigned, ":unsigned is no type"}, {:u08, ":u08 is no type"}, {nil, "nil is no type"}, {"s16", "\"s16\" is no type"}] do
+        for call <- [fn -> EHLS.pack([], type) end, fn -> EHLS.unpack(<<>>, type) end, fn -> EHLS.Memory.load(<<1>>, type) end],
+            do: assert(Exception.message(assert_raise(ArgumentError, call)) =~ message)
+      end
+
       assert EHLS.layout({:tuple, [{8, false}, {:tuple, [{18, true}]}]}) == {8, {-18}}
       assert EHLS.layout(:any) == 32
     end
@@ -1963,10 +1997,28 @@ defmodule EHLSTest do
       defmodule :hwstream do
         def pipe_enable(_p, _on), do: :ok
         def end_cancel(_e), do: :ok
-        def pack(list, layout), do: EHLS.pack(list, layout)
-        def unpack(bin, layout), do: EHLS.unpack(bin, layout)
+        def pack(list, layout), do: EHLS.Packing.pack(list, layout)
+        def unpack(bin, layout), do: EHLS.Packing.unpack(bin, layout)
 
-        def end_request(_e, _p, name, tag, bytes) do
+        # (:feed: what a circuit has to give, as much of it for each request; it waits where that is not there)
+        def end_request(e, p, name, tag, bytes) do
+          case Process.get(:feed) do
+            nil ->
+              echo(e, p, name, tag, bytes)
+
+            feed ->
+              Process.put(:asked, [bytes | Process.get(:asked, [])])
+              {answer, answers} = List.pop_at(Process.get(:answers, []), 0, :ok)
+              Process.put(:answers, answers)
+              with :ok <- answer, <<now::binary-size(bytes), rest::binary>> <- feed do
+                Process.put(:feed, rest)
+                send(self(), {name, tag, now})
+              end
+              answer
+          end
+        end
+
+        defp echo(_e, _p, name, tag, bytes) do
           case Process.get(:sent) do
             nil -> Process.put(:wanted, {name, tag, bytes})
             bin -> send(self(), {name, tag, binary_part(bin, 0, bytes)})
@@ -1993,28 +2045,95 @@ defmodule EHLSTest do
       defmodule :hw_kernels do
         def pipeline(_), do: 0
         def cpu_end(_, _), do: 0
+        def cpu_ends(_), do: [0]
       end
       """)
 
-      with_env(%{"EHLS_SOC" => "litex", "EHLS_RUNTIME" => "atomvm"}, fn ->
+      with_env(%{"EHLS_SOC" => "litex", "EHLS_RUNTIME" => "EHLS.TestRuntime"}, fn ->
         Code.compile_string("""
         defmodule ListEndsCase do
           use EHLS
-          defhls same(x :: s16) :: s16 do
+          @spec same(s16) :: s16
+          def same(x) do
             x
           end
-          defhls swap(x :: {u8, s16}) :: {u8, s16} do
+          @spec swap({u8, s16}) :: {u8, s16}
+          def swap(x) do
             x
           end
+          @spec s(stream(s16)) :: stream(s16)
           definstance s(x) do
             x |> map(&same/1)
           end
+          @spec t(stream({u8, s16})) :: stream({u8, s16})
           definstance t(x) do
             x |> map(&swap/1)
           end
+          @spec sink(stream(s16)) :: :ok
           definstance sink(x) do
             x |> map(&same/1) |> run()
           end
+          @spec total(u8, u16) :: u16
+          def total(x, acc), do: x + acc
+          @spec sum(list(u8)) :: u16
+          def sum(xs), do: Enum.reduce(xs, 0, &total/2)
+          @spec product(list({u8, s16}, 4), list(u8)) :: u16
+          def product(a, b), do: Enum.zip_reduce(b, a, 0, fn x, {y, _}, acc -> acc + x * y end)
+          @spec sums(stream(list(u8))) :: stream(u16)
+          definstance sums(xs), do: xs |> map(&sum/1)
+          @spec products(stream(list(u8)), stream(list({u8, s16}, 4))) :: stream(u16)
+          definstance products(b, a), do: zip_with(a, b, &product/2)
+          @spec one(u8) :: u8
+          def one(x), do: x
+          @spec both(u8, u16) :: u17
+          def both(x, y), do: x + y
+          @spec beside(stream(list(u8)), stream(u8)) :: stream(u17)
+          definstance beside(xs, ys), do: zip_with(ys |> map(&one/1), xs |> map(&sum/1), &both/2)
+          @spec piece({u8, u8, u8}) :: u8
+          def piece({x, _, _}), do: x
+          @spec pieces(stream({u8, u8, u8})) :: stream(list(u8, 2))
+          definstance pieces(xs), do: xs |> map(&piece/1) |> chunk_every(2)
+          @spec low(list(u32)) :: list(u8)
+          def low(xs), do: Enum.map(xs, &(&1 &&& 255))
+          @spec lows(stream(list(u32))) :: stream(list(u8))
+          definstance lows(xs), do: xs |> map(&low/1)
+          @spec larger(u8, u8) :: u8
+          def larger(x, y), do: max(x, y)
+          @spec scaled(list(u32), list(u8, 4)) :: list(u8)
+          def scaled(xs, ws) do
+            most = Enum.reduce(ws, 0, &larger/2)
+            Enum.map(xs, &(&1 + most &&& 255))
+          end
+          @spec scales(stream(list(u32)), stream(list(u8, 4))) :: stream(list(u8))
+          definstance scales(xs, ws), do: zip_with(xs, ws, &scaled/2)
+          @spec lows_of(stream(list(u32))) :: stream(u8)
+          definstance lows_of(xs), do: xs |> map(&low/1) |> concat()
+          # lists as long as the values say
+          @spec up_to(u8) :: list(u8)
+          def up_to(n), do: for(i <- 1..n//1, do: i)
+          @spec in_twos(list(u8)) :: list(u8)
+          def in_twos(xs), do: xs |> Enum.chunk_every(2) |> Enum.map(fn part -> Enum.reduce(part, 0, &larger/2) end)
+          @spec made(stream(u8)) :: stream(list(u8))
+          definstance made(ns), do: ns |> map(&up_to/1)
+          @spec twos(stream(list(u32))) :: stream(list(u8))
+          definstance twos(xs), do: xs |> map(&low/1) |> map(&in_twos/1)
+          @spec piece_twos(stream({u8, u8, u8})) :: stream(list(u8))
+          definstance piece_twos(xs), do: xs |> map(&piece/1) |> chunk_every(3) |> map(&in_twos/1)
+          @spec scaled_twos(stream(list(u32)), stream(list(u8, 4))) :: stream(list(u8))
+          definstance scaled_twos(xs, ws), do: zip_with(xs, ws, &scaled/2) |> map(&in_twos/1)
+          @spec cut(stream(u8)) :: stream(u16)
+          definstance cut(xs), do: xs |> map(&one/1) |> chunk_every(3) |> map(&sum/1)
+          @spec made_all(stream(u8)) :: stream(u8)
+          definstance made_all(ns), do: ns |> map(&up_to/1) |> concat()
+          # called as the functions they place
+          @spec one_sum(list(u8)) :: u16
+          definstance one_sum(xs), do: sum(xs)
+          @spec one_low(list(u32)) :: list(u8)
+          definstance one_low(xs), do: low(xs)
+          @spec one_made(u8) :: list(u8)
+          definstance one_made(n), do: up_to(n)
+          @spec one_scaled_twos(list(u32), list(u8, 4)) :: list(u8)
+          definstance one_scaled_twos(xs, ws), do: in_twos(scaled(xs, ws))
         end
         """)
       end)
@@ -2045,6 +2164,110 @@ defmodule EHLSTest do
       assert ListEndsCase.s(:send, :x, 1) == {:error, :full}
       assert Process.get(:pushed) == [[0xFFFE], [0xFFFE01], [4464]]
       refute_received {:s, :x, :sent}
+      # an input of lists: each its length, in as many elements as that takes, and its elements
+      assert run.(fn -> ListEndsCase.sums([[1, 2], [], [3]], out: 3) end) |> length() == 3
+      assert run.(fn -> ListEndsCase.sums(:in, [[1, 2], [], [3]]) end) == :ok
+      assert Process.get(:sent) == <<2, 0, 0, 0, 1, 2, 0, 0, 0, 0, 1, 0, 0, 0, 3>>
+      assert run.(fn -> ListEndsCase.sums(:send, :xs, [[9]]) end) == :ok
+      assert Process.get(:sent) == <<1, 0, 0, 0, 9>>
+      # (the instance's arguments in their order, whichever goes to the circuit first)
+      assert run.(fn -> ListEndsCase.products(:send, :a, [[{1, -2}], []]) end) == :ok
+      assert Process.get(:sent) == <<1, 0, 0, 0, 0, 0, 1, 254, 255, 0, 0, 0, 0, 0, 0>>
+      assert [_] = run.(fn -> ListEndsCase.products([[5, 6, 7]], [[{1, 2}, {3, 4}]], out: 1) end)
+      assert Process.get(:sent) == <<2, 0, 0, 0, 0, 0, 1, 2, 0, 3, 4, 0>>
+      # as many lists of each, and what comes out said
+      assert_raise ArgumentError, fn -> run.(fn -> ListEndsCase.products([[5]], [[{1, 2}], [{3, 4}]], out: 1) end) end
+      assert_raise ErlangError, ~r/out_size_needed/, fn -> run.(fn -> ListEndsCase.beside([[1, 2, 3], [4, 5]], [10, 20]) end) end
+      assert [_, _] = run.(fn -> ListEndsCase.beside([[1, 2, 3], [4, 5]], [10, 20], out: 2) end)
+      # an output of lists: {x, some, last} from the circuit
+      assert run.(fn -> ListEndsCase.pieces([{7, 1, 0}, {8, 1, 1}, {9, 1, 0}]) end) == [[7, 8]]
+      # (what was over goes with the next call)
+      assert Process.get(:sent) == nil
+      assert run.(fn -> ListEndsCase.pieces([]) end) == []
+      assert run.(fn -> ListEndsCase.pieces([{10, 1, 1}, {11, 1, 0}, {12, 1, 1}], as: :binary) end) == [<<9, 10>>, <<11, 12>>]
+      assert run.(fn -> ListEndsCase.pieces(<<7, 1, 0>>) end) == []
+      assert run.(fn -> ListEndsCase.pieces(:in, <<8, 1, 1>>) end) == :ok
+      assert Process.get(:sent) == <<7, 1, 0, 8, 1, 1>>
+      assert ListEndsCase.pieces(:out, 2, as: :list) == [[7, 8]]
+      assert run.(fn -> ListEndsCase.pieces([{1, 1, 0}]) end) == []
+      ListEndsCase.pieces(:stop)
+      ListEndsCase.pieces(:start)
+      assert run.(fn -> ListEndsCase.pieces([{2, 1, 0}, {3, 1, 1}]) end) == [[2, 3]]
+      # (the caller's `out:` stops within a list)
+      assert_raise ErlangError, ~r/list_not_ended/, fn -> run.(fn -> ListEndsCase.pieces([{7, 1, 0}], out: 1) end) end
+      ListEndsCase.pieces(:stop)
+      ListEndsCase.pieces(:start)
+      assert_raise ArgumentError, ~r/concat\(\)/, fn -> ListEndsCase.pieces(:request, :out, 3) end
+      # (as many as went in, which the call knows; not after concat())
+      assert_raise ErlangError, ~r/list_not_ended/, fn -> run.(fn -> ListEndsCase.lows([List.duplicate(0, 257)]) end) end
+      assert_raise ErlangError, ~r/list_not_ended/, fn -> run.(fn -> ListEndsCase.scales([List.duplicate(0, 257)], [[1]]) end) end
+      assert_raise ErlangError, ~r/out_size_needed/, fn -> run.(fn -> ListEndsCase.lows_of([[1]]) end) end
+
+      # lists of lengths the call does not know: as many elements asked for as lists have not ended, until all have, and never more
+      fed = fn lists, f ->
+        Process.put(:feed, EHLS.pack(EHLS.__lists__(lists, 0, 8, EHLS.Packing), {:u8, :u1, :u1}))
+        Process.put(:asked, [])
+        out = run.(f)
+        # (and nothing left for the next call)
+        assert Process.get(:feed) == ""
+        {out, Process.get(:asked) |> Enum.reverse() |> Enum.map(&div(&1, 3))}
+      end
+
+      lists = [[1, 2, 3], [], [1, 2], []]
+      assert fed.(lists, fn -> ListEndsCase.made([3, 0, 2, 0]) end) == {lists, [4, 2, 1]}
+      assert fed.(lists, fn -> ListEndsCase.made(<<3, 0, 2, 0>>) end) == {[<<1, 2, 3>>, "", <<1, 2>>, ""], [4, 2, 1]}
+      assert fed.(lists, fn -> ListEndsCase.made([3, 0, 2, 0], out: 7) end) == {lists, [7]}
+      assert fed.([], fn -> ListEndsCase.made([]) end) == {[], []}
+      assert fed.([[]], fn -> ListEndsCase.made([0], timeout: :infinity) end) == {[[]], [1]}
+      long = Enum.to_list(1..200)
+      assert {[^long], ones} = fed.([long], fn -> ListEndsCase.made([200]) end)
+      assert ones == List.duplicate(1, 200)
+      assert fed.([[2, 3], []], fn -> ListEndsCase.twos([[1, 2, 3], []]) end) == {[[2, 3], []], [2, 1]}
+      assert fed.([[2, 3], []], fn -> ListEndsCase.scaled_twos([[1, 2, 3], []], [[1], [2]]) end) == {[[2, 3], []], [2, 1]}
+      # (a list for every three values)
+      assert fed.([[2, 3], [5, 6]], fn -> ListEndsCase.piece_twos(for(i <- 1..6, do: {i, 0, 0})) end) == {[[2, 3], [5, 6]], [2, 1, 1]}
+      # one list in, one result out
+      assert fed.([[1, 2, 3]], fn -> ListEndsCase.one_low([257, 258, 259]) end) == {[1, 2, 3], [3]}
+      assert Process.get(:sent) == <<3::little-32, 257::little-32, 258::little-32, 259::little-32>>
+      assert fed.([[]], fn -> ListEndsCase.one_low([]) end) == {[], [1]}
+      assert fed.([[1, 2, 3]], fn -> ListEndsCase.one_low([1, 2, 3], as: :binary) end) == {<<1, 2, 3>>, [3]}
+      assert fed.([[1, 2]], fn -> ListEndsCase.one_low(<<1::little-32, 2::little-32>>) end) == {[1, 2], [2]}
+      assert fed.([[1, 2, 3]], fn -> ListEndsCase.one_made(3) end) == {[1, 2, 3], [1, 1, 1]}
+      assert Process.get(:sent) == <<3>>
+      assert fed.([[1, 2, 3]], fn -> ListEndsCase.one_made(3, out: 3) end) == {[1, 2, 3], [3]}
+      assert fed.([[2, 3]], fn -> ListEndsCase.one_scaled_twos([1, 2, 3], [1]) end) == {[2, 3], [1, 1]}
+      Process.put(:feed, <<6, 0>>)
+      assert run.(fn -> ListEndsCase.one_sum([1, 2, 3]) end) == 6
+      assert Process.get(:sent) == <<3::little-32, 1, 2, 3>>
+      Process.put(:feed, <<0, 0>>)
+      assert run.(fn -> ListEndsCase.one_sum([], as: :binary) end) == 0
+      assert Process.get(:feed) == ""
+      Process.delete(:sent)
+      # (one value more: a list goes in once it can be whole)
+      assert fed.([[2, 3]], fn -> ListEndsCase.piece_twos(for(i <- 1..5, do: {i, 0, 0})) end) == {[[2, 3]], [1, 1]}
+      assert Process.get(:sent) == <<1, 0, 0, 2, 0, 0, 3, 0, 0>>
+      assert fed.([[5, 6]], fn -> ListEndsCase.piece_twos([{6, 0, 0}]) end) == {[[5, 6]], [1, 1]}
+      assert Process.get(:sent) == <<4, 0, 0, 5, 0, 0, 6, 0, 0>>
+      # what comes of them is a value: all goes in, and the call counts
+      Process.put(:feed, <<6, 0>>)
+      assert run.(fn -> ListEndsCase.cut([1, 2, 3, 4, 5]) end) == [6]
+      assert Process.get(:sent) == <<1, 2, 3, 4, 5>>
+      Process.put(:feed, <<19, 0>>)
+      assert run.(fn -> ListEndsCase.cut([10]) end) == [19]
+      assert run.(fn -> ListEndsCase.cut([20, 30]) end) == []
+      Process.delete(:sent)
+      # an element that does not come: nothing of the call reaches the next one
+      Process.put(:feed, <<1, 1, 0>>)
+      assert_raise ErlangError, ~r/timeout/, fn -> ListEndsCase.made([3], timeout: 20) end
+      refute_received {:made, _, _}
+      # stopped by another process between two requests
+      Process.put(:feed, <<1, 1, 0>>)
+      Process.put(:answers, [:ok, :stopped])
+      assert_raise ErlangError, ~r/stopped/, fn -> ListEndsCase.made([3]) end
+      refute_received {:made, _, _}
+      Process.delete(:feed)
+      assert_raise ErlangError, ~r/out_size_needed/, fn -> run.(fn -> ListEndsCase.made_all([3]) end) end
+      for bad <- [[1, 2], <<1, 1, 1>>, [[1], 2]], do: assert_raise(ArgumentError, fn -> run.(fn -> ListEndsCase.sums(:in, bad) end) end)
       assert_raise ArgumentError, fn -> run.(fn -> ListEndsCase.s([1], as: :words) end) end
       assert_raise ArgumentError, fn -> run.(fn -> ListEndsCase.t([{1, 2, 3}]) end) end
     after
@@ -2065,22 +2288,26 @@ defmodule EHLSTest do
       Code.compile_string("""
       defmodule InstancesCase do
         use EHLS
-        defhls scale(x :: u32, k :: u8) :: u32 do
+        @spec scale(u32, u8) :: u32
+        def scale(x, k) do
           x * k
         end
-        defhls count(_x :: u32, n :: u32, step :: u8) :: {u32, u32} do
-          {n, n + step}
+        @spec count(u32, u32, u8) :: {[u32], u32}
+        def count(_x, n, step) do
+          {[n], n + step}
         end
         definstance a do
-          ticks(10) |> map(&scale(&1, k_a(:value))) |> transform(0, &count(&1, &2, 1), name: :n) |> hold(:v)
+          ticks(10) |> map(&scale(&1, k_a(:value))) |> transform(0, &count(&1, &2, 1)) |> hold(:v)
         end
         definstance b do
-          ticks(10) |> map(&scale(&1, k_b(:value))) |> transform(0, &count(&1, &2, k_a(:value)), name: :n) |> hold(:v)
+          ticks(10) |> map(&scale(&1, k_b(:value))) |> transform(0, &count(&1, &2, k_a(:value))) |> hold(:v)
         end
-        definstance k_a(v :: u8), initial: 2 do
+        @spec k_a(u8) :: u8
+        definstance k_a(v), initial: 2 do
           v
         end
-        definstance k_b(v :: u8), initial: 5 do
+        @spec k_b(u8) :: u8
+        definstance k_b(v), initial: 5 do
           v
         end
       end
@@ -2105,10 +2332,10 @@ defmodule EHLSTest do
            ] = args
 
     # on the CPU it is the plain function: the element, the state, the level
-    assert InstancesCase.count(7, 10, 3) == {10, 13}
+    assert InstancesCase.count(7, 10, 3) == {[10], 13}
 
     peeks = for p <- [a, b], st <- p["stages"], st["peek"] != nil, do: st["peek"]
-    assert peeks == [0, 1, 2, 3]
+    assert peeks == [0, 1]
     assert a["links"] == for(i <- 0..2, do: %{"from" => i, "to" => i + 1, "kind" => "stream", "type" => "u32"})
   end
 
@@ -2120,14 +2347,17 @@ defmodule EHLSTest do
       Code.compile_string("""
       defmodule PeeksCase do
         use EHLS
-        defhls two(_x :: u32, s :: {u32, u32}) :: {u32, {u32, u32}} do
+        @spec two(u32, {u32, u32}) :: {u32, {u32, u32}}
+        def two(_x, s) do
           {a, b} = s
           {a, {b, a + 1}}
         end
         definstance p do
-          ticks(10) |> transform({0, 0}, &two/2, name: :s) |> hold(:v)
+          {:ok, s} = EHLS.Agent.start_link({0, 0}, name: PeeksCase.S)
+          ticks(10) |> EHLS.Agent.get_and_update(s, &two/2) |> hold(:v)
         end
-        definstance k_hw(v :: u8) do
+        @spec k_hw(u8) :: u8
+        definstance k_hw(v) do
           v
         end
       end
@@ -2150,14 +2380,21 @@ defmodule EHLSTest do
         Code.compile_string("""
         defmodule #{name} do
           use EHLS
-          defhls count(_x :: u32, n :: u16) :: {u32, u16} do
+          @spec count(u32, u16) :: {[u32], u16}
+          def count(_x, n) do
+            {[n], n + 1}
+          end
+          @spec tally(u32, u16) :: {u32, u16}
+          def tally(_x, n) do
             {n, n + 1}
           end
-          defhls pair(x :: u32, st :: {u8, s8}) :: {u32, {u8, s8}} do
+          @spec pair(u32, {u8, s8}) :: {u32, {u8, s8}}
+          def pair(x, st) do
             {a, b} = st
             {x + a, {a + 1, b - 1}}
           end
-          defhls plain(x :: u32) :: u32 do
+          @spec plain(u32) :: u32
+          def plain(x) do
             x + 1
           end
           #{body}
@@ -2170,14 +2407,16 @@ defmodule EHLSTest do
       Path.join(hw, "pipelines.json") |> File.read!() |> JSON.decode!()
     end
 
-    test "the initial value and the name are the stage's; only a named state is read" do
+    test "the initial value is the stage's; only the state of an agent with a name is read" do
       [p] =
         stateful("""
         definstance i do
+          {:ok, first} = EHLS.Agent.start_link(7, name: StateCase.First)
+          {:ok, second} = EHLS.Agent.start_link({1, -1}, name: StateCase.Second)
           ticks(10)
-          |> transform(7, &count/2, name: :first)
+          |> EHLS.Agent.get_and_update(first, &tally/2)
           |> transform(9, &count/2)
-          |> transform({1, -1}, &pair/2, name: :second)
+          |> EHLS.Agent.get_and_update(second, &pair/2)
           |> run()
         end
         """)
@@ -2189,41 +2428,38 @@ defmodule EHLSTest do
       assert d["init"] == [1, 0xFFFFFFFF] and d["state_name"] == "second" and d["peek"] == 1
     end
 
-    test "the same function twice is two states, each with its name" do
+    test "the same function twice is two states" do
       [p] =
         stateful("""
         definstance i do
-          ticks(10) |> transform(0, &count/2, name: :a) |> transform(5, &count/2, name: :b) |> run()
+          ticks(10) |> transform(0, &count/2) |> transform(5, &count/2) |> run()
         end
         """)
 
       [_, a, b, _] = p["stages"]
       assert a["kernel"] == b["kernel"]
       assert {a["init"], b["init"]} == {[0], [5]}
-      assert {a["peek"], b["peek"]} == {0, 1}
+      assert {a["peek"], b["peek"]} == {nil, nil}
     end
 
     test "on the CPU a function with a state is a plain function: the element and the state in, the output and the next state out" do
       m = Module.concat([:"StepCase"])
       stateful("", "StepCase")
-      assert m.count(1, 41) == {41, 42}
+      assert m.count(1, 41) == {[41], 42}
       refute function_exported?(m, :count, 1)
-      assert Enum.map_reduce([1, 2], 7, &m.count/2) == {[7, 8], 9}
+      assert Enum.flat_map_reduce([1, 2], 7, &m.count/2) == {[7, 8], 9}
     end
 
     test "what hides a state stops the compile" do
       for {source, msg} <- [
             {"definstance i do\nticks(1) |> map(&count/2) |> run()\nend", ~r/count takes 2 arguments: transform\(init, &count\/2\)/},
-            {"definstance i do\nticks(1) |> count() |> run()\nend", ~r/count takes 2 arguments/},
+            {"definstance i do\nticks(1) |> count() |> run()\nend", ~r/count takes a value, one element of the stream/},
             {"definstance i do\nticks(1) |> transform(0, &plain/1) |> run()\nend", ~r/plain has no state: map/},
             {"definstance i do\nticks(1) |> transform(&count/2) |> run()\nend", ~r/transform\(init, &f\/2\)/},
-            {"definstance i do\nticks(1) |> transform(0, &count/2, name: 1) |> run()\nend", ~r/name: an atom/},
-            {"definstance i do\nticks(1) |> transform(0, &count/2, name: :a) |> transform(0, &count/2, name: :a) |> run()\nend", ~r/two states named a/},
+            {"definstance i do\nticks(1) |> transform(0, &count/2, name: :a) |> run()\nend", ~r/no option name: .* hold\(:level\)/},
             {"definstance i do\nticks(1) |> transform({0, 0}, &count/2) |> run()\nend", ~r/initial state/},
-            {"definstance i do\nticks(1) |> transform(0, &pair/2) |> run()\nend", ~r/initial state/},
-            {"definstance i do\nticks(1) |> transform(init(), &count/2) |> run()\nend", ~r/initial state/},
-            {"defhls f(x :: u8, n :: u8 \\\\ 0) :: u8 do\n{x, n}\nend", ~r/n has a default: a level has none.*transform\(init, &f\/2\)/},
-            {"defhls f(x :: u8, n :: u8 \\\\ 0) :: {u8, u8} do\n{x, n}\nend", ~r/n has a default: a level has none.*transform\(init, &f\/2\)/}
+            {"definstance i do\nticks(1) |> transform(0, &pair/2) |> run()\nend", ~r/pair gives a list of its outputs and the next state, .*pair\(...\) :: {\[u32\], {u8, s8}}/},
+            {"definstance i do\nticks(1) |> transform(init(), &count/2) |> run()\nend", ~r/initial state/}
           ] do
         assert_raise CompileError, msg, fn -> stateful(source) end
       end
@@ -2238,12 +2474,14 @@ defmodule EHLSTest do
           use EHLS
           @taps [1, -2, 3, 4]
 
-          defhls fir(w :: tuple(s16, 4)) :: s32 do
+          @spec fir(tuple(s16, 4)) :: s32
+          def fir(w) do
             Enum.sum(for k <- 0..3, do: elem(w, k) * Enum.at(@taps, k))
           end
 
           # the first chunk once four have come (cnt 3), then every second: the next chunk has two already
-          defhls fir_by_hand(x :: s16, {pos, cnt, hist} :: {u2, u2, tuple(s16, 4)}) :: {[s32], {u2, u2, tuple(s16, 4)}} do
+          @spec fir_by_hand(s16, {u2, u2, tuple(s16, 4)}) :: {[s32], {u2, u2, tuple(s16, 4)}}
+          def fir_by_hand(x, {pos, cnt, hist}) do
             out =
               if cnt == 3 do
                 acc =
@@ -2257,11 +2495,12 @@ defmodule EHLSTest do
               end
 
             {y, cnt2} = out
-            {y, {pos + 1, cnt2, put_elem(hist, pos, x)}}
+            {y, {pos + 1 &&& 3, cnt2, put_elem(hist, pos, x)}}
           end
 
-          defhls low(x :: u32) :: s16 do
-            x
+          @spec low(u32) :: s16
+          def low(x) do
+            signed(x, 16)
           end
 
           definstance by_window do
@@ -2292,14 +2531,18 @@ defmodule EHLSTest do
         Code.compile_string("""
         defmodule #{mod} do
           use EHLS
-          defhls gain_of(volume :: u4) :: u9 do
+          import EHLS.Stream
+          @spec gain_of(u4) :: u9
+          def gain_of(volume) do
             volume * 32
           end
-          defhls mix2(a :: s16, b :: s16) :: s17 do
+          @spec mix2(s16, s16) :: s17
+          def mix2(a, b) do
             a + b
           end
-          defhls step(x :: u8, n :: u8) :: {u8, u8} do
-            {x + n, n + 1}
+          @spec step(u8, u8) :: {[u8], u8}
+          def step(x, n) do
+            {[x + n], n + 1}
           end
           #{source}
         end
@@ -2316,16 +2559,20 @@ defmodule EHLSTest do
       m =
         levels(
           """
-          definstance k_hw(v :: u9), initial: 600 do
+          @spec k_hw(u9) :: u9
+          definstance k_hw(v), initial: 600 do
             v
           end
-          definstance gain_hw(volume :: u4) do
+          @spec gain_hw(u4) :: u9
+          definstance gain_hw(volume) do
             gain_of(volume)
           end
-          definstance pair_hw(a :: u8, b :: s40), initial: {1, -1} do
+          @spec pair_hw(u8, s40) :: {s40, u8}
+          definstance pair_hw(a, b), initial: {1, -1} do
             {b, a}
           end
-          definstance mix_hw(a :: s16, b :: s16) do
+          @spec mix_hw(s16, s16) :: s17
+          definstance mix_hw(a, b) do
             mix2(a, b)
           end
           """,
@@ -2356,29 +2603,36 @@ defmodule EHLSTest do
                %{"index" => 3, "peek" => 3, "peek_words" => 5}
              ]
 
-      # the kernel is a defhls on the CPU too
+      # the kernel is a function on the CPU too
       assert m.pair_hw__level({300, -2}) == {-2, 44}
       assert m.mix_hw__level({-30000, -30000}) == -60000
     end
 
     test "what cannot be stops the compile" do
       for {source, msg} <- [
-            {"definstance a(v :: u8, w) do\nv\nend", ~r/levels and a stream in one instance are not there yet/},
-            {"definstance a(v :: u8) do\nv + 1\nend", ~r/the body of an instance of levels is one of its arguments/},
-            {"definstance a(v :: u8), buffer: 4 do\nv\nend", ~r/unknown option buffer/},
-            {"definstance a(v :: u8), initial: :x do\nv\nend", ~r/initial: :x is not a value of the result's type/},
-            {"definstance a(v :: u8, w :: u8), initial: 3 do\n{v, w}\nend", ~r/initial: 3 is not a value/},
-            {"definstance a(v :: u8), initial: x do\nv\nend", ~r/initial: is a literal/},
-            {"definstance a(v :: u8) do\nmix2(v)\nend", ~r/mix2 takes 2 argument/},
-            {"definstance gain_of(v :: u4) do\nv\nend", ~r/a defhls of this module has that name/},
-            {"definstance a(out :: u4) do\nout\nend", ~r/cannot be called out/}
+            {"@spec a(u8, stream(u8)) :: u8\ndefinstance a(v, w) do\nv\nend", ~r/streams beside values or lists: an instance has the one or the other/},
+            {"definstance a(v :: u8) do\nv + 1\nend", ~r/the types of its arguments are in its @spec, as those of a def:\n\n    @spec a\(u8\) ::/},
+            {"definstance a(v) do\ngain_of(v)\nend", ~r/a @spec says what it takes and gives:\n\n    @spec a\(u4\) :: u9\n/},
+            {"@spec a(u8) :: u8\ndefinstance a(v), buffer: 4 do\nv\nend", ~r/unknown option buffer/},
+            {"@spec a(u8) :: u8\ndefinstance a(v), initial: :x do\nv\nend", ~r/initial: :x is not a value of the result's type/},
+            {"@spec a(u8, u8) :: {u8, u8}\ndefinstance a(v, w), initial: 3 do\n{v, w}\nend", ~r/initial: 3 is not a value/},
+            {"@spec a(u8) :: u8\ndefinstance a(v), initial: x do\nv\nend", ~r/initial: is a literal/},
+            {"@spec a(u8) :: s17\ndefinstance a(v) do\nmix2(v)\nend", ~r/mix2 takes 2 argument/},
+            {"@spec gain_of(u4) :: u4\ndefinstance gain_of(v) do\nv\nend", ~r/a function of this module has that name/},
+            {"@spec a(u4) :: u4\ndefinstance a(out) do\nout\nend", ~r/cannot be called out/},
+            {"@spec a :: u4\ndefinstance a do\nticks(10) |> run()\nend", ~r/has no @spec: take it away/},
+            {"@spec a(u4) :: u4\n@spec a(u8) :: u8\ndefinstance a(v) do\nv\nend", ~r/one @spec for an instance/},
+            {"@spec a(u4, u4) :: u4\ndefinstance a(v) do\nv\nend", ~r/it has 1 argument\(s\), and its @spec 2/},
+            {"@spec a(u4) :: stream(u4)\ndefinstance a(v) do\nv\nend", ~r/an instance of values gives a value or a list/},
+            {"@spec a(stream(u4)) :: u4\ndefinstance a(v) do\nv |> map(&gain_of/1)\nend", ~r/an instance of streams gives a stream/},
+            {"@spec a(integer) :: u4\ndefinstance a(v) do\nv\nend", ~r/its @spec has integer, not a type of EHLS/}
           ] do
         assert_raise CompileError, msg, fn -> levels(source, %{"EHLS_SOC" => "litex"}) end
       end
     end
 
     test "without a runtime backend the calls say where the instance runs" do
-      m = levels("definstance mix_hw(a :: s16, b :: s16) do\nmix2(a, b)\nend", %{"EHLS_SOC" => "litex"})
+      m = levels("@spec mix_hw(s16, s16) :: s17\ndefinstance mix_hw(a, b) do\nmix2(a, b)\nend", %{"EHLS_SOC" => "litex"})
       assert_raise ArgumentError, ~r/runs on a board/, fn -> m.mix_hw(1, 2) end
       assert_raise ArgumentError, ~r/runs on a board/, fn -> m.mix_hw(1, 2, wait: false) end
       assert_raise ArgumentError, ~r/runs on a board/, fn -> m.mix_hw(:value) end
@@ -2386,7 +2640,7 @@ defmodule EHLSTest do
 
     test "with a runtime backend: the calls of a level instance" do
       m =
-        levels("definstance mix_hw(a :: s16, b :: s16) do\nmix2(a, b)\nend", %{"EHLS_SOC" => "litex", "EHLS_RUNTIME" => "atomvm"})
+        levels("@spec mix_hw(s16, s16) :: s17\ndefinstance mix_hw(a, b) do\nmix2(a, b)\nend", %{"EHLS_SOC" => "litex", "EHLS_RUNTIME" => "EHLS.TestRuntime"})
 
       for {f, n} <- [mix_hw: 1, mix_hw: 2, mix_hw: 3], do: assert(function_exported?(m, f, n))
       assert_raise FunctionClauseError, fn -> m.mix_hw(1, 2, 3) end
@@ -2399,20 +2653,25 @@ defmodule EHLSTest do
       m =
         levels(
           """
-          defhls scale(x :: s16, k :: u9) :: s16 do
+          @spec scale(s16, u9) :: s16
+          def scale(x, k) do
             x * k
           end
-          defhls offset(b :: s8, x :: s16) :: s16 do
+          @spec offset(s8, s16) :: s16
+          def offset(b, x) do
             x + b
           end
-          definstance k_hw(v :: u9), initial: 3 do
+          @spec k_hw(u9) :: u9
+          definstance k_hw(v), initial: 3 do
             v
           end
-          definstance b_hw(v :: s8), initial: -5 do
+          @spec b_hw(s8) :: s8
+          definstance b_hw(v), initial: -5 do
             v
           end
+          @spec player(stream(s16)) :: stream(s16)
           definstance player(samples) do
-            scale(samples, k_hw(:value)) |> map(&offset(b_hw(:value), &1)) |> map(&offset(-2, &1)) |> map(&scale(&1, Other.k_hw(:value)))
+            samples |> map(&scale(&1, k_hw(:value))) |> map(&offset(b_hw(:value), &1)) |> map(&offset(-2, &1)) |> map(&scale(&1, Other.k_hw(:value)))
           end
           """,
           %{"EHLS_SOC" => "litex", "EHLS_OUT_DIR" => hw}
@@ -2448,9 +2707,11 @@ defmodule EHLSTest do
         """
         defmodule #{mod}#{pin} do
           use EHLS, blocks: [{EHLS.GPIO, in: [sw: "j5:4"], out: [led: "j5:3"]}]
-          defhls scale(x :: s16, k :: u9) :: s16 do
+          @spec scale(s16, u9) :: s16
+          def scale(x, k) do
             x * k
           end
+          @spec follower(stream(s16)) :: stream(s16)
           definstance follower(samples) do
             samples |> map(&scale(&1, EHLS.GPIO.read(:sw))) |> map(&scale(&1, EHLS.GPIO.read(:#{pin})))
           end
@@ -2479,24 +2740,31 @@ defmodule EHLSTest do
       m =
         levels(
           """
-          defhls smooth(x :: s16) :: s16 do
+          @spec smooth(s16) :: s16
+          def smooth(x) do
             x >>> 1
           end
-          defhls scale(x :: s16, k :: u9) :: s16 do
+          @spec scale(s16, u9) :: s16
+          def scale(x, k) do
             x * k
           end
-          defhls louder(x :: stream(s16), k :: u9) :: stream(s16) do
+          @spec louder(stream(s16), u9) :: stream(s16)
+          def louder(x, k) do
             x |> map(&smooth/1) |> map(&scale(&1, k))
           end
-          defhls twice(x :: stream(s16), a :: u8, b :: u8) :: stream(s16) do
+          @spec twice(stream(s16), u8, u8) :: stream(s16)
+          def twice(x, a, b) do
             x |> louder(a) |> map(&scale(&1, b))
           end
-          definstance k_hw(v :: u9), initial: 3 do
+          @spec k_hw(u9) :: u9
+          definstance k_hw(v), initial: 3 do
             v
           end
+          @spec player(stream(s16)) :: stream(s16)
           definstance player(samples) do
             louder(samples, k_hw(:value))
           end
+          @spec two(stream(s16)) :: stream(s16)
           definstance two(samples) do
             samples |> twice(k_hw(:value), 2)
           end
@@ -2504,10 +2772,9 @@ defmodule EHLSTest do
           %{"EHLS_SOC" => "litex", "EHLS_OUT_DIR" => hw}
         )
 
-      # on the CPU a level is a value, the same for the whole list; wrapped to its type
-      assert m.louder([100, -7, 3], 5) == [250, -20, 5]
-      assert m.twice([100, -7], 4, 2) == [400, -32]
-      assert m.louder([100], 512 + 5) == [250]
+      # on the CPU a level is a value, the same for the whole list
+      assert Enum.to_list(m.louder([100, -7, 3], 5)) == [250, -20, 5]
+      assert Enum.to_list(m.twice([100, -7], 4, 2)) == [400, -32]
 
       ps = for p <- Path.wildcard(Path.join(hw, "*.pipeline")), p = p |> File.read!() |> JSON.decode!(), into: %{}, do: {p["name"], p}
       wires = fn name -> for st <- ps[name]["stages"], do: for(w <- st["wires"] || [], do: w["from"]) end
@@ -2518,34 +2785,39 @@ defmodule EHLSTest do
 
     test "a stream function's levels: what cannot be stops the compile" do
       for {source, msg} <- [
-            {"defhls f(x :: stream(s16), k :: u16) :: stream(s16) do\nx |> map(&scale(&1, k))\nend", ~r/k is u16 and scale's k is u9/},
-            {"defhls f(x :: stream(s16), k :: u40) :: stream(s16) do\nx |> map(&scale(&1, k))\nend", ~r/a level argument k is one value up to 32 bits/},
-            {"defhls f(x :: stream(s16), k) :: stream(s16) do\nx |> map(&scale(&1, k))\nend", ~r/bad parameter k/}
+            {"@spec f(stream(s16), u16) :: stream(s16)\ndef f(x, k) do\nx |> map(&scale(&1, k))\nend", ~r/k is u16 and scale's k is u9/},
+            {"@spec f(stream(s16), u40) :: stream(s16)\ndef f(x, k) do\nx |> map(&scale(&1, k))\nend", ~r/a level argument k is one value up to 32 bits/}
           ] do
         assert_raise CompileError, msg, fn ->
-          levels("defhls scale(x :: s16, k :: u9) :: s16 do\nx * k\nend\n" <> source, %{"EHLS_SOC" => "litex"})
+          levels("@spec scale(s16, u9) :: s16\ndef scale(x, k) do\nx * k\nend\n" <> source <> "\n@spec i(stream(s16)) :: stream(s16)\ndefinstance i(x), do: x |> f(3)", %{"EHLS_SOC" => "litex"})
         end
       end
     end
 
     test "what cannot be wired stops the compile" do
       defs = """
-      defhls scale(x :: s16, k :: u9) :: s16 do
+      @spec scale(s16, u9) :: s16
+      def scale(x, k) do
         x * k
       end
-      definstance k_hw(v :: u9) do
+      @spec k_hw(u9) :: u9
+      definstance k_hw(v) do
         v
       end
-      definstance w_hw(v :: u16) do
+      @spec w_hw(u16) :: u16
+      definstance w_hw(v) do
         v
       end
-      definstance t_hw(a :: u4, b :: u4) do
+      @spec t_hw(u4, u4) :: {u4, u4}
+      definstance t_hw(a, b) do
         {a, b}
       end
-      defhls neg(x :: s16, s :: s1) :: s16 do
+      @spec neg(s16, s1) :: s16
+      def neg(x, s) do
         x * s
       end
-      defhls louder(x :: stream(s16), k :: u9) :: stream(s16) do
+      @spec louder(stream(s16), u9) :: stream(s16)
+      def louder(x, k) do
         x |> map(&scale(&1, k))
       end
       """
@@ -2557,7 +2829,7 @@ defmodule EHLSTest do
             {"x |> map(&scale(&1, nope(:value)))", ~r/nope is not an instance of levels/},
             {"x |> map(&scale(&1, &1))", ~r/takes the stream as &1, once/},
             {"x |> map(&scale(3, k_hw(:value)))", ~r/takes the stream as &1, once/},
-            {"x |> scale(k_hw(:value), 1)", ~r/scale takes 2 arguments/},
+            {"x |> map(&scale(&1, k_hw(:value), 1))", ~r/scale takes 2 argument\(s\), got 3/},
             {"x |> map(&scale(&1, EHLS.GPIO.read(\"sw\")))", ~r/EHLS.GPIO.read takes a pin's name, an atom/},
             {"x |> map(&neg(&1, EHLS.GPIO.read(:sw)))", ~r/a pin gives u1 and neg's s is s1, which would change the value/},
             {"x |> louder(w_hw(:value))", ~r/w_hw gives u16 and scale's k is u9/},
@@ -2565,7 +2837,7 @@ defmodule EHLSTest do
             {"x |> louder(1, 2)", ~r/the stream function louder takes its stream from the stage before it, and 1 level/}
           ] do
         assert_raise CompileError, msg, fn ->
-          levels(defs <> "definstance i(x) do\n#{body}\nend", %{"EHLS_SOC" => "litex"})
+          levels(defs <> "@spec i(stream(u32)) :: stream(u32)\ndefinstance i(x) do\n#{body}\nend", %{"EHLS_SOC" => "litex"})
         end
       end
     end
@@ -2600,22 +2872,28 @@ defmodule EHLSTest do
         Code.compile_string("""
         defmodule #{mod} do
           use EHLS
-          defhls mix(a :: s16, b :: s16) :: s17 do
+          @spec mix(s16, s16) :: s17
+          def mix(a, b) do
             a + b
           end
-          defhls half(x :: s17) :: s16 do
+          @spec half(s17) :: s16
+          def half(x) do
             x >>> 1
           end
-          defhls neg(x :: s16) :: s16 do
+          @spec neg(s16) :: s16
+          def neg(x) do
             -x
           end
-          defhls count(_x :: s16, n :: u8) :: {u8, u8} do
+          @spec count(s16, u8) :: {u8, u8}
+          def count(_x, n) do
             {n, n + 1}
           end
-          defhls wide(x :: s16) :: s32 do
+          @spec wide(s16) :: s32
+          def wide(x) do
             x
           end
-          defhls low16(x :: u32) :: s16 do
+          @spec low16(u32) :: s16
+          def low16(x) do
             x
           end
           #{source}
@@ -2633,11 +2911,13 @@ defmodule EHLSTest do
       m =
         joins(
           """
+          @spec mixer(stream(s16), stream(s16)) :: stream(s16)
           definstance mixer(left, right) do
             zip_with(left, right, &mix/2) |> map(&half/1)
           end
+          @spec mixer2(stream(s16), stream(s16)) :: stream(s16)
           definstance mixer2(left, right) do
-            mix(left |> map(&neg/1), right |> neg()) |> half()
+            zip_with(left |> map(&neg/1), right |> map(&neg/1), &mix/2) |> map(&half/1)
           end
           """,
           %{"EHLS_SOC" => "litex", "EHLS_OUT_DIR" => hw}
@@ -2661,7 +2941,7 @@ defmodule EHLSTest do
       assert [%{"name" => "left", "to" => 0}, %{"name" => "right", "to" => 1, "port" => 0}] = b["inputs"]
       assert b["output_from"] == 4
 
-      # the kernel of the pair is a defhls on the CPU too
+      # the kernel of the pair is a function on the CPU too
       assert m.mix__zip({30000, 30000}) == 60000
     end
 
@@ -2671,14 +2951,17 @@ defmodule EHLSTest do
 
       joins(
         """
+        @spec mid(stream(s16), stream(s16)) :: stream(s16)
         definstance mid(left, right) do
           left |> map(&neg/1) |> zip_with(right, &mix/2) |> map(&half/1)
         end
+        @spec three(stream(s16), stream(s16), stream(s16)) :: stream(s16)
         definstance three(a, b, c) do
-          a |> mix(b) |> half() |> mix(c |> neg()) |> half()
+          a |> zip_with(b, &mix/2) |> map(&half/1) |> zip_with(c |> map(&neg/1), &mix/2) |> map(&half/1)
         end
+        @spec src(stream(s16)) :: :ok
         definstance src(right) do
-          ticks(10) |> map(&low16/1) |> mix(right) |> half() |> run()
+          ticks(10) |> map(&low16/1) |> zip_with(right, &mix/2) |> map(&half/1) |> run()
         end
         """,
         %{"EHLS_SOC" => "litex", "EHLS_OUT_DIR" => hw}
@@ -2713,18 +2996,28 @@ defmodule EHLSTest do
 
       joins(
         """
+        @spec tapped(stream(s16)) :: stream(s16)
         definstance tapped(x) do
           y = x |> map(&neg/1)
           y |> map(&neg/1) |> hold(:last)
           y |> map(&neg/1) |> map(&neg/1)
         end
+        @spec again(stream(s16)) :: stream(s16)
         definstance again(x) do
           y = x |> map(&neg/1)
-          y |> mix(y |> map(&neg/1)) |> half()
+          y |> zip_with(y |> map(&neg/1), &mix/2) |> map(&half/1)
         end
+        @spec once(stream(s16)) :: stream(s16)
         definstance once(x) do
           y = x |> map(&neg/1)
           y |> map(&neg/1)
+        end
+        # streams named as the functions
+        @spec named(stream(s16)) :: stream(s16)
+        definstance named(x) do
+          neg = map(x, &neg/1)
+          half = zip_with(neg, map(neg, &neg/1), &mix/2)
+          map(half, &half/1)
         end
         """,
         %{"EHLS_SOC" => "litex", "EHLS_OUT_DIR" => hw}
@@ -2748,31 +3041,36 @@ defmodule EHLSTest do
       assert Enum.map(again["stages"], short) == ["neg", "hw__fork", "neg", "hw__zip", "mix__zip", "half"]
       assert edges.(again) == [{0, 0, 1, 0}, {1, 0, 3, 0}, {1, 1, 2, 0}, {2, 0, 3, 1}, {3, 0, 4, 0}, {4, 0, 5, 0}]
 
+      # a function's name is no use of the stream named so
+      assert Enum.map(ps["named"]["stages"], short) == ["neg", "hw__fork", "neg", "hw__zip", "mix__zip", "half"]
+      assert Enum.at(ps["named"]["stages"], 1)["args"] == [32, 1, 2]
+
       # used once: no fork
       assert Enum.map(ps["once"]["stages"], short) == ["neg", "neg"]
     end
 
     test "with a runtime backend: f(a, b) with two lists, :send per input" do
-      m = joins("definstance mixer(left, right) do\nzip_with(left, right, &mix/2)\nend", %{"EHLS_SOC" => "litex", "EHLS_RUNTIME" => "atomvm"})
+      m = joins("@spec mixer(stream(s16), stream(s16)) :: stream(s17)\ndefinstance mixer(left, right) do\nzip_with(left, right, &mix/2)\nend", %{"EHLS_SOC" => "litex", "EHLS_RUNTIME" => "EHLS.TestRuntime"})
       for n <- [2, 3], do: assert(function_exported?(m, :mixer, n))
       assert_raise FunctionClauseError, fn -> m.mixer(:in, [1]) end
     end
 
     test "what cannot be stops the compile" do
       for {source, msg} <- [
-            {"definstance i(a, b) do\nzip_with(a, b, &mix(&1, &2))\nend", ~r/zip_with\(a, b, &f\/2\)/},
-            {"definstance i(a, b) do\nzip_with(a, b, &nope/2)\nend", ~r/nope is no defhls of two arguments/},
-            {"definstance i(a, b) do\nzip_with(a, b, &half/2)\nend", ~r/zip_with takes a function of two arguments, half has 1/},
-            {"definstance i(a, b) do\nzip_with(a, a, &mix/2)\nend", ~r/a used twice: an argument goes in once/},
-            {"definstance i(a, b) do\nzip_with(a, c, &mix/2)\nend", ~r/c is no argument of i/},
-            {"definstance i(a, b) do\nzip_with(a, b |> map(&count/1), &mix/2)\nend", ~r/count takes 2 arguments/},
-            {"definstance i(a) do\ny = a |> neg()\ny |> neg()\ny |> neg()\nend", ~r/a stream nobody takes/},
-            {"definstance i(a) do\ny = a |> neg()\na |> neg()\nend", ~r/nothing happens to y/},
-            {"definstance i(a) do\ny = a\ny |> neg()\nend", ~r/y = an argument: use the argument/},
-            {"definstance i(a) do\na = a |> neg()\na |> neg()\nend", ~r/a is an argument already/},
-            {"definstance i(a) do\n{y, z} = a |> neg()\ny\nend", ~r/a stream is named by a variable/},
-            {"definstance i(a) do\ny |> neg()\nend", ~r/y is no argument of i and no stream bound before/},
-            {"definstance i(a, b) do\nzip_with(a, b |> map(&wide/1), &mix/2)\nend", ~r/wide gives s32 and mix's second argument is s16, which would change the value/}
+            {"@spec i(stream(s16), stream(s16)) :: stream(s17)\ndefinstance i(a, b) do\nzip_with(a, b, &mix(&1, &2))\nend", ~r/zip_with\(a, b, &f\/2\)/},
+            {"@spec i(stream(u32), stream(u32)) :: stream(u32)\ndefinstance i(a, b) do\nzip_with(a, b, &nope/2)\nend", ~r/nope is no function of two arguments/},
+            {"@spec i(stream(u32), stream(u32)) :: stream(u32)\ndefinstance i(a, b) do\nzip_with(a, b, &half/2)\nend", ~r/zip_with takes a function of two arguments, half has 1/},
+            {"@spec i(stream(s16), stream(u32)) :: stream(s17)\ndefinstance i(a, b) do\nzip_with(a, a, &mix/2)\nend", ~r/nothing happens to b/},
+            {"@spec i(stream(s16)) :: stream(s17)\ndefinstance i(a) do\nzip_with(a |> map(&neg/1), a |> map(&low16/1), &mix/2)\nend", ~r/a is stream\(s16\) in its @spec, and low16 takes u32, which would change the value/},
+            {"@spec i(stream(s16), stream(u32)) :: stream(s17)\ndefinstance i(a, b) do\nzip_with(a, c, &mix/2)\nend", ~r/c is no argument of i/},
+            {"@spec i(stream(s16), stream(u32)) :: stream(s17)\ndefinstance i(a, b) do\nzip_with(a, b |> map(&count/1), &mix/2)\nend", ~r/count takes 2 arguments/},
+            {"@spec i(stream(s16)) :: stream(s17)\ndefinstance i(a) do\ny = a |> map(&neg/1)\ny |> map(&neg/1)\ny |> map(&neg/1)\nend", ~r/a stream nobody takes/},
+            {"@spec i(stream(s16)) :: stream(s17)\ndefinstance i(a) do\ny = a |> map(&neg/1)\na |> map(&neg/1)\nend", ~r/nothing happens to y/},
+            {"@spec i(stream(s16)) :: stream(s17)\ndefinstance i(a) do\ny = a\ny |> map(&neg/1)\nend", ~r/y = an argument: use the argument/},
+            {"@spec i(stream(s16)) :: stream(s17)\ndefinstance i(a) do\na = a |> map(&neg/1)\na |> map(&neg/1)\nend", ~r/a is an argument already/},
+            {"@spec i(stream(s16)) :: stream(s17)\ndefinstance i(a) do\n{y, z} = a |> map(&neg/1)\ny\nend", ~r/a stream is named by a variable/},
+            {"@spec i(stream(s16)) :: stream(s17)\ndefinstance i(a) do\ny |> map(&neg/1)\nend", ~r/y is no argument of i and no stream bound before/},
+            {"@spec i(stream(s16), stream(s16)) :: stream(s17)\ndefinstance i(a, b) do\nzip_with(a, b |> map(&wide/1), &mix/2)\nend", ~r/wide gives s32 and mix's second argument is s16, which would change the value/}
           ] do
         assert_raise CompileError, msg, fn -> joins(source, %{"EHLS_SOC" => "litex"}) end
       end
@@ -2788,9 +3086,11 @@ defmodule EHLSTest do
         Code.compile_string("""
         defmodule CallOther#{Path.basename(hw)} do
           use EHLS
-          defhls neg(x :: s16) :: s16 do
+          @spec neg(s16) :: s16
+          def neg(x) do
             -x
           end
+          @spec fir_hw(stream(s16)) :: stream(s16)
           definstance fir_hw(x) do
             x |> map(&neg/1)
           end
@@ -2798,12 +3098,15 @@ defmodule EHLSTest do
         defmodule CallCase#{Path.basename(hw)} do
           use EHLS
           alias CallOther#{Path.basename(hw)}, as: Other
-          defhls dbl(x :: s16) :: s16 do
+          @spec dbl(s16) :: s16
+          def dbl(x) do
             x * 2
           end
-          defhls wide(x :: s16) :: s32 do
+          @spec wide(s16) :: s32
+          def wide(x) do
             x
           end
+          @spec inner(stream(s16)) :: stream(s16)
           definstance inner(x) do
             x |> map(&dbl/1)
           end
@@ -2818,35 +3121,44 @@ defmodule EHLSTest do
     end
 
     test "wired: the callee's input and output are no CPU ends" do
-      {0, _, ps} = calls_manifest("definstance outer(s) do\ns |> map(&dbl/1) |> inner() |> Other.fir_hw() |> map(&dbl/1)\nend")
+      {0, _, ps} = calls_manifest("@spec outer(stream(s16)) :: stream(s16)\ndefinstance outer(s) do\ns |> map(&dbl/1) |> inner() |> Other.fir_hw() |> map(&dbl/1)\nend")
       outer = ps["outer"]
       assert [%{"call" => _, "in_type" => "s16", "out_type" => "s16"}, %{"in_type" => "s16", "out_type" => "s16", "gives_to" => "s16"}] =
                Enum.filter(outer["stages"], &Map.has_key?(&1, "call"))
 
       assert Enum.map(outer["ends"], & &1["name"]) == ["s", "out"]
-      assert ps["inner"]["wired"] == %{"in" => "x", "out" => true} and ps["inner"]["ends"] == []
+      assert ps["inner"]["wired"] == %{"in" => ["x"], "out" => true} and ps["inner"]["ends"] == []
       assert ps["fir_hw"]["ends"] == []
     end
 
+    test "called in a branch: said to it, and to what it calls" do
+      branch = &(&1["wired"]["branch"])
+      {0, _, ps} = calls_manifest("@spec outer(stream(s16)) :: stream(s16)\ndefinstance outer(s) do\ny = s |> map(&dbl/1)\nzip_with(y, y |> map(&dbl/1) |> middle(), &plus/2)\nend\n@spec middle(stream(s16)) :: stream(s16)\ndefinstance middle(s), do: s |> map(&dbl/1) |> inner() |> map(&dbl/1)\n@spec plus(s16, s16) :: s16\ndef plus(a, b), do: signed(a + b, 16)")
+      assert branch.(ps["middle"]) and branch.(ps["inner"])
+      # (after the join, or with no fork)
+      {0, _, ps} = calls_manifest("@spec outer(stream(s16)) :: stream(s16)\ndefinstance outer(s) do\ny = s |> map(&dbl/1)\nzip_with(y, y |> map(&dbl/1), &plus/2) |> inner() |> map(&dbl/1)\nend\n@spec plus(s16, s16) :: s16\ndef plus(a, b), do: signed(a + b, 16)")
+      assert ps["inner"]["wired"] == %{"in" => ["x"], "out" => true}
+    end
+
     test "a call as a statement: the callee's output stays its own" do
-      {0, _, ps} = calls_manifest("definstance outer(s) do\ny = s |> map(&dbl/1)\ny |> inner()\ny |> map(&dbl/1)\nend")
-      assert ps["inner"]["wired"] == %{"in" => "x"} and Enum.map(ps["inner"]["ends"], & &1["name"]) == ["out"]
+      {0, _, ps} = calls_manifest("@spec outer(stream(s16)) :: stream(s16)\ndefinstance outer(s) do\ny = s |> map(&dbl/1)\ny |> inner()\ny |> map(&dbl/1)\nend")
+      assert ps["inner"]["wired"] == %{"in" => ["x"]} and Enum.map(ps["inner"]["ends"], & &1["name"]) == ["out"]
     end
 
     test "what cannot be stops putting the circuits together, or the compile" do
       for {source, msg} <- [
-            {"definstance a(s) do\ns |> map(&dbl/1) |> inner() |> map(&dbl/1)\nend\ndefinstance b(s) do\ns |> map(&dbl/1) |> inner() |> map(&dbl/1)\nend", "is called in"},
-            {"definstance a(s) do\ns |> map(&wide/1) |> inner() |> map(&dbl/1)\nend", "s32 goes into"},
-            {"definstance a(s) do\ns |> map(&dbl/1) |> Nope.f() |> map(&dbl/1)\nend", "Nope.f is no instance of this build"},
+            {"@spec a(stream(s16)) :: stream(s16)\ndefinstance a(s) do\ns |> map(&dbl/1) |> inner() |> map(&dbl/1)\nend\n@spec b(stream(s16)) :: stream(s16)\ndefinstance b(s) do\ns |> map(&dbl/1) |> inner() |> map(&dbl/1)\nend", "is called in"},
+            {"@spec a(stream(s16)) :: stream(s16)\ndefinstance a(s) do\ns |> map(&wide/1) |> inner() |> map(&dbl/1)\nend", "s32 goes into"},
+            {"@spec a(stream(s16)) :: stream(s16)\ndefinstance a(s) do\ns |> map(&dbl/1) |> Nope.f() |> map(&dbl/1)\nend", "Nope.f is no instance of this build"},
             {"definstance a do\nOther.fir_hw() |> map(&dbl/1)\nend", "takes a stream, and none goes in"}
           ] do
         assert {1, out, _} = calls_manifest(source)
         assert out =~ msg
       end
 
-      assert_raise CompileError, ~r/it ends in inner, an instance/, fn -> calls_manifest("definstance a(s) do\ns |> map(&dbl/1) |> inner()\nend") end
-      assert_raise CompileError, ~r/s goes straight into inner, an instance/, fn -> calls_manifest("definstance a(s) do\ns |> inner() |> map(&dbl/1)\nend") end
-      assert_raise CompileError, ~r/it calls itself/, fn -> calls_manifest("definstance a(s) do\ns |> a() |> map(&dbl/1)\nend") end
+      assert_raise CompileError, ~r/it ends in inner, an instance/, fn -> calls_manifest("@spec a(stream(s16)) :: stream(s16)\ndefinstance a(s) do\ns |> map(&dbl/1) |> inner()\nend") end
+      assert_raise CompileError, ~r/s goes straight into inner, an instance/, fn -> calls_manifest("@spec a(stream(s16)) :: stream(s16)\ndefinstance a(s) do\ns |> inner() |> map(&dbl/1)\nend") end
+      assert_raise CompileError, ~r/it calls itself/, fn -> calls_manifest("@spec a(stream(s16)) :: stream(s16)\ndefinstance a(s) do\ns |> a() |> map(&dbl/1)\nend") end
     end
   end
 
@@ -2859,13 +3171,16 @@ defmodule EHLSTest do
         Code.compile_string("""
         defmodule EventsCase#{Path.basename(hw)} do
           use EHLS
-          defhls count(_x :: u32, n :: u16) :: {u16, u16} do
-            {n + 1, n + 1}
+          @spec count(u32, u16) :: {[u16], u16}
+          def count(_x, n) do
+            {[n + 1], n + 1}
           end
-          defhls neg(x :: s16) :: s16 do
+          @spec neg(s16) :: s16
+          def neg(x) do
             -x
           end
-          defhls wide(x :: u32) :: u40 do
+          @spec wide(u32) :: u40
+          def wide(x) do
             x
           end
           #{source}
@@ -2887,6 +3202,7 @@ defmodule EHLSTest do
         definstance presses do
           ticks(10) |> transform(0, &count/2) |> EHLS.PubSub.broadcast(:presses)
         end
+        @spec both(stream(s16)) :: stream(s16)
         definstance both(x) do
           y = x |> map(&neg/1)
           y |> EHLS.PubSub.broadcast(:negated)
@@ -2906,7 +3222,7 @@ defmodule EHLSTest do
       assert msg =~ "an event is one value up to 32 bits"
 
       assert {1, msg, _} =
-               events_manifest("definstance a do\nticks(10) |> transform(0, &count/2) |> EHLS.PubSub.broadcast(:t)\nend\ndefinstance b(x) do\nx |> map(&neg/1) |> EHLS.PubSub.broadcast(:t)\nend")
+               events_manifest("definstance a do\nticks(10) |> transform(0, &count/2) |> EHLS.PubSub.broadcast(:t)\nend\n@spec b(stream(s16)) :: :ok\ndefinstance b(x) do\nx |> map(&neg/1) |> EHLS.PubSub.broadcast(:t)\nend")
 
       assert msg =~ "one type per topic"
       assert_raise CompileError, ~r/broadcast\(topic\), a topic as an atom/, fn -> events_manifest("definstance a do\nticks(10) |> EHLS.PubSub.broadcast(1)\nend") end
@@ -2927,7 +3243,8 @@ defmodule EHLSTest do
         definstance to_cpu, overflow: :drop do
           EHLS.PubSub.subscribe(:doubled) |> map(&dbl/1)
         end
-        defhls dbl(x :: u32) :: u32 do
+        @spec dbl(u32) :: u32
+        def dbl(x) do
           x * 2
         end
         """)
@@ -2959,16 +3276,21 @@ defmodule EHLSTest do
         Code.compile_string("""
         defmodule #{mod} do
           use EHLS
-          defhls big?(x :: s16) :: u1 do
+          import EHLS.Stream
+          @spec big?(s16) :: u1
+          def big?(x) do
             if x > 100, do: 1, else: 0
           end
-          defhls neg(x :: s16) :: s16 do
+          @spec neg(s16) :: s16
+          def neg(x) do
             -x
           end
-          defhls bigs(x :: stream(s16)) :: stream(s16) do
+          @spec bigs(stream(s16)) :: stream(s16)
+          def bigs(x) do
             x |> filter(&big?/1) |> map(&neg/1)
           end
-          definstance k_hw(k :: u16) do
+          @spec k_hw(u16) :: u16
+          definstance k_hw(k) do
             k
           end
           definstance watcher do
@@ -2976,7 +3298,8 @@ defmodule EHLSTest do
             y |> EHLS.PubSub.broadcast(:k)
             y |> filter(&small/1) |> EHLS.PubSub.broadcast(:small)
           end
-          defhls small(x :: u16) :: u1 do
+          @spec small(u16) :: u1
+          def small(x) do
             if x < 10, do: 1, else: 0
           end
         end
@@ -2984,7 +3307,7 @@ defmodule EHLSTest do
       end)
 
       m = Module.concat([mod])
-      assert m.bigs([5, 200, -3, 101, 100]) == [-200, -101]
+      assert Enum.to_list(m.bigs([5, 200, -3, 101, 100])) == [-200, -101]
 
       priv = :code.priv_dir(:elixir_hls) |> to_string()
       {_, 0} = System.cmd("python3", [Path.join(priv, "gen_manifest.py"), hw])
@@ -2995,12 +3318,12 @@ defmodule EHLSTest do
 
       for {source, msg} <- [
             {"definstance a do\nchanges(nope(:value)) |> EHLS.PubSub.broadcast(:x)\nend", ~r/nope is no instance of values/},
-            {"definstance a(x) do\nx |> filter(&neg/2)\nend", ~r/filter\(&f\/1\)/},
-            {"definstance a(x) do\nx |> filter(&nope/1)\nend", ~r/nope is no defhls of one argument/}
+            {"@spec a(stream(s16)) :: stream(s16)\ndefinstance a(x) do\nx |> filter(&neg/2)\nend", ~r/filter\(&f\/1\)/},
+            {"@spec a(stream(u32)) :: stream(u32)\ndefinstance a(x) do\nx |> filter(&nope/1)\nend", ~r/nope is no function of the module/}
           ] do
         assert_raise CompileError, msg, fn ->
           with_env(%{"EHLS_SOC" => "litex"}, fn ->
-            Code.compile_string("defmodule F#{System.unique_integer([:positive])} do\nuse EHLS\ndefhls neg(x :: s16) :: s16 do\n-x\nend\n#{source}\nend")
+            Code.compile_string("defmodule F#{System.unique_integer([:positive])} do\nuse EHLS\n@spec neg(s16) :: s16\ndef neg(x) do\n-x\nend\n#{source}\nend")
           end)
         end
       end
@@ -3052,17 +3375,36 @@ defmodule EHLSTest do
     end
   end
 
+  test "a range's bounds: constants, going up, and from 0 for a loop" do
+    for {body, message} <- [
+          {"for(k <- -3..3, reduce: 0, do: (acc -> acc + x * k))", "a loop counts from 0"},
+          {"for(k <- -5..-2, reduce: 0, do: (acc -> acc + x * k))", "a loop counts from 0"},
+          {"Enum.reduce(3..@n, 0, fn k, s -> s + x * k end)", "3..1 is empty or goes down"},
+          {"Enum.reduce(0..x, 0, fn k, s -> s + k end)", "its bounds are constants"}
+        ] do
+      out = Path.join(@tmp, "bounds")
+
+      with_env(%{"EHLS_OUT_DIR" => out}, fn ->
+        e = assert_raise CompileError, fn ->
+          Code.compile_string("defmodule BadBounds do\n use EHLS\n @n 1\n @spec f(u8) :: s32\ndef f(x) do\n #{body}\n end\n @spec i(stream(u8)) :: stream(s32)\ndefinstance i(xs), do: map(xs, &f/1)\nend")
+        end
+
+        assert Exception.message(e) =~ message
+      end)
+    end
+  end
+
   @tag :circt
   @tag timeout: :infinity
   test "every case matches its Elixir function in simulation (CIRCT, iverilog)" do
     out = Path.join(@tmp, "circt")
-    cases = Enum.map(["cases/defhls_cases.ex", "cases/defhls_mem_cases.ex", "cases/defhls_call_cases.ex", "cases/defhls_syntax_cases.ex"], &Path.expand(&1, __DIR__))
+    cases = Enum.map(["cases/def_cases.ex", "cases/def_mem_cases.ex", "cases/def_call_cases.ex", "cases/def_syntax_cases.ex"], &Path.expand(&1, __DIR__))
     Mix.Tasks.Ehls.Compile.run(["--out", out | cases])
     assert File.exists?(Path.join([out, "hw", "kernels.json"]))
 
     # a tuple's second value gets the edge values too, not only random ones
     xs =
-      for line <- File.read!(Path.join([out, "hw", "defhls_call_cases_swap.vec"])) |> String.split("\n"),
+      for line <- File.read!(Path.join([out, "hw", "def_call_cases_swap.vec"])) |> String.split("\n"),
           [x | _] <- [String.split(line)], x != "R",
           do: x |> String.split(",") |> Enum.map(&String.to_integer(&1, 16))
 
@@ -3108,7 +3450,7 @@ defmodule EHLSTest do
         assert Enum.any?(sim_broken(hw, name, 0, last, change), &String.starts_with?(&1, "MISMATCH")), "#{name} was not caught"
       end
 
-      [%{"init" => [3], "state_name" => "n"}] =
+      [%{"init" => [3]}] =
         for p <- Path.join(hw, "pipelines.json") |> File.read!() |> JSON.decode!(), p["name"] == "between", do: Enum.at(p["stages"], 1)
     end
   end

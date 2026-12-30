@@ -1,0 +1,1 @@
+error: defn two: a matrix is taken by a vector, Nx.dot(weights, x), once: 2 products in it

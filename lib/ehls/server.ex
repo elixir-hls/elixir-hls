@@ -8,7 +8,7 @@ defmodule EHLS.Server do
       ]
 
       EHLS.Server.call(Radio, [samples])        # radio(samples), in the server
-      EHLS.Server.call(Radio, [:state, :level]) # radio(:state, :level)
+      EHLS.Server.call(Radio, [:value, :level]) # radio(:value, :level)
       EHLS.Server.cast(Radio, [:stop])          # radio(:stop), not waiting for it
       EHLS.Server.subscribe(Radio, :presses)    # {:presses, value} to this process too
 
@@ -29,7 +29,7 @@ defmodule EHLS.Server do
 
   - **You do not write its callbacks.** `EHLS.Server` is the callback module; it is called with `call/3` / `cast/2`, as an
     `Agent` is with `Agent.get` and the like, not with messages of your own.
-  - **Its state is the circuit's.** Read it through the server (`EHLS.Server.call(Radio, [:state, :level])`);
+  - **Its state is the circuit's.** What it gives out is read through the server (`EHLS.Server.call(Radio, [:value, :level])`);
     `:sys.get_state` shows only the server's own bookkeeping.
   - **There is one circuit.** A second server for the same instance does not make a second state: both drive the one
     circuit. Two of them are two `definstance`.
@@ -147,6 +147,7 @@ defmodule EHLS.Server do
     apply(module, name, [:start])
   catch
     :error, reason when reason in [:function_clause, :undef] -> :ok
+    :error, %UndefinedFunctionError{module: ^module, function: ^name} -> :ok
   end
 
   defp run(args, st) do

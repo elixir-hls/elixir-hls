@@ -54,6 +54,14 @@ defmodule EHLS.BlocksConfigTest do
     assert EHLS.Blocks.configured([{EHLS.GPIO, @gpio}], []) == [{EHLS.GPIO, @gpio}]
   end
 
+  test "blocks: :config takes the config's packages, in order, an entry's options merged" do
+    assert EHLS.Blocks.configured(:config, []) == []
+    assert EHLS.Blocks.configured(:config, [{OtherPackage, []}, {EHLS.GPIO, @gpio}]) == [{OtherPackage, []}, {EHLS.GPIO, @gpio}]
+    assert [{EHLS.GPIO, [in: [b: "x:1"], pull: :up]}] = EHLS.Blocks.configured(:config, [{EHLS.GPIO, in: [b: "x:1"]}, {EHLS.GPIO, pull: :up}])
+    assert_raise ArgumentError, ~r/no package NoSuchPackage/, fn -> EHLS.Blocks.configured(:config, [{NoSuchPackage, []}]) end
+    assert_raise ArgumentError, ~r/takes \{package, options\}/, fn -> EHLS.Blocks.configured(:config, [:x]) end
+  end
+
   test "an entry that is no {package, options}, or no list, stops it" do
     assert_raise ArgumentError, ~r/takes \{package, options\} entries/, fn -> EHLS.Blocks.configured([], [:x]) end
     assert_raise ArgumentError, ~r/a list of \{package, options\}/, fn -> EHLS.Blocks.configured([], :x) end
@@ -119,6 +127,17 @@ defmodule EHLS.BlocksConfigTest do
       assert pkg["gateware"] == "ehls_gpio"
       assert JSON.encode!(pkg["options"]) =~ "x:5"
       refute JSON.encode!(pkg["options"]) =~ "x:2"
+
+      # the packages themselves from the config
+      Code.compile_string("""
+      defmodule BlocksConfigAll do
+        use EHLS, blocks: :config
+      end
+      """)
+
+      [pkg] = Path.join(dir, "blocks_config_all.packages") |> File.read!() |> JSON.decode!()
+      assert pkg["gateware"] == "ehls_gpio"
+      assert JSON.encode!(pkg["options"]) =~ "x:5"
     after
       Application.delete_env(:elixir_hls, :block_options)
       for {v, was} <- [{"EHLS_BLOCK_OPTIONS", saved_bo} | saved], do: if(was, do: System.put_env(v, was), else: System.delete_env(v))

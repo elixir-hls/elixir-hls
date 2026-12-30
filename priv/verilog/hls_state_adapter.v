@@ -30,7 +30,7 @@
 // another kernel's): the kernel offers all its outputs in one
 // clock and holds them, data included, until the last is taken, and takes its inputs in that clock. So
 // the next state is the kernel's outputs in the clock the element completes, and the output stream gets
-// the kernel's values as they are: no `next`, no `ybuf` (left without readers, synthesis drops them).
+// the kernel's values as they are: no `ybuf`, and no `next` (left without readers, synthesis drops it).
 //
 // Kernel ports are packed: k_in_data = {s_NS, .., s_1, x_NI, .., x_1}, k_in_valid[i] =
 // in<i>_valid (bit NI+NS is the start token); k_out_data = {s_NS', .., s_1', y_NY, .., y_1[,
@@ -138,8 +138,6 @@ module hls_state_adapter #(
             assign m_data  = k_out_data[Y*W +: W];
             assign m_sent  = 1'b1;
         end else begin : g_several
-            // kept as they come, one output of the kernel may not wait for another
-            reg [NY*W-1:0] ybuf;
             reg             sent;
             wire [NY-1:0]   yv = k_out_valid >> Y;
             wire [NY-1:0]   yd = out_done >> Y;
@@ -151,9 +149,16 @@ module hls_state_adapter #(
             assign ready_mask = STATIC != 0 ? {(NO+1){flag_known && (flag ? m_ready : 1'b1)}} : {(NO+1){1'b1}};
             assign m_valid = flag_known && flag && y_all && !sent;
             genvar b;
-            for (b = 0; b < NY; b = b + 1) begin : g_y
-                assign m_data[b*W +: W] = (STATIC == 0 && yd[b]) ? ybuf[b*W +: W] : yk[b*W +: W];
-                always @(posedge clk) if (yf[b]) ybuf[b*W +: W] <= yk[b*W +: W];
+            // (STATIC in one assignment: with one for each value a simulator works out all of them whenever one comes)
+            if (STATIC != 0) begin : g_as_they_are
+                assign m_data = yk;
+            end else begin : g_kept
+                // kept as they come, one output of the kernel may not wait for another
+                reg [NY*W-1:0] ybuf;
+                for (b = 0; b < NY; b = b + 1) begin : g_y
+                    assign m_data[b*W +: W] = yd[b] ? ybuf[b*W +: W] : yk[b*W +: W];
+                    always @(posedge clk) if (yf[b]) ybuf[b*W +: W] <= yk[b*W +: W];
+                end
             end
             assign m_sent = !(flag_known && flag) ? flag_known : (sent || m_ready);
             always @(posedge clk)

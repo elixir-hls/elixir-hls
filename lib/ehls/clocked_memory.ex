@@ -1,13 +1,13 @@
 defmodule EHLS.ClockedMemory do
   @moduledoc false
-  # A clocked transform of the FPGA wiring whose state holds a tuple(t, n) placed in block RAM:
-  # `transform(init, &step/2, memory: [:bank])` with `{raddr, bank} :: {u10, tuple(u8, 1024)}`. On the CPU the step is
+  # A clocked transform of the FPGA wiring whose state holds a tuple(t, n) placed in block RAM, a large one or one marked
+  # `transform({0, block_ram(Tuple.duplicate(0, 32))}, &step/2)` (EHLS.Placement; place/6): `{raddr, bank} :: {u10, tuple(u8, 1024)}`. On the CPU the step is
   # the Elixir function as written. For the circuit the tuple is no register: block RAM with one read port and one
   # write port in the transform's domain.
   #
   #   * `elem(bank, i)` reads it, i a field of the state as the step receives it: the read becomes a table read
   #     (`table(@attr, i)`) that EHLS.Table.place makes an input of the step's circuit, the backend driving it from
-  #     the memory's read port whose address register holds what that field holds, as for `rom:` (hls_wiring.py).
+  #     the memory's read port whose address register holds what that field holds, as for a table there (hls_wiring.py).
   #   * `put_elem(bank, a, v)` writes it: in the circuit the tuple's place in the state is a write {we, addr, data}
   #     of the next edge. `bank` as the step receives it is {0, 0, 0} (no write: the backend ties it to zero) and
   #     put_elem(bank, a, v) is {1, a, v} (we 0 for an a past the tuple, which writes nothing in registers either);
@@ -18,43 +18,73 @@ defmodule EHLS.ClockedMemory do
   #     at the address written at the last edge sees the word written (the read port reads at its registered address
   #     after the edge).
   #
-  # The tuple is not cleared by the domain's reset: its init (Tuple.duplicate(k, n), a tuple of integers, or an
-  # attribute holding one or a list) is its content at power-on.
+  # The tuple is not cleared by the domain's reset, as registers with reset: false or in a domain without a reset: only such a
+  # transform's tuples are placed. Its init (Tuple.duplicate(k, n), a tuple of integers, or an attribute holding one) is
+  # its content at power-on.
   #
-  # A memory shared with the CPU (memory: [part: endpoint], an endpoint {:memory, mode, type, depth} of the package,
-  # EHLS.Blocks) is such a part too, with one port on the circuit's side: the step only reads a :w one (the CPU
-  # writes it) and only writes an :r one (the CPU reads it). Its type and depth are the endpoint's, its initial
-  # content zeros (the memory's at power-on). On the CPU the step is the same function: what the CPU wrote is in
-  # the tuple the caller gives it.
-  #
-  # lower(function, mems, init_ast, module, who, shared) -> {function, init_ast, memories}
-  #   shared: part => %{endpoint, mode, width, signed, depth} of the parts shared with the CPU
-  #   memories: [%{name, attr, type, depth, address_width, init, part, shared}] (part: the place in the state's
-  #   tuple; shared: the endpoint's entry or nil)
+  # lower(function, places, init_ast, module, who) -> {function, init_ast, memories}
+  #   places: those of the tuples in the state's tuple
+  #   memories: [%{name, attr, type, depth, address_width, init, part}] (part: the place)
 
-  def lower(function, mems, init, module, who, shared \\ %{})
+  @doc """
+  The step with its large tuples, and those marked (`marks`, EHLS.Placement.marks/1), in block RAM: `{function, init, memories}`. `opts`:
+  `kept`: no reset clears the state; `module` and `who`, for the errors; `check`: `fun.(function, memories)`, `:ok` or why a
+  memory cannot be read as the step reads it.
+  """
+  def place(%{params: [_, {_, state}]} = function, init, marks, opts) do
+    parts = with {:tuple, ts} <- state, do: ts, else: (_ -> [])
+    who = opts.who
 
-  def lower(%{params: [input, {sp, {:tuple, parts}}], ret: {:tuple, [out, {:tuple, parts}]}, body: body}, mems, init, module, who, shared) do
-    {stmts, at, pattern} = destructuring!(body, sp, mems, who)
+    # (a state that is one tuple is in registers anyway)
+    for {k, mark} <- marks, {k, mark, match?({:tuple, _}, state)} != {:whole, :registers, true}, k == :whole or not match?({:tuple, _}, Enum.at(parts, k)) do
+      raise ArgumentError, "#{who}: #{mark}(...) marks a tuple(t, n) among the parts of the state, {raddr, bank} :: {u10, tuple(u8, 1024)}"
+    end
+
+    asked = for {k, :block_ram} <- marks, do: k
+
+    if asked != [] and not opts.kept,
+      do: raise(ArgumentError, "#{who}: a reset does not clear block RAM, and it clears registers: block_ram(...) goes with reset: false, the state " <>
+                                 "outside the reset (or a clock domain without one)")
+
+    try_one = fn places ->
+      try do
+        {f, _, memories} = lower(function, places, init, opts.module, who)
+        opts.check.(f, memories)
+      rescue
+        e in ArgumentError -> {:error, String.replace_prefix(Exception.message(e), "#{who}: ", "")}
+      end
+    end
+
+    found =
+      for {{:tuple, [{w, _} | _] = ts}, k} <- Enum.with_index(parts), is_integer(w), not is_map_key(marks, k), EHLS.Placement.large?(length(ts), w),
+          reduce: [] do
+        found ->
+          case if(opts.kept, do: try_one.([k]), else: {:error, "a reset does not clear block RAM: reset: false, if the state may stay as it is"}) do
+            :ok ->
+              [k | found]
+
+            {:error, why} ->
+              EHLS.Placement.note(opts.module, "#{who}: part #{k} of the state, #{length(ts)} elements of #{w} bits, in registers: #{why}")
+              found
+          end
+      end
+
+    places = Enum.sort(asked ++ found)
+    places = if found != [] and try_one.(places) != :ok, do: Enum.sort(asked), else: places
+    if places == [], do: {function, init, []}, else: lower(function, places, init, opts.module, who)
+  end
+
+  def lower(%{params: [input, {sp, {:tuple, parts}}], ret: {:tuple, [out, {:tuple, parts}]}, body: body}, places, init, module, who) do
+    {stmts, at, pattern} = destructuring!(body, sp, who)
     names = Enum.map(pattern, &var_name/1)
 
-    for m <- mems, m not in names,
-        do: raise(ArgumentError, "#{who}: memory: [:#{m}], but the state's parts are #{Enum.map_join(names, ", ", &inspect/1)}")
-
     memories =
-      for m <- mems do
-        k = Enum.find_index(names, &(&1 == m))
+      for k <- places do
+        m = Enum.at(names, k)
         {etype, n} = one_type!(Enum.at(parts, k), m, who)
-        aw = EHLS.Table.address_width(n)
-        # its table's name no attribute of the step's module can be (rom: [...] names those)
+        # its table's name no attribute of the step's module can be
         attr = :"hw__mem#{System.unique_integer([:positive])}_#{m}"
-        e = shared[m]
-
-        if e && ({etype, n} != {{e.width, e.signed}, e.depth}),
-          do: raise(ArgumentError, "#{who}: #{m} is tuple(#{type_name(etype)}, #{n}), the memory #{e.endpoint} is " <>
-                                   "#{e.depth} of #{type_name({e.width, e.signed})}")
-
-        %{name: m, attr: attr, type: etype, depth: n, address_width: aw, part: k, init: nil, shared: e}
+        %{name: m, attr: attr, type: etype, depth: n, address_width: EHLS.Table.address_width(n), part: k, init: nil}
       end
 
     init_parts = init_parts!(init, length(parts), who)
@@ -62,18 +92,6 @@ defmodule EHLS.ClockedMemory do
     memories =
       for %{part: k} = mem <- memories,
           do: %{mem | init: contents!(Enum.at(init_parts, k), mem, module, who)}
-
-    for %{shared: %{endpoint: e}, name: m, init: values} <- memories, Enum.any?(values, &(&1 != 0)),
-        do: raise(ArgumentError, "#{who}: #{m} is the memory #{e}, zeros at power-on: its initial part is Tuple.duplicate(0, n)")
-
-    for %{shared: %{endpoint: e, mode: mode}, name: m} <- memories do
-      {op, use} = if mode == :w, do: {:put_elem, "only reads it (elem)"}, else: {:elem, "only writes it (put_elem)"}
-
-      # (after the state's match: before it, a name may be the input's)
-      if uses?(Enum.drop(stmts, at + 1), op, m),
-        do: raise(ArgumentError, "#{who}: #{m} is the memory #{e} the CPU #{if mode == :w, do: "writes", else: "reads"}: " <>
-                                 "the step #{use}")
-    end
 
     by_name = Map.new(memories, &{&1.name, &1})
     check_state!(stmts, at, sp, who)
@@ -94,15 +112,15 @@ defmodule EHLS.ClockedMemory do
     {before, [destructuring | rest]} = Enum.split(stmts, at)
     body = {:__block__, [], before ++ [destructuring | rewrite(rest, by_name)]}
 
-    for %{name: m, attr: a, shared: e} <- memories, e == nil or e.mode == :w, not reads?(body, a),
-        do: raise(ArgumentError, "#{who}: memory: [:#{m}], but the step never reads #{m} (elem(#{m}, field))")
+    for %{name: m, attr: a} <- memories, not reads?(body, a),
+        do: raise(ArgumentError, "#{who}: #{m} in block RAM, but the step never reads it (elem(#{m}, field))")
 
     function = %{params: [input, {sp, {:tuple, parts}}], ret: {:tuple, [out, {:tuple, parts}]}, body: body}
     {function, {:{}, [], init_parts}, memories}
   end
 
-  def lower(_function, [m | _], _init, _module, who, _shared),
-    do: raise(ArgumentError, "#{who}: memory: [:#{m}] takes a step whose state is written as its parts, {raddr, #{m}} :: {u10, tuple(u8, 1024)}")
+  def lower(_function, _places, _init, _module, who),
+    do: raise(ArgumentError, "#{who}: a tuple in block RAM takes a step whose state is written as its parts, {raddr, bank} :: {u10, tuple(u8, 1024)}")
 
   # the state itself only where its parts are named: another match of it would take a memory past the checks
   defp check_state!(stmts, at, sp, who) do
@@ -113,7 +131,7 @@ defmodule EHLS.ClockedMemory do
 
         {^sp, _, c} when is_atom(c) ->
           shown = if String.starts_with?(Atom.to_string(sp), "hw__p"), do: "the state", else: "#{sp}"
-          raise ArgumentError, "#{who}: with memory:, #{shown} is used only through its parts, matched once ({raddr, bank} = state)"
+          raise ArgumentError, "#{who}: with a tuple in block RAM, #{shown} is used only through its parts, matched once ({raddr, bank} = state)"
 
         n ->
           n
@@ -124,7 +142,7 @@ defmodule EHLS.ClockedMemory do
   end
 
   # the statements of the body and the state's parts as the first statement names them, {raddr, bank} = state
-  defp destructuring!(body, sp, mems, who) when is_atom(sp) do
+  defp destructuring!(body, sp, who) when is_atom(sp) do
     stmts = case body, do: ({:__block__, _, es} -> es; e -> [e])
 
     {pattern, at} =
@@ -137,7 +155,7 @@ defmodule EHLS.ClockedMemory do
       end)
 
     unless pattern && Enum.all?(pattern, &match?({v, _, c} when is_atom(v) and is_atom(c), &1)),
-      do: raise(ArgumentError, "#{who}: memory: #{inspect(mems)} takes a step whose state is written as its parts, " <>
+      do: raise(ArgumentError, "#{who}: a tuple in block RAM takes a step whose state is written as its parts, " <>
                                "{raddr, bank} :: {u10, tuple(u8, 1024)}")
 
     {stmts, at, pattern}
@@ -149,19 +167,19 @@ defmodule EHLS.ClockedMemory do
     n = length(ts)
 
     unless Enum.all?(ts, &(&1 == {w, s})) and n >= 2 and Bitwise.band(n, n - 1) == 0,
-      do: raise(ArgumentError, "#{who}: memory: [:#{m}] is a tuple(t, n) of one integer type, n a power of two (2, 4, ... 1024)")
+      do: raise(ArgumentError, "#{who}: #{m} in block RAM is a tuple(t, n) of one integer type, n a power of two (2, 4, ... 1024)")
 
     {{w, s}, n}
   end
 
   defp one_type!(_, m, who),
-    do: raise(ArgumentError, "#{who}: memory: [:#{m}] is a tuple(t, n) of one integer type, n a power of two (2, 4, ... 1024)")
+    do: raise(ArgumentError, "#{who}: #{m} in block RAM is a tuple(t, n) of one integer type, n a power of two (2, 4, ... 1024)")
 
   defp init_parts!({:{}, _, ps}, n, _who) when length(ps) == n, do: ps
   defp init_parts!({a, b}, 2, _who), do: [a, b]
 
   defp init_parts!(init, _n, who),
-    do: raise(ArgumentError, "#{who}: with memory:, the initial state is written as its parts, {0, Tuple.duplicate(0, 1024)} (got #{Macro.to_string(init)})")
+    do: raise(ArgumentError, "#{who}: with a tuple in block RAM, the initial state is written as its parts, {0, Tuple.duplicate(0, 1024)} (got #{Macro.to_string(init)})")
 
   # the memory's content at power-on: n integers that fit its type
   defp contents!(ast, %{name: m, depth: n, type: {w, s}}, module, who) do
@@ -170,7 +188,7 @@ defmodule EHLS.ClockedMemory do
         {{:., _, [{:__aliases__, _, [:Tuple]}, :duplicate]}, _, [v, ^n]} -> List.duplicate(literal(v), n)
         {:{}, _, vs} -> Enum.map(vs, &literal/1)
         {a, b} -> [literal(a), literal(b)]
-        {:@, _, [{a, _, _}]} -> (case Module.get_attribute(module, a), do: (t when is_tuple(t) -> Tuple.to_list(t); l -> l))
+        {:@, _, [{a, _, _}]} -> (case Module.get_attribute(module, a), do: (t when is_tuple(t) -> Tuple.to_list(t); _ -> nil))
         _ -> nil
       end
 
@@ -178,7 +196,7 @@ defmodule EHLS.ClockedMemory do
 
     unless is_list(values) and length(values) == n and Enum.all?(values, &(is_integer(&1) and &1 >= lo and &1 <= hi)),
       do: raise(ArgumentError, "#{who}: the initial #{m} is #{n} integers of its type: Tuple.duplicate(0, #{n}), a tuple, " <>
-                               "or an attribute holding a tuple or a list (got #{Macro.to_string(ast)})")
+                               "or an attribute holding a tuple (got #{Macro.to_string(ast)})")
 
     Enum.map(values, &EHLS.unsigned(&1, w))
   end
@@ -207,7 +225,7 @@ defmodule EHLS.ClockedMemory do
         check(last, result, env)
 
       _ ->
-        raise ArgumentError, "#{who}: with memory:, the step gives its result after matching the state's parts"
+        raise ArgumentError, "#{who}: with a tuple in block RAM, the step gives its result after matching the state's parts"
     end
 
     :ok
@@ -422,7 +440,7 @@ defmodule EHLS.ClockedMemory do
   end
 
   defp parts!(ast, env),
-    do: raise(ArgumentError, "#{env.who}: with memory:, the next state is a tuple of its parts where a memory is in it " <>
+    do: raise(ArgumentError, "#{env.who}: with a tuple in block RAM, the next state is a tuple of its parts where a memory is in it " <>
                              "({output, {raddr, bank2}}), not #{Macro.to_string(ast)}")
 
   defp memory_message(v, who),
@@ -476,7 +494,7 @@ defmodule EHLS.ClockedMemory do
   defp rewrite(body, mems) do
     Macro.prewalk(body, fn
       {:elem, meta, [{v, _, c}, i]} when is_atom(v) and is_atom(c) and is_map_key(mems, v) ->
-        {:table, meta, [{:@, [], [{mems[v].attr, [], nil}]}, i]}
+        {:hw__at, meta, [{:@, [], [{mems[v].attr, [], nil}]}, i]}
 
       # a write at an index past the tuple writes nothing, as with the tuple in registers
       {:put_elem, meta, [{v, _, c}, a, x]} when is_atom(v) and is_atom(c) and is_map_key(mems, v) ->
@@ -492,19 +510,9 @@ defmodule EHLS.ClockedMemory do
     end)
   end
 
-  defp uses?(stmts, op, m) do
-    Macro.prewalk(stmts, false, fn
-      {^op, _, [{^m, _, c} | _]} = n, _ when is_atom(c) -> {n, true}
-      n, acc -> {n, acc}
-    end)
-    |> elem(1)
-  end
-
-  defp type_name({w, s}), do: "#{if s, do: "s", else: "u"}#{w}"
-
   defp reads?(body, attr) do
     Macro.prewalk(body, false, fn
-      {:table, _, [{:@, _, [{^attr, _, _}]}, _]} = n, _ -> {n, true}
+      {:hw__at, _, [{:@, _, [{^attr, _, _}]}, _]} = n, _ -> {n, true}
       n, acc -> {n, acc}
     end)
     |> elem(1)

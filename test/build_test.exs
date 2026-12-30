@@ -161,6 +161,100 @@ defmodule EHLS.BuildTest do
     end
   end
 
+  defmodule BuildOnlyTarget do
+    @behaviour EHLS.Target
+    def name, do: :build_only
+    def settings, do: []
+    def steps(_project), do: []
+  end
+
+  test "a target without run and flash: the tasks say so (#266)", %{project: project} do
+    p = %{project | target: BuildOnlyTarget}
+
+    for {f, a, task} <- [{:run, 2, "mix ehls.run"}, {:flash, 3, "mix ehls.flash"}] do
+      assert_raise Mix.Error, ~r/^#{task}: the target :build_only does not put the application on the board itself/, fn ->
+        EHLS.Target.require!(p, f, a, task)
+      end
+
+      assert EHLS.Target.require!(%{p | target: FakeTarget}, f, a, task) == nil
+    end
+  end
+
+  defmodule Runtime do
+    @behaviour EHLS.Runtime
+    def name, do: :test
+    def module, do: :test_runtime
+    def socs, do: [:litex]
+    def generate(_), do: :ok
+  end
+
+  defmodule BoardTarget do
+    @behaviour EHLS.Target
+    def name, do: :board
+    def settings, do: []
+    def steps(_project), do: []
+    def backends, do: [soc: EHLS.SoC.LiteX, runtime: Runtime]
+  end
+
+  describe "the board's backends (#285)" do
+    setup do
+      kept = for v <- ~w(EHLS_DEVICE EHLS_SOC EHLS_RUNTIME), do: {v, System.get_env(v)}
+      for {v, _} <- kept, do: System.delete_env(v)
+      Application.put_env(:elixir_hls, :target, BoardTarget)
+      host = Mix.target()
+
+      on_exit(fn ->
+        for {v, x} <- kept, do: if(x, do: System.put_env(v, x), else: System.delete_env(v))
+        for k <- [:target, :runtime], do: Application.delete_env(:elixir_hls, k)
+        Mix.target(host)
+      end)
+    end
+
+    test "are used where Mix compiles for a board, not on the host" do
+      assert {EHLS.Backend.soc(), EHLS.Backend.runtime(), EHLS.runtime()} == {nil, nil, nil}
+      Mix.target(:board)
+      assert {EHLS.Backend.soc(), EHLS.Backend.runtime(), EHLS.runtime()} == {EHLS.SoC.LiteX, Runtime, :test_runtime}
+      assert EHLS.Backend.device() == EHLS.Device.Generic
+    end
+
+    # Mix compiles a dependency as a project of its own: its dependencies need not have the board (here: none does)
+    test "are none, not an error, in a project that does not know the board" do
+      Mix.target(:board)
+
+      for choice <- [:board, Not.Compiled.Yet] do
+        Application.put_env(:elixir_hls, :target, choice)
+        assert {EHLS.Backend.soc(), EHLS.Backend.runtime()} == {nil, nil}
+      end
+    end
+
+    test "come after the environment and the config" do
+      Mix.target(:board)
+      Application.put_env(:elixir_hls, :runtime, EHLS.TestRuntime)
+      assert EHLS.Backend.runtime() == EHLS.TestRuntime
+      Application.put_env(:elixir_hls, :runtime, nil)
+      assert EHLS.Backend.runtime() == nil
+      System.put_env("EHLS_SOC", "none")
+      assert EHLS.Backend.soc() == nil
+    end
+
+    test "are a build step's environment on the host too" do
+      name = inspect(Runtime)
+
+      assert EHLS.Backend.env(BoardTarget) ==
+               [{"EHLS_DEVICE", "none"}, {"EHLS_RUNTIME", name}, {"EHLS_SOC", "EHLS.SoC.LiteX"}]
+
+      assert {"EHLS_RUNTIME", "none"} in EHLS.Backend.env(BuildOnlyTarget)
+      System.put_env("EHLS_RUNTIME", "EHLS.TestRuntime")
+      assert {"EHLS_RUNTIME", "EHLS.TestRuntime"} in EHLS.Backend.env(BoardTarget)
+    end
+  end
+
+  test "the block packages, each after those it depends on; the config's as they are", %{project: p} do
+    tree = %{a: [:c, :other], b: [], c: [:b]}
+    assert EHLS.Project.in_order([:a, :b, :c], tree, []) == [:b, :c, :a]
+    assert EHLS.Project.blocks(%{p | config: [blocks: [:x, :a]]}) == [:x, :a]
+  end
+
   defmodule SetupTarget do
     @behaviour EHLS.Target
     def name, do: :setup_fake

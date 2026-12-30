@@ -58,17 +58,18 @@ defmodule EHLS.DomainResetTest do
     defmodule #{pkg}.Circuits do
       use EHLS, blocks: [#{pkg}]
 
-      defhls count(_tick :: u1, n :: u8) :: {u8, u8} do
-        {n, n + 1}
+      @spec count(u1, u8) :: {[u8], u8}
+      def count(_tick, n) do
+        {[n], n + 1}
       end
 
       # the same counter outside the reset, cleared by the domain's reset as a level: equal to the one in it; and the
       # edges counted, kept through the reset
       # (the steps up, constants of the wiring: 7500 :: u16, elixir-hls-dev#185)
-      defhls count_kept({_tick, rst, {up, tick_up}, big} :: {u1, u1, {u8, u8}, u16}, {n, ticks} :: {u8, u8}) ::
-               {{u8, u8}, {u8, u8}} do
-        if big != 7500, do: {{99, 99}, {99, 99}}, else:
-          if(rst == 1, do: {{0, ticks}, {0, ticks + tick_up}}, else: {{n, ticks}, {n + up, ticks + tick_up}})
+      @spec count_kept({u1, u1, {u8, u8}, u16}, {u8, u8}) :: {[{u8, u8}], {u8, u8}}
+      def count_kept({_tick, rst, {up, tick_up}, big}, {n, ticks}) do
+        if big != 7500, do: {[{99, 99}], {99, 99}}, else:
+          if(rst == 1, do: {[{0, ticks}], {0, ticks + tick_up}}, else: {[{n, ticks}], {n + up, ticks + tick_up}})
       end
 
       definstance counter, on: :fpga do

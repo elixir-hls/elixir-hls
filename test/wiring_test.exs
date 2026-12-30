@@ -44,11 +44,13 @@ defmodule EHLS.WiringTest do
 
   test "emits a combinational pin bus and explicitly registered value stages", %{dir: dir} do
     fixture("""
-    defhls invert(bit :: u1) :: u1 do
+    @spec invert(u1) :: u1
+    def invert(bit) do
       if bit == 0, do: 1, else: 0
     end
 
-    definstance inverter(bit :: u1), on: :fpga do
+    @spec inverter(u1) :: u1
+    definstance inverter(bit), on: :fpga do
       invert(bit)
     end
 
@@ -79,8 +81,9 @@ defmodule EHLS.WiringTest do
     import Bitwise, only: [bxor: 2]
     alias Bitwise, as: Bits
 
-    defhls step(bit :: u1, state :: s2) :: {u1, s2} do
-      {bxor(bit, 1), Bits.bnot(state)}
+    @spec step(u1, s2) :: {[u1], s2}
+    def step(bit, state) do
+      {[bxor(bit, 1)], Bits.bnot(state)}
     end
 
     definstance circuit, on: :fpga do
@@ -95,7 +98,8 @@ defmodule EHLS.WiringTest do
   @tag :circt
   test "emits a multiway combinational selection that Icarus can simulate", %{dir: dir} do
     fixture("""
-    defhls choose(index :: u2) :: u2 do
+    @spec choose(u2) :: u2
+    def choose(index) do
       case index do
         0 -> 2
         1 -> 3
@@ -170,9 +174,10 @@ defmodule EHLS.WiringTest do
     fixture("""
     import Bitwise
 
-    defhls step(bit :: u1, {count, last} :: {u3, u1}) :: {{u1, u1}, {u3, u1}} do
+    @spec step(u1, {u3, u1}) :: {[{u1, u1}], {u3, u1}}
+    def step(bit, {count, last}) do
       next = count + bit
-      {{next &&& 1, last}, {next, bit}}
+      {[{next &&& 1, last}], {next, bit}}
     end
 
     definstance circuit, on: :fpga do
@@ -202,10 +207,12 @@ defmodule EHLS.WiringTest do
   test "does not replace a local function named like a Bitwise function", %{dir: dir} do
     fixture("""
     import Bitwise, only: [&&&: 2]
-    defhls bxor(x :: u1, y :: u1) :: u1, do: x &&& y
+    @spec bxor(u1, u1) :: u1
+    def bxor(x, y), do: x &&& y
 
-    defhls step(bit :: u1, state :: u1) :: {u1, u1} do
-      {bxor(bit, state), bit}
+    @spec step(u1, u1) :: {[u1], u1}
+    def step(bit, state) do
+      {[bxor(bit, state)], bit}
     end
 
     definstance circuit, on: :fpga do
@@ -221,8 +228,9 @@ defmodule EHLS.WiringTest do
   test "lowers consecutive clocked transforms with separate state and output resets", %{dir: dir} do
     fixture("""
     @reset 2
-    defhls shift(bit :: u1, state :: u2) :: {u1, u2} do
-      {if(state == 0, do: 1, else: 0), state + bit}
+    @spec shift(u1, u2) :: {[u1], u2}
+    def shift(bit, state) do
+      {[if(state == 0, do: 1, else: 0)], state + bit}
     end
 
     definstance circuit, on: :fpga do
@@ -255,12 +263,14 @@ defmodule EHLS.WiringTest do
     declared_widths()
     fixture("""
     @reset 2
-    defhls transform(bit :: u1) :: u1 do
+    @spec transform(u1) :: u1
+    def transform(bit) do
       bit
     end
 
-    defhls step(bit :: u1, state :: s3) :: {u1, s3} do
-      {bit, state}
+    @spec step(u1, s3) :: {[u1], s3}
+    def step(bit, state) do
+      {[bit], state}
     end
 
     definstance circuit, on: :fpga do
@@ -278,8 +288,9 @@ defmodule EHLS.WiringTest do
   test "identifies an out-of-range positional state reset" do
     assert_raise CompileError, ~r/initial state must fit in u2/, fn ->
       fixture("""
-      defhls step(bit :: u1, state :: u2) :: {u1, u2} do
-        {bit, state}
+      @spec step(u1, u2) :: {[u1], u2}
+      def step(bit, state) do
+        {[bit], state}
       end
 
       definstance circuit, on: :fpga do
@@ -344,9 +355,10 @@ defmodule EHLS.WiringTest do
     end
   end
 
-  test "lets a local unary defhls retain the name to_value", %{dir: dir} do
+  test "lets a local unary function keep the name to_value", %{dir: dir} do
     fixture("""
-    defhls to_value(bit :: u1) :: u1 do
+    @spec to_value(u1) :: u1
+    def to_value(bit) do
       bit
     end
 
@@ -361,7 +373,8 @@ defmodule EHLS.WiringTest do
 
   test "selects every matching clocked cycle with a typed predicate", %{dir: dir} do
     fixture("""
-    defhls selected(bit :: u1) :: u1 do
+    @spec selected(u1) :: u1
+    def selected(bit) do
       if bit == 1, do: 1, else: 0
     end
 
@@ -384,7 +397,8 @@ defmodule EHLS.WiringTest do
   test "reports an oversized clocked payload before asking for a predicate" do
     assert_raise CompileError, ~r/supports scalar payloads up to 32 bits/, fn ->
       fixture("""
-      defhls widen(bit :: u1) :: u48 do
+      @spec widen(u1) :: u48
+      def widen(bit) do
         bit
       end
 
@@ -399,7 +413,8 @@ defmodule EHLS.WiringTest do
   test "rejects a predicate whose result is wider than one bit" do
     assert_raise CompileError, ~r/predicate must accept u1 and return u1/, fn ->
       fixture("""
-      defhls selected(bit :: u1) :: u2 do
+      @spec selected(u1) :: u2
+      def selected(bit) do
         bit
       end
 
@@ -413,11 +428,13 @@ defmodule EHLS.WiringTest do
 
   test "buffers FPGA events into a stream with the scalar payload type", %{dir: dir} do
     fixture("""
-    defhls widen(bit :: u1) :: u2 do
+    @spec widen(u1) :: u2
+    def widen(bit) do
       bit + 1
     end
 
-    defhls consume(word :: u2) :: u2 do
+    @spec consume(u2) :: u2
+    def consume(word) do
       word
     end
 
@@ -437,10 +454,12 @@ defmodule EHLS.WiringTest do
 
   test "preserves a user-defined to_stream in a CPU pipeline" do
     fixture("""
-    defhls to_stream(word :: u32, mask :: u32) :: u32 do
+    @spec to_stream(u32, u32) :: u32
+    def to_stream(word, mask) do
       word + mask
     end
 
+    @spec circuit(stream(u32)) :: stream(u32)
     definstance circuit(words), on: :cpu do
       words |> map(&to_stream(&1, 1))
     end
@@ -531,7 +550,8 @@ defmodule EHLS.WiringTest do
 
   test "holds a typed stream in a GPIO value without a CPU output", %{dir: dir} do
     fixture("""
-    defhls narrow(word :: u32) :: u2 do
+    @spec narrow(u32) :: u2
+    def narrow(word) do
       word
     end
 
@@ -598,7 +618,8 @@ defmodule EHLS.WiringTest do
   test "rejects a stray CPU output beside a stream hold" do
     assert_raise CompileError, ~r/a stream beside a stream conversion is unconnected/, fn ->
       fixture("""
-      defhls narrow(word :: u32) :: u2 do
+      @spec narrow(u32) :: u2
+      def narrow(word) do
         word
       end
 
@@ -613,6 +634,7 @@ defmodule EHLS.WiringTest do
   test "diagnoses typed to_value in a CPU instance" do
     assert_raise CompileError, ~r/value wiring is FPGA-only/, fn ->
       fixture("""
+      @spec circuit(stream(u32)) :: stream(u32)
       definstance circuit(words), on: :cpu do
         words |> to_value(type: :u32)
       end
@@ -622,9 +644,10 @@ defmodule EHLS.WiringTest do
 
   test "registers a stream transfer as a typed valid and payload pair", %{dir: dir} do
     fixture("""
-    defhls step({valid, word} :: {u1, u32}, state :: u2) :: {u2, u2} do
+    @spec step({u1, u32}, u2) :: {[u2], u2}
+    def step({valid, word}, state) do
       next = if valid == 1, do: word, else: state
-      {next, next}
+      {[next], next}
     end
 
     definstance circuit, on: :fpga do
@@ -643,7 +666,8 @@ defmodule EHLS.WiringTest do
 
   test "creates an event on every accepted stream element", %{dir: dir} do
     fixture("""
-    defhls low(word :: u32) :: u2 do
+    @spec low(u32) :: u2
+    def low(word) do
       word
     end
 
@@ -708,13 +732,14 @@ defmodule EHLS.WiringTest do
   test "packs nested tuple inputs, state and output in field order", %{dir: dir} do
     declared_widths()
     fixture("""
-    defhls pair(bit :: u1) :: {u1, {u1, u1}} do
+    @spec pair(u1) :: {u1, {u1, u1}}
+    def pair(bit) do
       {bit, {0, 1}}
     end
 
-    defhls step({a, {b, c}} :: {u1, {u1, u1}}, {saved, flag} :: {s2, u1}) ::
-             {{u1, u1}, {s2, u1}} do
-      {{a, flag}, {saved + b, c}}
+    @spec step({u1, {u1, u1}}, {s2, u1}) :: {[{u1, u1}], {s2, u1}}
+    def step({a, {b, c}}, {saved, flag}) do
+      {[{a, flag}], {saved + b, c}}
     end
 
     definstance circuit, on: :fpga do
@@ -733,8 +758,9 @@ defmodule EHLS.WiringTest do
 
   test "builds a tuple of values for a transform with a combinational output", %{dir: dir} do
     fixture("""
-    defhls step({{a, b}, c} :: {{u1, u1}, u1}, count :: u2) :: {{u2, u1}, u2} do
-      {{count + a, b &&& c}, count + 1}
+    @spec step({{u1, u1}, u1}, u2) :: {[{u2, u1}], u2}
+    def step({{a, b}, c}, count) do
+      {[{count + a, b &&& c}], count + 1}
     end
 
     definstance circuit, on: :fpga do
@@ -756,14 +782,15 @@ defmodule EHLS.WiringTest do
     fixture("""
     @k 3
 
-    defhls step({k, b} :: {u1, u1}, s :: u2) :: {u2, u2} do
+    @spec step({u1, u1}, u2) :: {[u2], u2}
+    def step({k, b}, s) do
       z =
         cond do
           k == 1 -> @k
           true -> s
         end
 
-      {if(b == 1, do: @k, else: z), k + b}
+      {[if(b == 1, do: @k, else: z)], k + b}
     end
 
     definstance circuit, on: :fpga do
@@ -777,8 +804,9 @@ defmodule EHLS.WiringTest do
 
   test "keeps the transform output registered unless output: :comb", %{dir: dir} do
     fixture("""
-    defhls step(bit :: u1, s :: u1) :: {u1, u1} do
-      {s, bit}
+    @spec step(u1, u1) :: {[u1], u1}
+    def step(bit, s) do
+      {[s], bit}
     end
 
     definstance circuit, on: :fpga do
@@ -792,8 +820,9 @@ defmodule EHLS.WiringTest do
 
   test "puts a transform's state outside the domain's reset with reset: false", %{dir: dir} do
     fixture("""
-    defhls step(bit :: u1, s :: u1) :: {u1, u1} do
-      {s, bit}
+    @spec step(u1, u1) :: {[u1], u1}
+    def step(bit, s) do
+      {[s], bit}
     end
 
     definstance circuit, on: :fpga do
@@ -813,8 +842,9 @@ defmodule EHLS.WiringTest do
     error =
       assert_raise CompileError, fn ->
         fixture("""
-        defhls step(bit :: u1, s :: u1) :: {u1, u1} do
-          {s, bit}
+        @spec step(u1, u1) :: {[u1], u1}
+        def step(bit, s) do
+          {[s], bit}
         end
 
         definstance circuit, on: :fpga do
@@ -828,10 +858,12 @@ defmodule EHLS.WiringTest do
 
   test "packs a clocked stream member of a tuple with its valid bit", %{dir: dir} do
     fixture("""
-    defhls low(word :: u32) :: u2, do: word
+    @spec low(u32) :: u2
+    def low(word), do: word
 
-    defhls step({{valid, word}, a} :: {{u1, u2}, u1}, s :: u2) :: {u2, u2} do
-      {s, if(valid == 1, do: word + a, else: s)}
+    @spec step({{u1, u2}, u1}, u2) :: {[u2], u2}
+    def step({{valid, word}, a}, s) do
+      {[s], if(valid == 1, do: word + a, else: s)}
     end
 
     definstance circuit, on: :fpga do
@@ -931,8 +963,9 @@ defmodule EHLS.WiringTest do
         ] do
       assert_raise CompileError, message, fn ->
         fixture("""
-        defhls step(bit :: u1, s :: u1) :: {u1, u1} do
-          {s, bit}
+        @spec step(u1, u1) :: {[u1], u1}
+        def step(bit, s) do
+          {[s], bit}
         end
 
         definstance circuit, on: :fpga do
@@ -944,8 +977,9 @@ defmodule EHLS.WiringTest do
   end
 
   @no_reset """
-  defhls flip(a :: u1, s :: u1) :: {u1, u1} do
-    {s, bxor(s, a)}
+  @spec flip(u1, u1) :: {[u1], u1}
+  def flip(a, s) do
+    {[s], bxor(s, a)}
   end
 
   definstance circuit, on: :fpga do
@@ -983,7 +1017,7 @@ defmodule EHLS.WiringTest do
           {"clock_domain(:aux, clock: :clk, reset: :bus)", ~r/unique clock_domain/}
         ] do
       assert_raise CompileError, message, fn ->
-        fixture("defhls flip(a :: u1, s :: u1) :: {u1, u1} do\n{s, bxor(s, a)}\nend\ndefinstance bad, on: :fpga do\n#{body}\ninput(:a) |> output(:x)\nend")
+        fixture("@spec flip(u1, u1) :: {[u1], u1}\ndef flip(a, s) do\n{[s], bxor(s, a)}\nend\ndefinstance bad, on: :fpga do\n#{body}\ninput(:a) |> output(:x)\nend")
       end
     end
   end
@@ -1030,11 +1064,13 @@ defmodule EHLS.WiringTest do
 
   test "preserves tuple shape across a stream FIFO and value hold", %{dir: dir} do
     fixture("""
-    defhls pair(bit :: u1) :: {u1, u1} do
+    @spec pair(u1) :: {u1, u1}
+    def pair(bit) do
       {bit, 1}
     end
 
-    defhls select({bit, _} :: {u1, u1}) :: u1 do
+    @spec select({u1, u1}) :: u1
+    def select({bit, _}) do
       bit
     end
 
@@ -1055,7 +1091,8 @@ defmodule EHLS.WiringTest do
 
   test "allows explicit zero as a tuple reset", %{dir: dir} do
     fixture("""
-    defhls pair(word :: u32) :: {u1, u1} do
+    @spec pair(u32) :: {u1, u1}
+    def pair(word) do
       {word, word}
     end
 
@@ -1169,7 +1206,8 @@ defmodule EHLS.WiringTest do
 
   test "keeps a wired named level instance available to another instance", %{dir: dir} do
     fixture("""
-    definstance keeper(bit :: u1), on: :fpga do
+    @spec keeper(u1) :: u1
+    definstance keeper(bit), on: :fpga do
       bit
     end
 

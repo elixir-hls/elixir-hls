@@ -41,6 +41,8 @@ GowinToolchain.build_timing_constraints = _build_timing_constraints
 
 
 def setup(soc):
+    # the kernels are SystemVerilog
+    soc.platform.toolchain.options["verilog_std"] = "sysv2017"
     for env, opt in (("GW_PLACE", "place_option"), ("GW_ROUTE", "route_option")):
         if env in os.environ:
             soc.platform.toolchain.options[opt] = int(os.environ[env])

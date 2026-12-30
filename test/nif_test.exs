@@ -10,8 +10,8 @@ defmodule EHLS.NIFTest do
   end
 
   @tag :tmp_dir
-  test "every defhls case, as C, gives what the Elixir function gives", %{tmp_dir: dir} do
-    files = Path.wildcard(Path.join(__DIR__, "cases/defhls_*.ex"))
+  test "every function case, as C, gives what the Elixir function gives", %{tmp_dir: dir} do
+    files = Path.wildcard(Path.join(__DIR__, "cases/def_*.ex"))
     assert files != []
 
     out =
@@ -26,14 +26,17 @@ defmodule EHLS.NIFTest do
     # the same functions as callables (helpers too), as a module placed as C calls them (elixir-hls-dev#247)
     calls = EHLS.NIF.check_calls(Path.join(dir, "cpu"), 100)
     assert length(calls) > 40
-    assert Enum.all?(calls, fn {_, _, e} -> e == 0 end), inspect(Enum.filter(calls, fn {_, _, e} -> e > 0 end))
+    assert Enum.all?(calls, fn {_, _, e, _} -> e == 0 end), inspect(Enum.filter(calls, fn {_, _, e, _} -> e > 0 end))
+  end
 
-    # every defhls gets a description, the ones that cannot be typed C with the reason
-    assert %{"arity" => 2} = call_desc(dir, "DefhlsMemCases", "fir4")
+  defp call_desc(dir, module, function) do
+    Path.wildcard(Path.join(dir, "cpu/calls/*.json"))
+    |> Enum.map(&JSON.decode!(File.read!(&1)))
+    |> Enum.find(&(&1["module"] == module and &1["function"] == function))
   end
 
   @tag :tmp_dir
-  test "callables: helpers, stateful and plain kernels typed; a u64 or a table that stays one left out", %{tmp_dir: dir} do
+  test "callables: what the circuit computes, and what cannot be one left out", %{tmp_dir: dir} do
     src = Path.join(dir, "calls.ex")
 
     File.write!(src, """
@@ -42,73 +45,92 @@ defmodule EHLS.NIFTest do
 
       @t [3, 1, 4, 1, 5, 9, 2, 6]
 
-      defhls pick(i :: u3) :: u8 do
-        Enum.at(@t, i)
-      end
+      @spec pick(u3) :: u8
+      def pick(i), do: Enum.at(@t, i)
 
-      defhls swap({a, b} :: {u8, s16}, {c, d} :: {u32, u1}) :: {{s16, u8}, u32} do
-        {{b, a}, c + d}
-      end
+      @spec swap({u8, s16}, {u32, u1}) :: {{s16, u8}, u33}
+      def swap({a, b}, {c, d}), do: {{b, a}, c + d}
 
-      defhls count(x :: u8, n :: u16) :: {u8, u16} do
-        {x, n + x}
-      end
+      @spec count(u8, u16) :: {[u8], u16}
+      def count(x, n), do: {[x], n + x &&& 0xFFFF}
 
-      defhls wide(x :: u64, y :: u8) :: u64 do
-        x + y
-      end
+      @spec wide(u64, u8) :: u64
+      def wide(x, y), do: x ||| y
 
-      defhls keep(t :: tuple(u8, 1), x :: s8) :: {tuple(u8, 1), s8} do
-        {t, x - 1}
-      end
+      @spec odd(u8, u1) :: {[u8], u1}
+      def odd(x, on), do: if(on == 1, do: {[x], 0}, else: {[], 1})
 
-      defhls odd(x :: u8, on :: u1) :: {[u8], u1} do
-        if on == 1, do: {[x], 0}, else: {[], 1}
-      end
+      @spec sum3(tuple(u8, 3)) :: u10
+      def sum3(w), do: elem(w, 0) + elem(w, 1) + elem(w, 2)
 
-      defhls sum3(w :: tuple(u8, 3)) :: u16 do
-        elem(w, 0) + elem(w, 1) + elem(w, 2)
-      end
+      @spec below(u8, u8) :: u1
+      def below(x, y), do: x < y
 
-      defhls twice(x :: u8) :: u8 do
-        x + x
-      end
+      @spec either(u8, u1) :: u1
+      def either(x, y), do: if(x == 0, do: y, else: x < 3)
 
-      defhls twices(s :: stream(u8)) :: stream(u8) do
-        s |> map(&twice/1)
-      end
+      @spec if_below(u8, u8) :: u8
+      def if_below(x, y), do: if(below(x, y) == true, do: x, else: y)
 
-      defhls constant(_x :: {}, _y :: {}) :: u8 do
-        7
-      end
+      @spec next(u8, u8) :: u8
+      def next(x, _y), do: x + 1
 
-      defhls nothing(_x :: u8, _y :: u8) :: {} do
-        {}
-      end
+      @spec next_is_0(u8, u8) :: u1
+      def next_is_0(x, y), do: if(next(x, y) == 0, do: 1, else: 0)
 
-      defhls nothings(_x :: u8, _y :: u8) :: {{}, {}} do
-        {{}, {}}
-      end
+      @spec one_of(u2, u8) :: u8
+      def one_of(i, x), do: elem({x, 1}, i)
 
-      defhls bar_baz(x :: u8, y :: u8) :: u8 do
-        x + y
-      end
+      # integers as conditions, true or false in one branch only
+      @spec sel(u1, u8, u8) :: u8
+      def sel(on, a, b), do: if(on, do: a, else: b)
 
-      definstance counter(x) do
+      @spec sel_and(u1, u8) :: u8
+      def sel_and(on, a), do: if(on and a > 3, do: a, else: 0)
+
+      @spec mixed(u8, u8) :: u8
+      def mixed(x, y), do: if(x == 0, do: y < 3, else: x)
+
+      # what is not read, in clauses and within a tuple
+      @spec multi(u8, u8) :: u8
+      def multi(0, _), do: 0
+      def multi(x, _), do: x &&& 0x7F
+
+      @spec flag({u8, u4}) :: u8
+      def flag({a, _b}), do: a
+
+      @spec push(u16, {u10, tuple(u16, 1024)}) :: {u16, {u10, tuple(u16, 1024)}}
+      def push(x, {n, h}), do: {elem(h, n), {n + 1 &&& 1023, put_elem(h, n, x)}}
+
+      @spec crc(u16, u16) :: u16
+      def crc(x, s), do: for(_k <- 0..99_999, reduce: s, do: (s -> s * 3 + x &&& 0xFFFF))
+
+      # calls the comparison cannot follow
+      @spec op({:add, u8} | {:keep, u8, u8}) :: u8
+      def op({:add, x}), do: x + 1
+      def op({:keep, x, _}), do: x
+
+      @spec use_op(u8, u8) :: u9
+      def use_op(x, y), do: op({:add, x}) + (y &&& 1)
+
+      @compile {:inline, inc: 1}
+      @spec inc(u8) :: u8
+      def inc(x), do: x + 1
+
+      @spec use_inc(u8, u8) :: u9
+      def use_inc(x, y), do: inc(x) + (y &&& 1)
+
+      @spec use_use_inc(u8, u8) :: u10
+      def use_use_inc(x, y), do: use_inc(x, y) + 1
+
+      @spec counter(stream(u8)) :: stream(u8)
+      definstance counter(x), on: :fpga do
         x |> transform(0, &count/2)
       end
 
-      definstance odds(x) do
+      @spec odds(stream(u8)) :: stream(u8)
+      definstance odds(x), on: :fpga do
         x |> transform(0, &odd/2)
-      end
-    end
-
-    # its kernel name is NifCalls.bar_baz's
-    defmodule NifCallsBar do
-      use EHLS
-
-      defhls baz(x :: u8, y :: u8) :: u8 do
-        x - y
       end
     end
     """)
@@ -116,34 +138,35 @@ defmodule EHLS.NIFTest do
     ExUnit.CaptureIO.capture_io(fn -> Mix.Tasks.Ehls.Compile.run(["--target", "cpu", "--out", dir, "--vectors", "20", src]) end)
     read = &call_desc(dir, "NifCalls", &1)
 
-    assert %{"arity" => 2, "args" => [["u8", "s16"], ["u32", "u1"]], "ret" => [["s16", "u8"], "u32"]} = read.("swap")
-    assert %{"arity" => 2, "ret" => ["u8", "u16"]} = read.("count")
-    refute Map.has_key?(read.("count"), "skip")
+    assert %{"arity" => 2, "args" => [["u8", "s16"], ["u32", "u1"]], "ret" => [["s16", "u8"], "u33"]} = read.("swap")
     assert read.("wide")["skip"] =~ "u64"
     assert read.("pick")["skip"] =~ "table"
-    assert %{"arity" => 2, "skip" => "a list" <> _} = read.("odd")
-    assert %{"arity" => 1, "skip" => "a window" <> _} = read.("sum3")
-    assert %{"args" => [["u8"], "s8"], "ret" => [["u8"], "s8"]} = read.("keep")
-    assert %{"arity" => 1, "skip" => "a stream function"} = read.("twices")
-    assert read.("nothing")["skip"] =~ "an empty result"
-    assert read.("nothings")["skip"] =~ "an empty result"
-
-    # names: the kernel's, the arity and a hash of the identity (NifCalls.bar_baz and NifCallsBar.baz meet otherwise)
-    k = read.("swap")["kernel"]
-    assert k =~ ~r/^nif_calls_swap__c2_[0-9a-f]{8}$/
-    assert read.("bar_baz")["kernel"] != call_desc(dir, "NifCallsBar", "baz")["kernel"]
-    assert read.("constant")["used"] == [false, false]
-    assert read.("swap")["used"] == [true, true]
-
-    c = EHLS.NIF.call_source(File.read!(Path.join(dir, "cpu/calls/#{k}.mlir")), read.("swap"))
-    assert c =~ "static void #{k}_step(uint64_t arg0, uint64_t arg1, uint64_t arg2, uint64_t arg3, uint64_t *r)"
+    for f <- ~w(odd count), do: assert(read.(f)["skip"] =~ "a list")
+    # (Elixir has true and false there, the circuit 1 and 0)
+    assert read.("below")["skip"] =~ "true or false"
+    assert read.("either")["skip"] =~ "true or false"
+    assert read.("next")["used"] == [true, false]
+    assert read.("multi")["used"] == [true, false]
+    assert read.("flag")["used"] == [true, false]
+    assert read.("sel")["skip"] =~ "an integer as a condition"
+    assert read.("sel_and")["skip"] =~ "an integer as a condition"
+    assert read.("mixed")["skip"] =~ "in one branch"
+    assert read.("push")["skip"] =~ "more than 64"
+    assert read.("crc")["skip"] =~ "a loop of 100000 turns"
+    assert read.("use_op")["skip"] =~ "it calls op, whose values have several shapes"
+    assert read.("use_inc")["skip"] =~ "it calls inc, which @compile inlines"
+    assert read.("use_use_inc")["skip"] =~ "it calls inc, which @compile inlines"
 
     results = EHLS.NIF.check_calls(Path.join(dir, "cpu"), 200)
-    # the instance's generated kernel (count__s) is a callable too; pick, wide, odd, sum3 and twices are left out
-    names = Enum.map(results, fn {k, _, _} -> k |> String.replace(~r/__c\d+_[0-9a-f]{8}$/, "") end) |> Enum.sort()
-    assert names == ~w(nif_calls_bar_baz nif_calls_bar_baz nif_calls_constant nif_calls_count nif_calls_count__s nif_calls_keep
-                       nif_calls_swap nif_calls_twice)
-    assert Enum.all?(results, fn {_, v, e} -> v >= 200 and e == 0 end)
+    by_name = Map.new(results, fn {k, v, e, left} -> {String.replace(k, ~r/^nif_calls_|__c\d+_[0-9a-f]{8}$/, ""), {v, e, left}} end)
+    assert by_name |> Map.keys() |> Enum.sort() == ~w(flag if_below inc multi next next_is_0 one_of op__t sum3 swap)
+    assert Enum.all?(by_name, fn {_, {v, e, _}} -> v >= 200 and e == 0 end)
+
+    # where Elixir's value leaves its type, in the function or in one it calls, or Elixir stops: said, not compared
+    for f <- ~w(if_below sum3 swap), do: assert({_, _, nil} = by_name[f])
+    assert {_, _, {_, "NifCalls.next/2 gives 256: 256 is outside u8"}} = by_name["next"]
+    assert {_, _, {_, "NifCalls.next/2 gives 256: 256 is outside u8"}} = by_name["next_is_0"]
+    assert {_, _, {_, "NifCalls.one_of/2 stops: " <> _}} = by_name["one_of"]
   end
 
   test "the C of a kernel: the step, the packed batch function" do
@@ -166,97 +189,18 @@ defmodule EHLS.NIFTest do
   end
 
   @tag :tmp_dir
-  test "the AtomVM runtime backend: a table of the kernels that runs through ehls_nif.h", %{tmp_dir: dir} do
-    src = Path.join(dir, "kd.ex")
-
-    File.write!(src, """
-    defmodule NifKd do
-      use EHLS
-
-      defhls stream_kernel(x :: u32) :: u32 do
-        a = signed(x &&& 0xFFFF, 16)
-        b = signed(x >>> 16, 16)
-        if a > b, do: a * 3 + b, else: a + b * 2
-      end
-
-      defhls halve(x :: s16, 1 :: u1) :: {[s16], u1} do
-        {[x >>> 1], 0}
-      end
-
-      defhls halve(_x :: s16, _n :: u1) :: {[s16], u1} do
-        {[], 1}
-      end
-    end
-    """)
-
-    System.put_env("EHLS_RUNTIME", "atomvm")
-
-    try do
-      ExUnit.CaptureIO.capture_io(fn -> Mix.Tasks.Ehls.Compile.run(["--target", "cpu", "--out", dir, "--vectors", "50", src]) end)
-    after
-      System.delete_env("EHLS_RUNTIME")
-    end
-
-    assert File.exists?(Path.join(dir, "gen/hw_nif.erl"))
-    erl = File.read!(Path.join(dir, "gen/hw_nif.erl"))
-    assert erl =~ "kernel('NifKd.halve') -> 0;"
-    assert erl =~ "kernel('NifKd.stream_kernel') -> 1;"
-    assert erl =~ "layouts('NifKd.stream_kernel') -> {32, 32};"
-
-    # the table runs on the host: stream_kernel(0x00020001) = 5; halve gives every second input, halved
-    main = Path.join(dir, "main.c")
-
-    File.write!(main, """
-    #include <stdio.h>
-    #include <stdlib.h>
-    #include "ehls_nif.h"
-    int main(void) {
-      if (ehls_nif_count != 2) return 1;
-      const struct ehls_nif_kernel *k = &ehls_nif_kernels[1];
-      void *st = calloc(1, k->state_bytes);
-      k->init(st);
-      uint8_t in[4] = {1, 0, 2, 0}, out[4];
-      if (k->run(st, in, 1, out, 0) != 4 || out[0] != 5 || out[1] || out[2] || out[3]) return 2;
-      k = &ehls_nif_kernels[0];
-      if (k->out_max != 1 || k->in_bytes != 2 || k->out_bytes != 2) return 3;
-      st = calloc(1, k->state_bytes);
-      k->init(st);
-      uint8_t in2[8] = {4, 0, 8, 0, 12, 0, 16, 0}, out2[8];
-      size_t n = k->run(st, in2, 2, out2, 0);          /* two calls: the state is kept */
-      n += k->run(st, in2 + 4, 2, out2 + n, 0);
-      printf("%zu %d %d\\n", n, out2[0], out2[2]);
-      return n == 4 && out2[0] == 4 && out2[2] == 8 ? 0 : 4;
-    }
-    """)
-
-    exe = Path.join(dir, "main")
-    cc = System.find_executable("gcc") || System.find_executable("cc")
-    inc = Path.join(EHLS.Backend.priv("atomvm"), "src")
-    {log, 0} = System.cmd(cc, ["-Wall", "-I", inc, "-o", exe, main, Path.join(dir, "gen/ehls_nif_kernels.c")], stderr_to_stdout: true)
-    refute log =~ "error"
-    assert {_, 0} = System.cmd(exe, [])
-  end
-
-  @tag :tmp_dir
-  test "a file without a defhls function is an error, and --vectors 0 still runs the edge values", %{tmp_dir: dir} do
+  test "a file without a function with a @spec is an error, and --vectors 0 still runs the edge values", %{tmp_dir: dir} do
     empty = Path.join(dir, "empty.ex")
     File.write!(empty, "defmodule NifEmpty do\n  def f, do: 1\nend\n")
 
-    assert_raise Mix.Error, ~r/no defhls function/, fn ->
+    assert_raise Mix.Error, ~r/no function with a @spec/, fn ->
       ExUnit.CaptureIO.capture_io(fn -> Mix.Tasks.Ehls.Compile.run(["--target", "cpu", "--out", Path.join(dir, "o1"), empty]) end)
     end
 
     one = Path.join(dir, "one.ex")
-    File.write!(one, "defmodule NifOne do\n  use EHLS\n  defhls inc(x :: u8) :: u8 do\n    x + 1\n  end\nend\n")
+    File.write!(one, "defmodule NifOne do\n  use EHLS\n  @spec inc(u8) :: u9\n  def inc(x) do\n    x + 1\n  end\nend\n")
 
     out = ExUnit.CaptureIO.capture_io(fn -> Mix.Tasks.Ehls.Compile.run(["--target", "cpu", "--out", Path.join(dir, "o2"), "--vectors", "0", one]) end)
     assert out =~ "RESULT nif_one_inc: vectors=11 errors=0"
-  end
-
-  # a callable's description by its function (the file names hold a hash)
-  defp call_desc(dir, mod, fun) do
-    Path.wildcard(Path.join(dir, "cpu/calls/*.json"))
-    |> Enum.map(&(&1 |> File.read!() |> JSON.decode!()))
-    |> Enum.find(&(&1["module"] == mod and &1["function"] == fun)) || flunk("no callable #{mod}.#{fun}")
   end
 end

@@ -21,22 +21,23 @@ defmodule EHLS.Examples.ClockedSPI do
   # Phases 16 and 17 are idle and wait-for-release, respectively.
   # The transfer counts down from 15 to 0, using two edges per bit.
 
-  defhls step(start :: u1, phase :: u5) :: {u3, u5} do
+  @spec step(u1, u5) :: {[u3], u5}
+  def step(start, phase) do
     cond do
       phase == 16 ->
-        {@idle, if(start == 1, do: 15, else: 16)}
+        {[@idle], if(start == 1, do: 15, else: 16)}
 
       phase < 16 ->
         bit_index = phase >>> 1
         mosi = (@byte >>> bit_index) &&& 1
         sck = (phase + 1) &&& 1
-        {(mosi <<< 2) ||| (sck <<< 1), if(phase == 0, do: 17, else: phase - 1)}
+        {[(mosi <<< 2) ||| (sck <<< 1)], if(phase == 0, do: 17, else: phase - 1)}
 
       start == 0 ->
-        {@idle, 16}
+        {[@idle], 16}
 
       true ->
-        {@idle, 17}
+        {[@idle], 17}
     end
   end
 

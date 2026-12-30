@@ -1,6 +1,6 @@
 defmodule EHLS.NIF.Module.C do
   @moduledoc false
-  # The IR of EHLS.NIF.Module.Lower as C, on the runtime of priv/backend/atomvm/src/ehls_nif_module.h (included by ehls_nif.c
+  # The IR of EHLS.NIF.Module.Lower as C, on the runtime of ehls_atomvm/priv/src/ehls_nif_module.h (included by ehls_nif.c
   # before this). Each function:
   #
   #   static int f_<id>(struct ehls_run *r, size_t fo, int rs, term *ret)
@@ -294,15 +294,11 @@ defmodule EHLS.NIF.Module.C do
   # the slots (a tuple of another size or a leaf that is not an integer of at most 64 bits: function_clause), the step,
   # then the result built at once after one ehls_ensure (nothing collected in between): each leaf cut to its width and
   # sign-extended when signed, a small integer or boxed. No slice check and no resume point: a step is bounded.
-  # An argument written _x (used false) is not checked, as the function does not check it: its leaves are read where
-  # they are integers (a body may still read _x), else 0.
+  # A leaf the step does not read (used: a boolean for each) is not checked, as the function does not look at it, nor is a tuple of
+  # such leaves only: 0 where it is no integer.
   defp instr_c({:typed, d, k, args, used, ret}, f, env) do
     {unpack, {n_in, _}} =
-      Enum.zip([args, used, 1..length(args)//1])
-      |> Enum.flat_map_reduce({0, 0}, fn
-        {t, true, slot}, acc -> unpack(t, "SL(fo, #{slot})", acc, :check)
-        {t, false, slot}, acc -> unpack(t, "SL(fo, #{slot})", acc, :lenient)
-      end)
+      args |> Enum.with_index(1) |> Enum.flat_map_reduce({0, 0}, fn {t, slot}, acc -> unpack(t, "SL(fo, #{slot})", acc, used) end)
 
     n_out = length(leaves(ret))
     {build, top, {_, _, words}} = pack(ret, {0, 0, 0}, k)
@@ -632,38 +628,36 @@ defmodule EHLS.NIF.Module.C do
 
   # C that reads a value of type t (in expression e) into a[k..]; acc {next leaf, next temporary}
   # (cut to its width here: the step cuts only what is narrower than its port)
-  # mode :check raises function_clause on a value the type does not describe, :lenient reads 0 for it
-  defp unpack(t, e, {k, n}, mode) when is_binary(t) do
+  # a value the type does not describe raises function_clause, or is 0 where the step does not read it
+  defp unpack(t, e, {k, n}, used) when is_binary(t) do
     {width, _} = leaf_type(t)
     cut = if width == 64, do: "(uint64_t) x", else: "((uint64_t) x & #{hex_mask(width)})"
 
     code =
-      case mode do
-        :check -> ["        if (!ehls_int64_of(#{e}, &x)) return ehls_raise(r, EHLS_RT(function_clause));\n", "        a[#{k}] = #{cut};\n"]
-        :lenient -> ["        a[#{k}] = ehls_int64_of(#{e}, &x) ? #{cut} : 0;\n"]
-      end
+      if Enum.at(used, k),
+        do: ["        if (!ehls_int64_of(#{e}, &x)) return ehls_raise(r, EHLS_RT(function_clause));\n", "        a[#{k}] = #{cut};\n"],
+        else: ["        a[#{k}] = ehls_int64_of(#{e}, &x) ? #{cut} : 0;\n"]
 
     {code, {k + 1, n}}
   end
 
-  defp unpack(l, e, {k, n}, mode) when is_list(l) do
+  defp unpack(l, e, {k, n}, used) when is_list(l) do
     tv = "t#{n}"
     ok = "term_is_tuple(#{tv}) && term_get_tuple_arity(#{tv}) == #{length(l)}"
 
     {body, acc} =
       l
       |> Enum.with_index()
-      |> Enum.flat_map_reduce({k, n + 1}, fn {t, i}, acc -> unpack(t, "term_get_tuple_element(#{tv}, #{i})", acc, mode) end)
+      |> Enum.flat_map_reduce({k, n + 1}, fn {t, i}, acc -> unpack(t, "term_get_tuple_element(#{tv}, #{i})", acc, used) end)
+
+    {k2, _} = acc
 
     code =
-      case mode do
-        :check ->
-          ["        term #{tv} = #{e};\n", "        if (!(#{ok})) return ehls_raise(r, EHLS_RT(function_clause));\n", body]
-
-        :lenient ->
-          {k2, _} = acc
-          zeros = for j <- k..(k2 - 1)//1, do: "            a[#{j}] = 0;\n"
-          ["        term #{tv} = #{e};\n", "        if (#{ok}) {\n", body, "        } else {\n", zeros, "        }\n"]
+      if Enum.any?(k..(k2 - 1)//1, &Enum.at(used, &1)) do
+        ["        term #{tv} = #{e};\n", "        if (!(#{ok})) return ehls_raise(r, EHLS_RT(function_clause));\n", body]
+      else
+        zeros = for j <- k..(k2 - 1)//1, do: "            a[#{j}] = 0;\n"
+        ["        term #{tv} = #{e};\n", "        if (#{ok}) {\n", body, "        } else {\n", zeros, "        }\n"]
       end
 
     {code, acc}

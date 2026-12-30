@@ -5,50 +5,62 @@ defmodule EHLS.StreamTest do
     use EHLS
     alias EHLS.Stream, as: S
 
-    defhls twice(x :: u8) :: u16 do
+    @spec twice(u8) :: u16
+    def twice(x) do
       x * 2
     end
 
-    defhls odd(x :: u8) :: u1 do
+    @spec odd(u8) :: u1
+    def odd(x) do
       x &&& 1
     end
 
-    defhls count(_x :: u16, n :: u8) :: {u8, u8} do
-      {n, n + 1}
+    @spec count(u16, u8) :: {[u8], u8}
+    def count(_x, n) do
+      {[n], n + 1}
     end
 
-    defhls half(x :: u16, on :: u1) :: {[u16], u1} do
+    @spec half(u16, u1) :: {[u16], u1}
+    def half(x, on) do
       if on == 1, do: {[x], 0}, else: {[], 1}
     end
 
-    defhls mix(a :: u8, b :: u8) :: u16 do
+    @spec mix(u8, u8) :: u16
+    def mix(a, b) do
       a + b * 256
     end
 
-    defhls diff(w :: tuple(s16, 3)) :: s18 do
+    @spec diff(tuple(s16, 3)) :: s18
+    def diff(w) do
       elem(w, 2) - elem(w, 0)
     end
 
+    @spec plain(stream(u8)) :: stream(u16)
     definstance plain(w), on: :cpu do
       w |> filter(&odd/1) |> map(&twice/1) |> transform(1, &half/2)
     end
 
+    @spec moduled(stream(u8)) :: stream(u16)
     definstance moduled(w), on: :cpu do
       w |> EHLS.Stream.filter(&odd/1) |> S.map(&twice/1) |> S.transform(1, &half/2)
     end
 
+    @spec counted(stream(u16)) :: stream(u8)
     definstance counted(w), on: :cpu do
       w |> transform(5, &count/2)
     end
 
+    @spec zipped(stream(u8), stream(u8)) :: stream(u16)
     definstance zipped(a, b), on: :cpu do
       zip_with(a, b, &mix/2)
     end
 
+    @spec gaps(stream(s16)) :: stream(s18)
     definstance gaps(w), on: :cpu do
       w |> chunk_every(3, 4, :discard) |> map(&diff/1)
     end
 
+    @spec chunks(stream(s16)) :: stream(s18)
     definstance chunks(w), on: :cpu do
       w |> chunk_every(3, 2, :discard) |> map(&diff/1)
     end
@@ -90,7 +102,12 @@ defmodule EHLS.StreamTest do
   test "run takes every element and gives :ok; options are checked" do
     assert S.run(S.map([1, 2], &Fns.twice/1)) == :ok
     assert_raise ArgumentError, ~r/unknown option/, fn -> S.map([1], &Fns.twice/1, nope: 1) end
-    assert Enum.to_list(S.transform([1], 0, &Fns.count/2, name: :n)) == [0]
+    # what the CPU reads is an output, and where a state is kept is the compiler's
+    assert_raise ArgumentError, ~r/no option name: .* hold\(:level\)/, fn -> S.transform([1], 0, &Fns.count/2, name: :n) end
+    assert_raise ArgumentError, ~r/no option memory: .*block_ram\(Tuple.duplicate/, fn -> S.transform([1], 0, &Fns.count/2, memory: [:n]) end
+    # a mark is the value itself
+    t = {0, 0}
+    assert {S.block_ram(t), S.registers(t)} == {t, t}
   end
 
   test "what chunk_every cannot be stops the compile" do
@@ -103,9 +120,11 @@ defmodule EHLS.StreamTest do
         Code.compile_string("""
         defmodule ChunkCase#{System.unique_integer([:positive])} do
           use EHLS
-          defhls diff(w :: tuple(s16, 3)) :: s18 do
+          @spec diff(tuple(s16, 3)) :: s18
+          def diff(w) do
             elem(w, 2) - elem(w, 0)
           end
+          @spec i(stream(u32)) :: stream(u32)
           definstance i(w) do
             #{src}
           end
@@ -114,25 +133,16 @@ defmodule EHLS.StreamTest do
       end
     end
 
-    assert_raise CompileError, ~r/Enum.at\(@t, i\)/, fn ->
-      Code.compile_string("""
-      defmodule TableOld#{System.unique_integer([:positive])} do
-        use EHLS
-        @t [1, 2, 3, 4]
-        defhls f(i :: u2) :: u8 do
-          table(@t, i)
-        end
-      end
-      """)
-    end
-
     assert_raise CompileError, ~r/w is a tuple: elem\(w, i\)/, fn ->
       Code.compile_string("""
       defmodule ChunkIndex#{System.unique_integer([:positive])} do
         use EHLS
-        defhls f(w :: tuple(s16, 2)) :: s16 do
+        @spec f(tuple(s16, 2)) :: s16
+        def f(w) do
           w[0]
         end
+        @spec i(stream(u32)) :: stream(s16)
+        definstance i(w), do: w |> chunk_every(2, 2, :discard) |> map(&f/1)
       end
       """)
     end

@@ -8,7 +8,7 @@ defmodule EHLS.Blocks do
   along):
 
       defmodule MyApp do
-        use EHLS, blocks: [EHLS.USBHost, {EHLS.I2S, pins: [dout: "j5:7"]}, EHLS.RPiDisplay35],
+        use EHLS, blocks: [EHLS.USBHost, {EHLS.I2S, pins: [dout: "j5:7"]}, EHLS.ILI9486],
           peripherals: [:lcd]
 
         definstance radio do
@@ -28,30 +28,34 @@ defmodule EHLS.Blocks do
       config :elixir_hls,
         block_options: [
           {EHLS.I2S, pins: [dout: "j5:3", bclk: "j5:2", lrclk: "j5:1"]},
-          {EHLS.RPiDisplay35, pins: [sclk: "j4:3", mosi: "j4:2"]}
+          {EHLS.ILI9486, pins: [sclk: "j4:3", mosi: "j4:2"]}
         ]
 
   Each entry is merged over the options of that package in every module that uses it,
   nested keyword lists key by key in the source's order (`pins:` above changes only the pins it
   names; new keys come after). The config
-  adds no packages (which packages a target builds is its own config, e.g. atomvm-tang25k-hls'
+  adds no packages (which packages a target builds is its own config, e.g. ehls_tang25k_riscv's
   `blocks:`): a module that does not use one leaves its entry out; an entry that is no
   `{package, options}` stops the compile.
 
+  A module for several boards, whose blocks come from another package on each, leaves the packages to the
+  config too: `use EHLS, blocks: :config` takes every entry of `block_options:` (`{package, []}` for one
+  without options), and the module only says `usb_bulk_in()`:
+
+      # config/kr260.exs; the Tang's has {EHLS.USBHost, []}
+      config :elixir_hls, block_options: [{EHLS.KR260.USB, []}, {EHLS.I2S, pins: [...]}]
+
+  Two packages on the same pin stop `mix ehls.compile`, as the pins are written: in `endpoints/1`, in `EHLS.GPIO`'s options, and in a
+  `pins:` option of a package in its SoC backend's form (`pins: [dout: "j5:3"]`). A default pin in such a package's own source is not seen there.
+
   ## A package written in elixir-hls
 
-  A package can have its circuits in Elixir instead of in its SoC backend's form: `circuits/0` names
-  the modules whose `definstance ..., on: :fpga` are its gateware, and `endpoints/1` what they reach
-  outside them, the registers of the CPU and the package's source blocks:
+  A package can have its circuits in Elixir instead of in its SoC backend's form. `endpoints/1` says what they reach
+  outside them, the registers of the CPU and the package's source blocks, and the circuits are the
+  `definstance ..., on: :fpga` of the module `<package>.Circuits`:
 
       defmodule MyPkg do
-        @behaviour EHLS.Blocks
-        def soc, do: :litex
-        def gateware, do: "my_pkg"
-        def blocks, do: %{limits: {:source, 0}}
-        def types, do: %{limits: {nil, :u8}}
-        def peripherals, do: []
-        def circuits, do: [MyPkg.Circuits]
+        use EHLS.Blocks
 
         def endpoints(_options),
           do: %{limit: {:register, :w, 8, written: :limit_written},
@@ -67,6 +71,16 @@ defmodule EHLS.Blocks do
           input(:limit) |> to_event(on: :change) |> output(:limits)
         end
       end
+
+  The rest has a default with `use EHLS.Blocks`, and is written only where it is to be another:
+
+  | | Default |
+  |---|---|
+  | `c:soc/0` | `:litex` |
+  | `c:gateware/0` | the module's name, `"my_pkg"` of `MyPkg`, `"my_pkg_lamp"` of `MyPkg.Lamp` |
+  | `c:peripherals/0` | `[]` |
+  | `c:circuits/0` | `[MyPkg.Circuits]`, with `endpoints/1` |
+  | `c:blocks/0`, `c:types/0` | the sources and sinks of `endpoints/1`, as it gives them for the application's options |
 
   An application that uses the package (`use EHLS, blocks: [MyPkg]`) builds these circuits with
   its own: `mix ehls.compile` compiles their source files too, found by their modules. The CPU
@@ -92,10 +106,13 @@ defmodule EHLS.Blocks do
   """
   @type block :: {:source | :block | :sink | :level, arity :: non_neg_integer()}
 
-  @doc "The SoC backend the package is for (`c:EHLS.SoC.name/0`, e.g. `:litex`)."
+  @doc "The SoC backend the package is for (`c:EHLS.SoC.name/0`). `:litex` with `use EHLS.Blocks`."
   @callback soc() :: atom()
 
-  @doc "The blocks: name => {kind, number of integer arguments}."
+  @doc """
+  The blocks: name => {kind, number of integer arguments}. The sources (`{:source, 0}`) and sinks (`{:sink, 0}`) of
+  `c:endpoints/1` are blocks without being named here.
+  """
   @callback blocks() :: %{atom() => block()}
 
   @doc """
@@ -107,14 +124,17 @@ defmodule EHLS.Blocks do
 
   @doc """
   What the package's blocks take and give: name => `{in, out}`, each a type (`:u8`, `{:s16, :s16}`), `:any` (takes every type) or
-  `nil` (nothing). A block not named here works on `:u32`.
+  `nil` (nothing). A block not named here works on `:u32`; those of `c:endpoints/1` have their type there.
   """
   @callback types() :: %{atom() => {term(), term()}}
 
-  @doc "The SoC peripherals an application can ask for with `use EHLS, peripherals: [...]`."
+  @doc "The SoC peripherals an application can ask for with `use EHLS, peripherals: [...]`. `[]` with `use EHLS.Blocks`."
   @callback peripherals() :: [atom()]
 
-  @doc "The package's gateware, as its SoC backend names it."
+  @doc """
+  The package's gateware, as its SoC backend names it. With `use EHLS.Blocks` the module's name, `"my_pkg_lamp"` of
+  `MyPkg.Lamp`. No two packages of a design have the same.
+  """
   @callback gateware() :: String.t()
 
   @doc """
@@ -167,7 +187,8 @@ defmodule EHLS.Blocks do
   The modules whose `definstance ..., on: :fpga` are the package's gateware, instead of a module of
   its SoC backend: the SoC backend joins them to the SoC through `c:endpoints/1`, and an application
   that uses the package builds them with its own circuits (`mix ehls.compile` compiles their sources
-  too). `gateware/0` still names the package (its registers are `<gateware>_<name>`).
+  too). `gateware/0` still names the package (its registers are `<gateware>_<name>`). With `use EHLS.Blocks` and
+  `c:endpoints/1` it is the module `Circuits` under the package's.
   """
   @callback circuits() :: [module()]
 
@@ -179,7 +200,7 @@ defmodule EHLS.Blocks do
       cycle the written value is new in (each write of the CPU, whatever it wrote), else `0`;
     * `{:register, :r, width}`: a register the CPU reads; in the circuits `output(name)`;
     * `{:source, type, buffer: depth}` or `{:source, type, buffer: depth, ready: level}`: the package's
-      source block of that name (in `blocks/0`, kind `:source`, giving `type` in `types/0`): in the
+      source block of that name, giving `type`: in the
       circuits `output(name)` of an event, or `output(name, when: &f/1)` of a clocked signal (as
       `to_stream`, `buffer:` from the endpoint), in `:sys` or in another clock domain (then its FIFO
       crosses to `:sys`); the application's pipeline takes it as `name()`. Without `ready:` a word that
@@ -195,21 +216,24 @@ defmodule EHLS.Blocks do
       dropped). While the circuits' domain is in reset, `level` is 0 and nothing goes in (if a pipeline
       takes the source);
     * `{:memory, :w | :r, type, depth}` or `{:memory, mode, type, depth, at: offset}`: a memory the CPU
-      and one clocked step of the circuits share, `depth` elements of `type` (`:u8`, `:u16`, `:u32`, or
-      signed), a power of two, at least two elements and one 32-bit word. `:w` the CPU writes and the step reads, `:r` the step writes and
-      the CPU reads: in the circuits a part of one transform's state, `transform(init, &step/2,
-      memory: [part: name])` (EHLS.ClockedMemory), in the step's domain. The CPU sees it in 32-bit words,
+      and the circuits share, `depth` elements of `type` (`:u8`, `:u16`, `:u32`, or
+      signed), a power of two, at least two elements and one 32-bit word. `:w` the CPU writes and the circuits read:
+      `read(name, at)` in a `definstance` is the element at `at`, a clock later. `:r` the circuits write and the CPU reads:
+      `write(name, at, data, when: we)`, a line of its own, puts `data` at `at` in the clocks `we` is 1 (without `when:`, in each), and nothing
+      while its clock domain is in reset. Each at one place, all its signals in one clock domain; the memory
+      is a block RAM with a port on each side's clock. The CPU sees it in 32-bit words,
       the elements packed little-endian, at `offset` bytes in the package's memory window (by default
       the lowest offset free for it, aligned to its size, the memories without `at:` taken by name);
-      the CPU reaches it by name: `EHLS.Memory.of(package, name)` is a handle a `defmem` function takes
-      as a tuple (`EHLS.defmem/2`). Its content is 0 at power-on and kept through resets; a word is used
+      the CPU reaches it by name, `EHLS.Memory.of(package, name)`, in an agent, and uses it with
+      `EHLS.Memory.read/2` and `write/3`. Its content is 0 at power-on and kept through resets; a word is used
       by one side at a time, handed over by the package's registers;
-    * `{:sink, type}`: the package's sink block of that name (in `blocks/0`, kind `{:sink, 1}`, taking
-      `type` in `types/0`: an integer of up to 64 bits, or a tuple of fields of up to 32 bits). The
-      application's pipeline ends in it as `name(initial)`; it takes every value and holds the last, a
-      value in `:sys` the circuits read with `input(name)`: `initial` until the first after the SoC's
-      reset (a tuple's is 0), kept while the pipeline is stopped. At most one pipeline ends in it (0 if none does). A tuple is read
-      as one level of its fields packed, the first in the low bits;
+    * `{:sink, type}`: the package's sink block of that name, taking
+      `type` (an integer of up to 64 bits, or a tuple of fields of up to 32 bits). The
+      application's pipeline ends in it, `xs |> name()`; at most one does. In the circuits `input(name)` is an event in
+      `:sys`, one for each value that arrives, two equal ones in a row too. `to_value(initial: v)` holds the last as a value,
+      `v` until the first after the SoC's reset, kept while the pipeline is stopped; `to_clocked(:sys, initial: v)` gives
+      `{valid, value}`, `valid` 1 for one cycle a value; `to_stream(buffer: n, overflow: :drop)` a stream (of up to 32 bits a field). The sink takes a
+      value a cycle and does not wait for the circuit: one that is busy with the last value keeps the next, or loses it;
     * `{:port, :in | :out, width}`: a level in `:sys` between the package's circuits and the
       application's, 1 to 64 bits, without the CPU. `:in` the circuits drive with `output(name)` and the
       application reads with `input(name)`; `:out` the other way round. One side drives it; it is 0 if
@@ -284,14 +308,72 @@ defmodule EHLS.Blocks do
   """
   @callback memory_ports(term()) :: map()
 
-  @optional_callbacks waits: 0, types: 0, registers: 0, options: 1, table: 1, check_sources: 2, check_stage: 3, stage_table: 3, level_ports: 1,
+  @optional_callbacks blocks: 0, waits: 0, types: 0, registers: 0, options: 1, table: 1, check_sources: 2, check_stage: 3, stage_table: 3, level_ports: 1,
                       circuits: 0, endpoints: 1, memory_ports: 1, verilog: 1
+
+  @doc false
+  defmacro __using__(_opts) do
+    quote do
+      @behaviour EHLS.Blocks
+      @before_compile EHLS.Blocks
+    end
+  end
+
+  @doc false
+  # what a package leaves out, of what does not depend on its options (blocks/0 and types/0: used/2)
+  defmacro __before_compile__(env) do
+    unless Enum.any?([endpoints: 1, blocks: 0, peripherals: 0, circuits: 0, level_ports: 1, registers: 0], &Module.defines?(env.module, &1, :def)),
+      do: raise(CompileError, file: env.file, line: env.line, description: "#{inspect(env.module)}: a block package has endpoints/1, def endpoints(options), or blocks/0")
+
+    defaults = [soc: :litex, peripherals: [], gateware: gateware_of(env.module)]
+    ends? = Module.defines?(env.module, {:endpoints, 1}, :def)
+    defaults = if ends?, do: defaults ++ [circuits: [Module.concat(env.module, Circuits)]], else: defaults
+
+    for {name, value} <- defaults, not Module.defines?(env.module, {name, 0}, :def) do
+      quote do
+        @impl EHLS.Blocks
+        def unquote(name)(), do: unquote(value)
+      end
+    end
+  end
+
+  defp gateware_of(module), do: module |> Module.split() |> Enum.map_join("_", &(&1 |> Macro.underscore() |> String.replace("/", "_")))
+
+  @doc false
+  # a package as a module uses it, once describe/3 has checked it: {package, blocks, types}. The sources and sinks of its
+  # endpoints for these options, and what it says itself
+  def used(package, options \\ []) do
+    said = fn f -> if Code.ensure_loaded?(package) and function_exported?(package, f, 0), do: apply(package, f, []), else: %{} end
+
+    ends =
+      if Code.ensure_loaded?(package) and function_exported?(package, :endpoints, 1),
+        do: package.endpoints(if(function_exported?(package, :options, 1), do: package.options(options), else: options)),
+        else: %{}
+
+    {blocks, types} = of_ends(ends)
+    {package, Map.merge(blocks, said.(:blocks)), Map.merge(types, said.(:types))}
+  end
+
+  # the blocks and types of the sources and sinks among endpoints
+  defp of_ends(ends) do
+    blocks = for {name, e} <- ends, kind = %{source: {:source, 0}, sink: {:sink, 0}}[elem(e, 0)], into: %{}, do: {name, kind}
+    types = for {name, e} <- ends, Map.has_key?(blocks, name), into: %{}, do: {name, if(elem(e, 0) == :source, do: {nil, elem(e, 1)}, else: {elem(e, 1), nil})}
+    {blocks, types}
+  end
+
+  # those of a module (used/2, or the packages alone) after the defaults
+  defp all_used(packages) do
+    packages = Enum.map(packages, &if(is_tuple(&1), do: &1, else: used(&1)))
+    Enum.map(defaults(Enum.map(packages, fn {p, _, _} -> p end)), &used/1) ++ packages
+  end
+
+  defp package_of(packages, gateware), do: Enum.find_value(all_used(packages), fn {p, _, _} -> p.gateware() == gateware && p end)
 
   @doc false
   # every stage using a block of the packages checked by its package, if it does that
   def check_stages!(stages, packages, tables) do
     for %{block: block, args: args, gateware: gateware} = stage <- stages,
-        p = Enum.find(defaults(packages) ++ packages, &(&1.gateware() == gateware)),
+        p = package_of(packages, gateware),
         Code.ensure_loaded?(p) and function_exported?(p, :check_stage, 3) do
       EHLS.Error.at(stage[:line], fn ->
         p.check_stage(String.to_atom(block), args, Map.get(tables, gateware, %{}))
@@ -306,7 +388,7 @@ defmodule EHLS.Blocks do
   def stage_tables(stages, packages, tables) do
     for st <- stages do
       with %{block: block, args: args, gateware: gateware} <- st,
-           p when p != nil <- Enum.find(defaults(packages) ++ packages, &(&1.gateware() == gateware)),
+           p when p != nil <- package_of(packages, gateware),
            true <- Code.ensure_loaded?(p) and function_exported?(p, :stage_table, 3),
            update when update != %{} <- p.stage_table(String.to_atom(block), args, Map.get(tables, gateware, %{})) do
         Map.put(st, :table_update, update)
@@ -317,14 +399,24 @@ defmodule EHLS.Blocks do
   end
 
   @doc false
-  # [{package, options}] of a module with the application's block options merged over the options. With
-  # the module's env (`use EHLS`): its config read as compile-time config (always, so that a change
+  # [{package, options}] of a module with the application's block options merged over the options;
+  # `:config` for the packages (`blocks: :config`): those of the config.
+  # With the module's env (`use EHLS`): its config read as compile-time config (always, so that a change
   # recompiles the module), or EHLS_BLOCK_OPTIONS when set (an elixirc of mix ehls.compile, see options/0).
   def configured(packages, config_or_env \\ [])
 
   def configured(packages, %Macro.Env{} = env) do
     config = Application.compile_env(env, :elixir_hls, :block_options, [])
     configured(packages, from_env() || config)
+  end
+
+  def configured(:config, config) do
+    check!(config)
+
+    for {m, _} <- config, Code.ensure_compiled(m) != {:module, m},
+        do: raise(ArgumentError, "blocks: :config: no package #{inspect(m)} (config :elixir_hls, block_options:) among the dependencies")
+
+    config |> Enum.map(&elem(&1, 0)) |> Enum.uniq() |> Enum.map(&{&1, []}) |> configured(config)
   end
 
   def configured(packages, config) do
@@ -419,7 +511,7 @@ defmodule EHLS.Blocks do
     reserved = ["ehls_gpio" | for(p <- every_default(), Code.ensure_loaded?(p), do: p.gateware())]
 
     if not circuits? and function_exported?(package, :endpoints, 1),
-      do: raise(ArgumentError, "#{inspect(package)}: endpoints/1 are the ends of the package's own circuits; give circuits/0 too")
+      do: raise(ArgumentError, "#{inspect(package)}: endpoints/1 are the ends of the package's own circuits; give circuits/0 too, or use EHLS.Blocks, whose default it is")
 
     if circuits? and not (is_binary(package.gateware()) and package.gateware() =~ ~r/\A[a-z][a-z0-9_]*\z/),
       do: raise(ArgumentError, "#{inspect(package)}: gateware #{inspect(package.gateware())} is a lowercase identifier (a-z, 0-9, _)")
@@ -645,10 +737,7 @@ defmodule EHLS.Blocks do
     endpoints = if function_exported?(package, :endpoints, 1), do: package.endpoints(options), else: %{}
     bad = fn msg -> raise ArgumentError, "#{inspect(package)}.endpoints/1: #{msg}" end
     unless is_map(endpoints), do: bad.("a map of name => endpoint, got #{inspect(endpoints)}")
-    sources = for {b, {:source, 0}} <- package.blocks(), do: b
-    sinks = for {b, {:sink, 1}} <- package.blocks(), do: b
-    # (declared in the package itself: the pipeline takes the type of the package whose block it is)
-    types = if function_exported?(package, :types, 0), do: package.types(), else: %{}
+    for {name, _} <- endpoints, not is_atom(name), do: bad.("an endpoint's name is an atom, got #{inspect(name)}")
 
     checked =
       Map.new(endpoints, fn
@@ -674,9 +763,16 @@ defmodule EHLS.Blocks do
                               "{:clock, :module, period_ns[, related: clock]}, " <>
                               "got #{inspect(other)}")
       end)
-      |> Map.new(fn
+
+    # (what the package says itself, blocks/0 and types/0, agrees with them)
+    {of_ends, types_of_ends} = of_ends(checked)
+    said = fn f -> if function_exported?(package, f, 0), do: apply(package, f, []), else: %{} end
+    blocks = Map.merge(of_ends, said.(:blocks))
+    types = Map.merge(types_of_ends, said.(:types))
+
+    checked =
+      Map.new(checked, fn
         {name, {:register, mode, width, opts}} = e ->
-          unless is_atom(name), do: bad.("an endpoint's name is an atom, got #{inspect(name)}")
           unless mode in [:r, :w], do: bad.("#{name}: a register is :r or :w, got #{inspect(mode)}")
           unless is_integer(width) and width in 1..32, do: bad.("#{name}: a register is 1 to 32 bits, got #{inspect(width)}")
 
@@ -692,7 +788,7 @@ defmodule EHLS.Blocks do
           elem(e, 0) |> then(&{&1, {:register, mode, width, written}})
 
         {name, {:source, type, opts}} ->
-          unless name in sources, do: bad.("#{name}: a source endpoint is a block of the package's blocks/0 of kind {:source, 0}")
+          unless blocks[name] == {:source, 0}, do: bad.("#{name}: a source endpoint is a block {:source, 0}, blocks/0 says #{inspect(blocks[name])}")
 
           # (the description and the SoC backend know those by name)
           if name in builtin_names() or String.starts_with?(Atom.to_string(name), ["hw__", "__"]),
@@ -712,14 +808,8 @@ defmodule EHLS.Blocks do
 
           type = source_type!(type, name, bad)
 
-          case Map.fetch(types, name) do
-            {:ok, {nil, declared}} ->
-              unless EHLS.Compiler.block_type(declared) == type,
-                do: bad.("#{name}: the source gives #{inspect(declared)} in types/0, its endpoint #{inspect(type)}")
-
-            _ ->
-              bad.("#{name}: give the source's type in types/0 too, #{name}: {nil, #{inspect(type_spec(type))}}")
-          end
+          unless match?({nil, declared} when declared != nil, types[name]) and EHLS.Compiler.block_type(elem(types[name], 1)) == type,
+            do: bad.("#{name}: the source is #{inspect(types[name])} in types/0, its endpoint gives #{inspect(type_spec(type))}")
 
           {name, {:source, type, depth, ready}}
 
@@ -748,21 +838,15 @@ defmodule EHLS.Blocks do
           {name, {:memory, mode, {w, signed}, depth, at}}
 
         {name, {:sink, type}} ->
-          unless name in sinks, do: bad.("#{name}: a sink endpoint is a block of the package's blocks/0 of kind {:sink, 1} (its argument the initial value)")
+          unless blocks[name] == {:sink, 0}, do: bad.("#{name}: a sink endpoint is a block {:sink, 0} (no argument: its circuit has the initial value), blocks/0 says #{inspect(blocks[name])}")
 
           if name in builtin_names() or String.starts_with?(Atom.to_string(name), ["hw__", "__"]),
             do: bad.("#{name}: a name of a built-in block or stage; give the sink another name")
 
           type = sink_type!(type, name, bad)
 
-          case Map.fetch(types, name) do
-            {:ok, {declared, nil}} ->
-              unless EHLS.Compiler.block_type(declared) == type,
-                do: bad.("#{name}: the sink takes #{inspect(declared)} in types/0, its endpoint #{inspect(type_spec(type))}")
-
-            _ ->
-              bad.("#{name}: give the sink's type in types/0 too, #{name}: {#{inspect(type_spec(type))}, nil}")
-          end
+          unless match?({declared, nil} when declared != nil, types[name]) and EHLS.Compiler.block_type(elem(types[name], 0)) == type,
+            do: bad.("#{name}: the sink is #{inspect(types[name])} in types/0, its endpoint takes #{inspect(type_spec(type))}")
 
           {name, {:sink, type}}
 
@@ -824,9 +908,9 @@ defmodule EHLS.Blocks do
     if length(names) != length(Enum.uniq(names)), do: bad.("a name used twice: #{inspect(names -- Enum.uniq(names))}")
 
     # its blocks are its sources and sinks (its circuits make no other kind yet)
-    for {block, _} <- package.blocks(), not match?({:source, _, _, _}, checked[block]) and not match?({:sink, _}, checked[block]),
+    for {block, _} <- blocks, not match?({:source, _, _, _}, checked[block]) and not match?({:sink, _}, checked[block]),
         do: bad.("the block #{inspect(block)} of blocks/0 has no source or sink endpoint (a package written in elixir-hls " <>
-                 "has sources {:source, 0} and sinks {:sink, 1} only)")
+                 "has sources {:source, 0} and sinks {:sink, 0} only)")
     place_memories(checked, bad)
   end
 
@@ -973,28 +1057,9 @@ defmodule EHLS.Blocks do
     end
   end
 
-  @doc false
-  # a sink of a package written in elixir-hls: its one argument, the value held before the first, fits its type
-  def check_sinks!(stages, ports) do
-    for %{block: block, args: args, gateware: gateware} = stage <- stages,
-        %{sink: %{fields: fields} = sink, ports: [%{provider: ^gateware}]} <- [ports[String.to_atom(block)]] do
-      EHLS.Error.at(stage[:line], fn ->
-        case {args, fields, sink[:tuple]} do
-          {[v], [[w, signed]], false} when is_integer(v) ->
-            {lo, hi} = if signed, do: {-Bitwise.bsl(1, w - 1), Bitwise.bsl(1, w - 1) - 1}, else: {0, Bitwise.bsl(1, w) - 1}
-            unless v >= lo and v <= hi, do: raise(ArgumentError, "#{block}(#{v}): the initial value is #{if signed, do: "s", else: "u"}#{w}")
-
-          {[0], _, true} ->
-            :ok
-
-          _ ->
-            raise ArgumentError, "#{block}: its argument is the value held before the first (an integer; 0 for a tuple)"
-        end
-      end)
-    end
-
-    :ok
-  end
+  # a type as lists, for JSON: [width, signed], a tuple the list of its fields'
+  defp type_list({:tuple, ts}), do: Enum.map(ts, &type_list/1)
+  defp type_list({w, s}), do: [w, s]
 
   # [{width, signed}] of a scalar or a tuple (nested tuples flattened)
   defp fields({:tuple, ts}), do: Enum.flat_map(ts, &fields/1)
@@ -1012,7 +1077,7 @@ defmodule EHLS.Blocks do
     # (stages the description knows by name, and the pipeline's own syntax)
     stages = [:hold, :broadcast, :subscribe, :level_changes, :latest, :ticks, :map, :transform, :filter, :chunk_every,
               :zip, :zip_with, :to_stream, :to_event, :to_value, :to_clocked, :input, :output, :sync, :cdc, :reg, :clock_domain]
-    stages ++ for(p <- every_default(), Code.ensure_loaded?(p), {b, _} <- p.blocks(), do: b)
+    stages ++ for(p <- every_default(), Code.ensure_loaded?(p), {b, _} <- elem(used(p), 1), do: b)
   end
 
   # the language's blocks and the built-in packages of the SoC backends a module may end up with: the build's when
@@ -1116,11 +1181,10 @@ defmodule EHLS.Blocks do
         # (in the domain of the source's output: EHLS.Wiring checks that the circuits read it there)
         if ready, do: Map.put(acc, ready, %{direction: :in, width: 1, ports: [ready], ready: name}), else: acc
 
-      # the value a sink holds: an input of the package's own circuits
+      # the values a sink takes: an event of the package's own circuits
       {name, {:sink, type}}, acc ->
         width = type |> fields() |> Enum.map(&elem(&1, 0)) |> Enum.sum()
-        sink = %{fields: Enum.map(fields(type), &Tuple.to_list/1), tuple: match?({:tuple, _}, type)}
-        Map.put(acc, name, %{direction: :in, width: width, ports: [name], clock: :sys, sink: sink})
+        Map.put(acc, name, %{direction: :in, width: width, ports: [name], clock: :sys, sink: type_list(type)})
 
       # a level between the package's own circuits and the application's: its direction the application's (the
       # circuits see the other one)
@@ -1152,7 +1216,7 @@ defmodule EHLS.Blocks do
       {name, {:wire, width}}, acc ->
         Map.put(acc, name, %{direction: :wire, width: width, ports: [name], inner: true})
 
-      # a part of one clocked step's state (transform(..., memory: [part: name])), no input or output
+      # read(name, at) or write(name, at, data, when: we) in the package's circuits (EHLS.Wiring), no input or output
       {name, {:memory, mode, {w, signed}, depth, _}}, acc ->
         Map.put(acc, name, %{direction: :memory, width: 0, ports: [name], memory: %{mode: mode, width: w, signed: signed, depth: depth}})
     end)
@@ -1219,7 +1283,7 @@ defmodule EHLS.Blocks do
   # name => {kind, arity, gateware} over the given packages (the defaults first; a later
   # package wins over an earlier one with the same block name)
   def table(packages) do
-    for p <- defaults(packages) ++ packages, {name, {kind, arity}} <- p.blocks(), into: %{} do
+    for {p, blocks, _} <- all_used(packages), {name, {kind, arity}} <- blocks, into: %{} do
       {name, {kind, arity, p.gateware()}}
     end
   end
@@ -1227,14 +1291,13 @@ defmodule EHLS.Blocks do
   @doc false
   # the gateware names of the packages written in elixir-hls (circuits/0)
   def circuit_gateware(packages) do
-    for p <- packages, Code.ensure_loaded?(p), function_exported?(p, :circuits, 0), do: p.gateware()
+    for {p, _, _} <- packages, function_exported?(p, :circuits, 0), do: p.gateware()
   end
 
   @doc false
   # name => {in, out} of the blocks that say, as types
   def types(packages) do
-    for p <- defaults(packages) ++ packages, Code.ensure_loaded?(p), function_exported?(p, :types, 0),
-        {name, {in_, out}} <- p.types(), into: %{} do
+    for {_, _, types} <- all_used(packages), {name, {in_, out}} <- types, into: %{} do
       {name, {EHLS.block_type(in_), EHLS.block_type(out)}}
     end
   end
@@ -1244,11 +1307,11 @@ defmodule EHLS.Blocks do
   # package written in elixir-hls waits with ready: in its endpoints)
   def waits?(packages, name, endpoint_ports \\ %{}) do
     # the package whose block it is (the last to name it, as table/1)
-    case (defaults(packages) ++ packages) |> Enum.filter(&(Code.ensure_loaded?(&1) and Map.has_key?(&1.blocks(), name))) |> List.last() do
+    case all_used(packages) |> Enum.filter(fn {_, blocks, _} -> Map.has_key?(blocks, name) end) |> List.last() do
       nil ->
         false
 
-      p ->
+      {p, _, _} ->
         gateware = p.gateware()
 
         (function_exported?(p, :waits, 0) and name in p.waits()) or

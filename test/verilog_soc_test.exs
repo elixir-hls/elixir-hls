@@ -43,21 +43,25 @@ defmodule EHLS.VerilogSoCTest do
     defmodule #{pkg}.Circuits do
       use EHLS, blocks: [#{pkg}, {EHLS.GPIO, in: [clk: "j5:0", rst: {"j5:3", pull: :up}]}]
 
-      defhls step(go :: u1, {i, done, tx, rx} :: {u4, u1, tuple(u8, 16), tuple(u16, 16)}) ::
-               {u1, {u4, u1, tuple(u8, 16), tuple(u16, 16)}} do
-        if go == 1 and done == 0 do
-          w = elem(tx, i)
-          {0, {i + 1, if(i == 15, do: 1, else: 0), tx, put_elem(rx, i, w + 1)}}
-        else
-          {done, {if(go == 1, do: i, else: 0), go &&& done, tx, rx}}
-        end
+      @spec count(u1, u5) :: {[{u4, u1, u1}], u5}
+      def count(go, n) do
+        if go == 1, do: {[{n &&& 15, n < 16, n == 16}], if(n == 16, do: n, else: n + 1)}, else: {[{0, 0, 0}], 0}
       end
+
+      @spec at({u4, u1, u1}) :: u4
+      def at({i, _, _}), do: i
+      @spec run({u4, u1, u1}) :: u1
+      def run({_, r, _}), do: r
+      @spec done({u4, u1, u1}) :: u1
+      def done({_, _, d}), do: d
+      @spec next(u8) :: u16
+      def next(w), do: w + 1
 
       definstance copy, on: :fpga do
         clock_domain(:aux, clock: :clk, reset: :rst)
-        input(:go) |> cdc(:aux, mode: :bit)
-        |> transform({0, 0, Tuple.duplicate(0, 16), Tuple.duplicate(0, 16)}, &step/2, memory: [tx: :tx, rx: :rx])
-        |> cdc(:sys, mode: :bit) |> output(:done)
+        c = input(:go) |> cdc(:aux, mode: :bit) |> transform(0, &count/2)
+        write(:rx, c |> at() |> reg(:aux), read(:tx, c |> at()) |> next(), when: c |> run() |> reg(:aux))
+        c |> done() |> reg(:aux) |> cdc(:sys, mode: :bit) |> output(:done)
       end
     end
     """)
@@ -173,14 +177,17 @@ defmodule EHLS.VerilogSoCTest do
     defmodule VerilogSoCCut#{n} do
       use EHLS
 
-      defhls inc(x :: u32) :: u32 do
-        x + 1
+      @spec inc(u32) :: u32
+      def inc(x) do
+        x + 1 &&& 0xFFFF_FFFF
       end
 
-      defhls big(x :: u32) :: u32 do
-        x * 3
+      @spec big(u32) :: u32
+      def big(x) do
+        x * 3 &&& 0xFFFF_FFFF
       end
 
+      @spec cut(stream(u32)) :: stream(u32)
       definstance cut(words) do
         words |> map(&inc/1) |> map(&big/1, on: :cpu) |> map(&inc/1)
       end
@@ -200,8 +207,9 @@ defmodule EHLS.VerilogSoCTest do
     defmodule VerilogSoCPresses#{n} do
       use EHLS
 
-      defhls count(_t :: u32, n :: u16) :: {u16, u16} do
-        {n + 1, n + 1}
+      @spec count(u32, u16) :: {[u16], u16}
+      def count(_t, n) do
+        {[n + 1], n + 1}
       end
 
       definstance presses do

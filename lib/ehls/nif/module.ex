@@ -1,7 +1,7 @@
 defmodule EHLS.NIF.Module do
   @moduledoc """
   A whole module as a NIF: `use EHLS, on: :nif` on a module of ordinary Elixir (a `GenServer`, or the functions it
-  calls) runs it as C, the CPU's machine code, as `EHLS.NIF` does for one `defhls` function.
+  calls) runs it as C, the CPU's machine code, as `EHLS.NIF` does for one function with a `@spec`.
 
       defmodule MyApp.Driver do
         use GenServer
@@ -29,6 +29,24 @@ defmodule EHLS.NIF.Module do
   the C cannot be written for (it has a `try` of its own, a `receive`, a `fn` inside, a float) runs here as a whole;
   for a clause of a function with several, only that clause (its head is matched in the C). The build lists every
   such place (`<out>/cpu/<module>.callouts`, and one per module reached).
+
+  **Functions with a `@spec` of EHLS's types.** One of them that the module defines or reaches, `@spec step(u8, u16) :: {u8, u16}`, is
+  computed as on the FPGA, in integers as wide as the types: its C is made from what its circuit is made from, each argument and
+  result cut to its type, and is much smaller than C on Erlang terms. A function of other types (`integer`, `map`) stays Elixir's, whatever
+  the size of its values.
+
+      @spec next(u8) :: u8
+      def next(n), do: n + 1              # next(255): 256 in Elixir, 0 on the FPGA and in this C
+
+      def next(n), do: n + 1 &&& 0xFF     # 0 everywhere
+
+  `mix ehls.compile --target cpu` compares each such C with its Elixir function on values of the types, and names the first ones where a value
+  leaves its type on the way: a wrap to write, a type to widen, or a state that never comes. What the module's own code gives such a function is not
+  seen there (a value outside the argument's type is cut in the C) but in the application's tests, with `EHLS.TypeCheck`. A function that cannot be made so is C on terms, with Elixir's values, and
+  the report says why: a list, a `u64`, a table read at an index, more than 64 values in the arguments or the result, a loop of more than 1000
+  turns, a comparison's `true` or `false` as the result or a `u1` as a condition (a circuit has 1 and 0 for both), a call of a function whose
+  values have several shapes, or that `@compile` inlines. A
+  value that is no integer where the type has one raises `function_clause`.
 
   **Slices.** The C gives its place back after the slice and is called again at once: the VM runs its other
   processes in between. A run of the C takes the slice of the module it was entered at (its callback, its public

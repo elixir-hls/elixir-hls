@@ -1,6 +1,6 @@
 defmodule EHLS.SharedMemoryTest do
-  # A memory a package's circuits share with the CPU: an endpoint {:memory, mode, type, depth} (EHLS.Blocks), a part
-  # of one clocked step's state (transform(..., memory: [part: endpoint]), EHLS.ClockedMemory)
+  # A memory a package's circuits share with the CPU: an endpoint {:memory, mode, type, depth} (EHLS.Blocks), which they
+  # read, read(:tx, at), or write, write(:rx, at, data, when: we) (EHLS.Wiring)
   use ExUnit.Case
 
   setup do
@@ -31,23 +31,29 @@ defmodule EHLS.SharedMemoryTest do
 
   # while go is 1, element i of tx plus 1 into element i of rx, i from 0 to 15, then done until go is 0
   @step """
-  defhls step(go :: u1, {i, done, tx, rx} :: {u4, u1, tuple(u8, 16), tuple(u16, 16)}) ::
-           {u1, {u4, u1, tuple(u8, 16), tuple(u16, 16)}} do
-    if go == 1 and done == 0 do
-      w = elem(tx, i)
-      {0, {i + 1, if(i == 15, do: 1, else: 0), tx, put_elem(rx, i, w + 1)}}
-    else
-      {done, {if(go == 1, do: i, else: 0), go &&& done, tx, rx}}
-    end
+  @spec count(u1, u5) :: {[{u4, u1, u1}], u5}
+  def count(go, n) do
+    if go == 1, do: {[{n &&& 15, n < 16, n == 16}], if(n == 16, do: n, else: n + 1)}, else: {[{0, 0, 0}], 0}
   end
+
+  @spec at({u4, u1, u1}) :: u4
+  def at({i, _, _}), do: i
+  @spec run({u4, u1, u1}) :: u1
+  def run({_, r, _}), do: r
+  @spec done({u4, u1, u1}) :: u1
+  def done({_, _, d}), do: d
+
+  @spec next(u8) :: u16
+  def next(w), do: w + 1
   """
 
   @instance """
   definstance copy, on: :fpga do
     clock_domain(:aux, clock: :clk, reset: :rst)
-    input(:go) |> cdc(:aux, mode: :bit)
-    |> transform({0, 0, Tuple.duplicate(0, 16), Tuple.duplicate(0, 16)}, &step/2, memory: [tx: :tx, rx: :rx])
-    |> cdc(:sys, mode: :bit) |> output(:done)
+    c = input(:go) |> cdc(:aux, mode: :bit) |> transform(0, &count/2)
+    # (the word a clock after its address)
+    write(:rx, c |> at() |> reg(:aux), read(:tx, c |> at()) |> next(), when: c |> run() |> reg(:aux))
+    c |> done() |> reg(:aux) |> cdc(:sys, mode: :bit) |> output(:done)
   end
   """
 
@@ -88,6 +94,13 @@ defmodule EHLS.SharedMemoryTest do
     System.cmd("python3", [Path.join(priv, "gen_manifest.py"), out], stderr_to_stdout: true)
   end
 
+  defp verilog!(out, priv) do
+    for mlir <- Path.wildcard(Path.join(out, "*.comb.mlir")) do
+      assert {_, 0} = System.cmd("bash", [Path.join(priv, "compile_comb.sh"), mlir, String.replace_suffix(mlir, ".mlir", ".sv")],
+                                 stderr_to_stdout: true)
+    end
+  end
+
   test "the endpoints, their offsets and the step's ports in the description", %{dir: dir, out: out} do
     {_pkg, gw} = package(dir)
     compile!(dir, ["pkg.ex", "circuits.ex"])
@@ -98,17 +111,9 @@ defmodule EHLS.SharedMemoryTest do
              Enum.find(entry["endpoints"], &(&1["name"] == "rx"))
 
     [wiring] = for f <- Path.wildcard(Path.join(out, "*.wiring")), do: read_json!(f)
-    node = Enum.find(wiring["nodes"], &(&1["op"] == "clocked_transform"))
-    # tx read: an input of the step (roms), the package's memory; rx written: no read port
-    assert [%{"shared" => %{"provider" => ^gw, "name" => "tx"}} = rom] = node["roms"]
-    refute Map.has_key?(rom, "write")
-
-    assert [%{"provider" => ^gw, "name" => "tx", "side" => "read", "field" => f_tx},
-            %{"provider" => ^gw, "name" => "rx", "side" => "write", "field" => f_rx}] = Enum.sort_by(node["shared"], & &1["name"], :desc)
-
-    # the state's leaves: i, done and the parts' writes {we, addr, data} (no registers: hls_wiring.py)
-    assert node["state_fields"] == [4, 1, 1, 4, 8, 1, 4, 16]
-    assert {f_tx, f_rx} == {2, 5}
+    assert [%{"memory" => %{"provider" => ^gw, "name" => "tx"}}] = for(n <- wiring["nodes"], n["op"] == "memory_read", do: n)
+    # {we, at, data}
+    assert [%{"memory" => %{"provider" => ^gw, "name" => "rx"}, "fields" => [1, 4, 16]}] = for(n <- wiring["nodes"], n["op"] == "memory_write", do: n)
 
     assert {log, 0} = manifest(out)
     [pkg_entry] = for e <- read_json!(Path.join(out, "packages.json")), e["gateware"] == gw, do: e
@@ -154,43 +159,29 @@ defmodule EHLS.SharedMemoryTest do
     end
   end
 
-  test "the step reads a :w memory only, writes an :r one only, at its type, from zeros", %{dir: dir} do
-    cases = [
-      {"put_elem(tx, i, 1)", "rx", ~r/tx is the memory tx the CPU writes: the step only reads it/},
-      {"tx", "put_elem(rx, i, elem(rx, i))", ~r/rx is the memory rx the CPU reads: the step only writes it/}
-    ]
+  test "a :w memory is read only, an :r one written only, at its type and within its addresses", %{dir: dir} do
+    write = "write(:rx, c |> at() |> reg(:aux), read(:tx, c |> at()) |> next(), when: c |> run() |> reg(:aux))"
 
-    for {tx2, rx2, message} <- cases do
-      step = """
-      defhls step(go :: u1, {i, done, tx, rx} :: {u4, u1, tuple(u8, 16), tuple(u16, 16)}) ::
-               {u1, {u4, u1, tuple(u8, 16), tuple(u16, 16)}} do
-        w = elem(tx, i)
-        {done, {i + go, w &&& 1, #{tx2}, #{rx2}}}
-      end
-      """
-
-      package(dir, circuits: step <> @instance)
-      compile!(dir, ["pkg.ex"])
-      error = assert_raise CompileError, fn -> compile!(dir, ["circuits.ex"]) end
-      assert Exception.message(error) =~ message
-    end
-
-    for {instance, message} <- [
-          {String.replace(@instance, "rx: :rx]", "rx: :tx]"),
-           ~r/rx is tuple\(u16, 16\), the memory tx is 16 of u8/},
-          {String.replace(@instance, "Tuple.duplicate(0, 16)}", "Tuple.duplicate(1, 16)}"), ~r/rx is the memory rx, zeros at power-on/},
-          {String.replace(@instance, "rx: :rx]", "rx: :nothing]"), ~r/no memory :nothing among the packages' endpoints/},
-          {String.replace(@instance, "rx: :rx]", "rx: :go]"), ~r/the endpoint :go is no memory/},
-          {String.replace(@instance, "|> output(:done)", "|> output(:rx)"), ~r/:rx is a memory of its package/}
+    for {now, message} <- [
+          {"write(:tx, c |> at(), read(:tx, c |> at()))", ~r/:tx is a memory the CPU writes \(:w\): the circuit only reads it/},
+          {"write(:rx, c |> at(), read(:rx, c |> at()))", ~r/:rx is a memory the CPU reads \(:r\): the circuit only writes it/},
+          {"write(:rx, c |> at(), read(:tx, c |> at()))", ~r/the memory :rx holds u16, and is given u8/},
+          {"write(:rx, read(:tx, c |> at()), read(:tx, c |> at()) |> next())", ~r/the memory :rx of 16 elements takes an address of at most u4, got u8/},
+          {"write(:rx, c |> at(), read(:tx, c |> at()) |> next(), when: c |> at())", ~r/when: ...\) takes a u1, got u4/},
+          {"write(:rx, c |> at(), read(:tx, c |> at()) |> next(), if: c |> run())", ~r/takes one option, when:/},
+          {"write(:nothing, c |> at(), read(:tx, c |> at()))", ~r/no memory :nothing among the packages' endpoints/},
+          {"write(:go, c |> at(), read(:tx, c |> at()))", ~r/the endpoint :go is no memory/},
+          {"write(:rx, c |> at(), read(:tx, c |> at()) |> next()) |> output(:done)", ~r/gives no value: a line of its own/},
+          {"read(:tx, c |> at()) |> output(:rx)", ~r/:rx is a memory of its package/}
         ] do
-      package(dir, circuits: @step <> instance)
+      package(dir, circuits: @step <> String.replace(@instance, write, now))
       compile!(dir, ["pkg.ex"])
       error = assert_raise CompileError, fn -> compile!(dir, ["circuits.ex"]) end
       assert Exception.message(error) =~ message
     end
   end
 
-  test "endpoints/1 only with circuits/0; a memory a part of its own package's circuits only", %{dir: dir} do
+  test "endpoints/1 only with circuits/0; a memory is for its own package's circuits only", %{dir: dir} do
     n = System.unique_integer([:positive])
 
     write!(dir, "plain.ex", """
@@ -223,15 +214,15 @@ defmodule EHLS.SharedMemoryTest do
     """)
 
     error = assert_raise CompileError, fn -> compile!(dir, ["app.ex"]) end
-    assert Exception.message(error) =~ "a part of a step of its own circuits"
+    assert Exception.message(error) =~ "for its own circuits (circuits/0)"
   end
 
-  test "each memory is a part of exactly one step", %{dir: dir, out: out} do
+  test "each memory is read or written at exactly one place", %{dir: dir, out: out} do
     twice = @step <> @instance <> (String.replace(@instance, "definstance copy", "definstance copy2") |> String.replace("output(:done)", "output(:done2)"))
     package(dir, circuits: twice, endpoints: String.replace(@endpoints, "done: {:register, :r, 1}}", "done: {:register, :r, 1}, done2: {:register, :r, 1}}"))
     compile!(dir, ["pkg.ex", "circuits.ex"])
     assert {log, status} = manifest(out)
-    assert status != 0 and log =~ "is a part of two steps", log
+    assert status != 0 and log =~ "at two places", log
 
     File.rm_rf!(out)
     File.mkdir_p!(out)
@@ -243,20 +234,6 @@ defmodule EHLS.SharedMemoryTest do
     assert status != 0 and log =~ "the memory spare of", log
   end
 
-  test "on the CPU the step is the function: what the CPU wrote is in the tuple it is given", %{dir: dir} do
-    {pkg, _} = package(dir)
-    compile!(dir, ["pkg.ex", "circuits.ex"])
-    circuits = Module.concat([pkg, Circuits])
-    tx = List.to_tuple(Enum.to_list(10..25))
-
-    # (done after the 16th)
-    {_, {0, 1, ^tx, rx}} =
-      Enum.reduce(1..16, {0, {0, 0, tx, Tuple.duplicate(0, 16)}}, fn _, {_, state} -> circuits.step(1, state) end)
-
-    assert Tuple.to_list(rx) == Enum.to_list(11..26)
-    assert {1, {0, 1, ^tx, ^rx}} = circuits.step(1, {0, 1, tx, rx})
-  end
-
   # (Migen, LiteX, CIRCT and Icarus)
   @tag :circt
   test "the CPU writes tx and reads rx over Wishbone, the step on another clock", %{dir: dir, out: out} do
@@ -264,11 +241,7 @@ defmodule EHLS.SharedMemoryTest do
     compile!(dir, ["pkg.ex", "circuits.ex"])
     assert {_, 0} = manifest(out)
     priv = to_string(:code.priv_dir(:elixir_hls))
-    [wiring] = Path.wildcard(Path.join(out, "*.wiring"))
-    node = Enum.find(read_json!(wiring)["nodes"], &(&1["op"] == "clocked_transform"))
-    mlir = Path.join(out, node["module"] <> ".comb.mlir")
-    assert {_, 0} = System.cmd("bash", [Path.join(priv, "compile_comb.sh"), mlir, String.replace_suffix(mlir, ".mlir", ".sv")],
-                               stderr_to_stdout: true)
+    verilog!(out, priv)
 
     script = Path.expand("sim_shared_memory.py", __DIR__)
     {log, status} = System.cmd("python3", [script, out, gw], stderr_to_stdout: true)
@@ -276,8 +249,7 @@ defmodule EHLS.SharedMemoryTest do
     assert log =~ "sim_shared_memory: passed"
   end
 
-  # the CPU fills tx while the step's clock is stopped, the step's go (a pin of its domain) 1 at its first edge: the
-  # step waits for the read port's first edge, not taking zeros
+  # the CPU fills tx while the circuit's clock is stopped, its go (a pin of its domain) 1 at its first edge
   @tag :circt
   test "a step starting after the CPU wrote its memory", %{dir: dir, out: out} do
     instance = String.replace(@instance, "input(:go) |> cdc(:aux, mode: :bit)", "input(:gopin, clock: :aux) |> to_clocked(:aux)")
@@ -285,11 +257,7 @@ defmodule EHLS.SharedMemoryTest do
     compile!(dir, ["pkg.ex", "circuits.ex"])
     assert {_, 0} = manifest(out)
     priv = to_string(:code.priv_dir(:elixir_hls))
-    [wiring] = Path.wildcard(Path.join(out, "*.wiring"))
-    node = Enum.find(read_json!(wiring)["nodes"], &(&1["op"] == "clocked_transform"))
-    mlir = Path.join(out, node["module"] <> ".comb.mlir")
-    assert {_, 0} = System.cmd("bash", [Path.join(priv, "compile_comb.sh"), mlir, String.replace_suffix(mlir, ".mlir", ".sv")],
-                               stderr_to_stdout: true)
+    verilog!(out, priv)
 
     script = Path.expand("sim_shared_memory.py", __DIR__)
     {log, status} = System.cmd("python3", [script, out, gw, "cold_start"], stderr_to_stdout: true)
@@ -305,27 +273,29 @@ defmodule EHLS.SharedMemoryTest do
     """
 
     step = """
-    defhls step(go :: u1, {i, done, tx, rx} :: {u2, u1, tuple(u8, 4), tuple(u16, 2)}) ::
-             {u1, {u2, u1, tuple(u8, 4), tuple(u16, 2)}} do
-      if go == 1 and done == 0 do
-        w = elem(tx, i)
-        {0, {i + 1, if(i == 1, do: 1, else: 0), tx, put_elem(rx, i &&& 1, w + 1)}}
-      else
-        {done, {if(go == 1, do: i, else: 0), go &&& done, tx, rx}}
-      end
+    @spec count(u1, u2) :: {[{u2, u1, u1}], u2}
+    def count(go, n) do
+      if go == 1, do: {[{n, n < 2, n == 2}], if(n == 2, do: n, else: n + 1)}, else: {[{0, 0, 0}], 0}
     end
+
+    @spec at({u2, u1, u1}) :: u2
+    def at({i, _, _}), do: i
+    @spec low({u2, u1, u1}) :: u1
+    def low({i, _, _}), do: i &&& 1
+    @spec run({u2, u1, u1}) :: u1
+    def run({_, r, _}), do: r
+    @spec done({u2, u1, u1}) :: u1
+    def done({_, _, d}), do: d
+    @spec next(u8) :: u16
+    def next(w), do: w + 1
     """
 
-    instance = String.replace(@instance, "Tuple.duplicate(0, 16), Tuple.duplicate(0, 16)", "Tuple.duplicate(0, 4), Tuple.duplicate(0, 2)")
+    instance = String.replace(@instance, "write(:rx, c |> at()", "write(:rx, c |> low()")
     {_pkg, gw} = package(dir, endpoints: endpoints, circuits: step <> instance)
     compile!(dir, ["pkg.ex", "circuits.ex"])
     assert {_, 0} = manifest(out)
     priv = to_string(:code.priv_dir(:elixir_hls))
-    [wiring] = Path.wildcard(Path.join(out, "*.wiring"))
-    node = Enum.find(read_json!(wiring)["nodes"], &(&1["op"] == "clocked_transform"))
-    mlir = Path.join(out, node["module"] <> ".comb.mlir")
-    assert {_, 0} = System.cmd("bash", [Path.join(priv, "compile_comb.sh"), mlir, String.replace_suffix(mlir, ".mlir", ".sv")],
-                               stderr_to_stdout: true)
+    verilog!(out, priv)
 
     script = Path.expand("sim_shared_memory.py", __DIR__)
     {log, status} = System.cmd("python3", [script, out, gw, "one_word"], stderr_to_stdout: true)

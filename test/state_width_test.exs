@@ -36,7 +36,7 @@ defmodule EHLS.StateWidthTest do
     {:ok, dir: dir}
   end
 
-  # the module of `body` (defhls step and its transform, its output `pins:` bits), compiled into its own directory;
+  # the module of `body` (step and its transform, its output `pins:` bits), compiled into its own directory;
   # gives the clocked transform's node
   defp transform(dir, body, opts) do
     out = Path.join(dir, "#{System.unique_integer([:positive])}")
@@ -64,7 +64,8 @@ defmodule EHLS.StateWidthTest do
   defp counter(reload) do
     """
     @reload #{reload}
-    defhls step(command :: u8, {count, _tick} :: {u32, u1}) :: {u1, {u32, u1}} do
+    @spec step(u8, {u32, u1}) :: {[u1], {u32, u1}}
+    def step(command, {count, _tick}) do
       start = command &&& 1
 
       {next, tick} =
@@ -74,7 +75,7 @@ defmodule EHLS.StateWidthTest do
           true -> {count, 0}
         end
 
-      {tick, {next, tick}}
+      {[tick], {next, tick}}
     end
 
     definstance counter, on: :fpga do
@@ -99,11 +100,12 @@ defmodule EHLS.StateWidthTest do
   test "a guarded increment keeps its terminal value; an unguarded one wraps in its declared width", %{dir: dir} do
     node =
       transform(dir, """
-      defhls step(command :: u8, {bit, below, wraps} :: {u8, u16, u12}) :: {u12, {u8, u16, u12}} do
+      @spec step(u8, {u8, u16, u12}) :: {[u12], {u8, u16, u12}}
+      def step(command, {bit, below, wraps}) do
         go = command &&& 1
         bit = if go == 1 and bit != 23, do: bit + 1, else: if(go == 0, do: 0, else: bit)
         below = if below < 100, do: below + 1, else: below
-        {wraps, {bit, below, wraps + 1}}
+        {[wraps], {bit, below, wraps + 1}}
       end
 
       definstance counter, on: :fpga do
@@ -118,9 +120,10 @@ defmodule EHLS.StateWidthTest do
   test "a shift left by a value narrows by its range, the amount's interval and the value's (#257)", %{dir: dir} do
     node =
       transform(dir, """
-      defhls step(command :: u8, {count, acc} :: {u8, u32}) :: {u8, {u8, u32}} do
+      @spec step(u8, {u8, u32}) :: {[u8], {u8, u32}}
+      def step(command, {count, acc}) do
         count1 = if count == 5, do: 0, else: count + 1
-        {acc &&& 0xFF, {count1, (command &&& 7) <<< (count &&& 7)}}
+        {[acc &&& 0xFF], {count1, (command &&& 7) <<< (count &&& 7)}}
       end
 
       definstance shifter, on: :fpga do
@@ -135,11 +138,12 @@ defmodule EHLS.StateWidthTest do
   test "an address whose outputs read only low bits keeps those; one that is compared keeps all", %{dir: dir} do
     step = fn compare ->
       """
-      defhls step(command :: u8, {address, other} :: {u32, u32}) :: {u16, {u32, u32}} do
+      @spec step(u8, {u32, u32}) :: {[u16], {u32, u32}}
+      def step(command, {address, other}) do
         load = command &&& 1
         address = if load == 1, do: command <<< 20, else: address + 1
         other = if #{compare} == 1, do: other + 1, else: other + 3
-        {(address &&& 0x7FF) ||| ((other >>> 4 &&& 0x1F) <<< 11), {address, other}}
+        {[(address &&& 0x7FF) ||| ((other >>> 4 &&& 0x1F) <<< 11)], {address, other}}
       end
 
       definstance counter, on: :fpga do
@@ -156,11 +160,12 @@ defmodule EHLS.StateWidthTest do
   test "a signed field narrows while it stays non-negative, not when it can be negative", %{dir: dir} do
     node =
       transform(dir, """
-      defhls step(command :: u8, {up, down} :: {s16, s16}) :: {{s16, s16}, {s16, s16}} do
+      @spec step(u8, {s16, s16}) :: {[{s16, s16}], {s16, s16}}
+      def step(command, {up, down}) do
         go = command &&& 1
         up = if go == 1 and up < 9, do: up + 1, else: up
         down = if go == 1 and down > -3, do: down - 1, else: down
-        {{up, down}, {up, down}}
+        {[{up, down}], {up, down}}
       end
 
       definstance counter, on: :fpga do
@@ -174,8 +179,9 @@ defmodule EHLS.StateWidthTest do
   test "a state field nothing reads keeps one bit, its reset cut to it", %{dir: dir} do
     node =
       transform(dir, """
-      defhls step(command :: u8, {seen, count} :: {u1, u16}) :: {u1, {u1, u16}} do
-        {seen, {command &&& 1, count + command}}
+      @spec step(u8, {u1, u16}) :: {[u1], {u1, u16}}
+      def step(command, {seen, count}) do
+        {[seen], {command &&& 1, count + command}}
       end
 
       definstance counter, on: :fpga do
@@ -188,14 +194,15 @@ defmodule EHLS.StateWidthTest do
 
   test "a binding inside an expression or a condition, or a loop variable hiding one, narrows nothing", %{dir: dir} do
     for body <- [
-          "_y = (x = s)\n {x, i}",
-          "if (x = s; true), do: {x, i}, else: {0, i}",
-          "x = i\n n = if x < (x = 1), do: 128, else: 0\n {s, n}",
-          "k = i\n flag = k == 0\n n = Enum.reduce(1..1, 0, fn k, a -> if(flag, do: 128 + k, else: a) end)\n {s, n}"
+          "_y = (x = s)\n {[x], i}",
+          "if (x = s; true), do: {[x], i}, else: {[0], i}",
+          "x = i\n n = if x < (x = 1), do: 128, else: 0\n {[s], n}",
+          "k = i\n flag = k == 0\n n = Enum.reduce(1..1, 0, fn k, a -> if(flag, do: 128 + k, else: a) end)\n {[s], n}"
         ] do
       node =
         transform(dir, """
-        defhls step(i :: u8, s :: u8) :: {u8, u8} do
+        @spec step(u8, u8) :: {[u8], u8}
+        def step(i, s) do
           #{body}
         end
 
@@ -208,15 +215,39 @@ defmodule EHLS.StateWidthTest do
     end
   end
 
+  test "a range with a constant expression as its bound narrows as one with integers", %{dir: dir} do
+    widths =
+      for {attr, range} <- [{"", "0..7"}, {"@n 8", "0..(@n - 1)"}] do
+        node =
+          transform(dir, """
+          #{attr}
+          @spec step(u8, u32) :: {[u8], u32}
+          def step(x, n) do
+            ones = Enum.reduce(#{range}, 0, fn i, sum -> sum + (x >>> i &&& 1) end)
+            {[unsigned(ones + n, 8)], (n + 1) &&& 15}
+          end
+
+          definstance counter, on: :fpga do
+            input(:command) |> to_clocked(:sys) |> transform(0, &step/2) |> output(:pins)
+          end
+          """, pins: 8)
+
+        refute log(node) =~ "declared widths kept"
+        node["state_fields"]
+      end
+
+    assert widths == [[4], [4]]
+  end
+
   # Both registers in Icarus: the declared widths and the narrowed ones, one random input stream with resets,
   # every output compared on every clock.
   @tag :circt
   test "narrowed registers behave as the declared ones", %{dir: dir} do
     body = """
     @reload 37
-    defhls step(command :: u8, {count, bit, address, shift, level, neg, chain, copy} ::
-               {u32, u5, u32, u24, s16, s8, u16, u16}) ::
-             {{u1, u5, u11, u1, s16, u4, u8}, {u32, u5, u32, u24, s16, s8, u16, u16}} do
+    @type state :: {u32, u5, u32, u24, s16, s8, u16, u16}
+    @spec step(u8, state) :: {[{u1, u5, u11, u1, s16, u4, u8}], state}
+    def step(command, {count, bit, address, shift, level, neg, chain, copy}) do
       start = command &&& 1
       load = (command >>> 1) &&& 1
       {count, bit} =
@@ -230,7 +261,7 @@ defmodule EHLS.StateWidthTest do
       shift = (shift <<< 1) ||| ((command >>> 2) &&& 1)
       level = if start == 1 and level < 1000, do: level + 7, else: if(level > 3, do: level - 3, else: level)
       # a negative field of which only the low bits are read; one read only through another, a clock later
-      {{if(count == 0, do: 1, else: 0), bit, address &&& 0x7FF, (shift >>> 7) &&& 1, level, neg &&& 0xF, copy &&& 0xFF},
+      {[{if(count == 0, do: 1, else: 0), bit, address &&& 0x7FF, (shift >>> 7) &&& 1, level, neg &&& 0xF, copy &&& 0xFF}],
        {count, bit, address, shift, level, neg + 3, chain + command, chain}}
     end
 

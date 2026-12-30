@@ -1,5 +1,5 @@
 defmodule EHLS.PackageSinkPortsTest do
-  # A block package written in elixir-hls with a sink (the value an application's pipeline ends in, read by the
+  # A block package written in elixir-hls with a sink (an application's pipeline ends in it, its values events of the
   # package's circuits) and ports (levels between the package's circuits and the application's)
   use ExUnit.Case
 
@@ -28,22 +28,26 @@ defmodule EHLS.PackageSinkPortsTest do
     lamp: {:port, :out, 1},
     mirror: {:port, :in, 64},
     button: {:register, :w, 1},
-    lit: {:register, :r, 1}}
+    lit: {:register, :r, 1},
+    new: {:port, :in, 1},
+    now: {:port, :in, 64}}
   """
 
   @circuits """
   input(:button) |> output(:start)
   input(:lamp) |> output(:lit)
-  input(:leds) |> output(:mirror)
+  input(:leds) |> to_value(initial: 5) |> output(:mirror)
+  input(:leds) |> to_clocked(:sys, initial: 9) |> output([:new, :now])
   """
 
   @app """
-  defhls count(_t :: u32, n :: u16) :: {u16, u16} do
-    {n + 1, n + 1}
+  @spec count(u32, u16) :: {[u16], u16}
+  def count(_t, n) do
+    {[n + 1], n + 1}
   end
 
   definstance show do
-    ticks(1000) |> transform(0, &count/2) |> leds(5)
+    ticks(1000) |> transform(0, &count/2) |> leds()
   end
 
   definstance lamp, on: :fpga do
@@ -61,7 +65,7 @@ defmodule EHLS.PackageSinkPortsTest do
       @behaviour EHLS.Blocks
       def soc, do: :litex
       def gateware, do: "pkg#{n}"
-      def blocks, do: #{opts[:blocks] || "%{leds: {:sink, 1}}"}
+      def blocks, do: #{opts[:blocks] || "%{leds: {:sink, 0}}"}
       def types, do: #{opts[:types] || "%{leds: {:u64, nil}}"}
       def peripherals, do: []
       def circuits, do: [#{pkg}.Circuits]
@@ -72,6 +76,7 @@ defmodule EHLS.PackageSinkPortsTest do
     write!(dir, "circuits.ex", """
     defmodule #{pkg}.Circuits do
       use EHLS, blocks: [#{pkg}]
+      #{opts[:functions]}
 
       definstance panel, on: :fpga do
         #{opts[:circuits] || @circuits}
@@ -106,7 +111,7 @@ defmodule EHLS.PackageSinkPortsTest do
     assert %{"name" => "leds", "kind" => "sink", "fields" => [[64, false]]} in entry["endpoints"]
     assert %{"name" => "start", "kind" => "port", "mode" => "in", "width" => 1} in entry["endpoints"]
     assert entry["level_ports"]["lamp"] == %{"direction" => "out", "width" => 1, "ports" => ["lamp"], "clock" => "sys", "wire" => true}
-    assert entry["level_ports"]["leds"]["sink"] == %{"fields" => [[64, false]], "tuple" => false}
+    assert entry["level_ports"]["leds"]["sink"] == [64, false]
 
     # the circuits drive start and read lamp; the application the other way round
     wirings = for f <- Path.wildcard(Path.join(out, "*.wiring")), into: %{}, do: {Path.basename(f), read_json!(f)}
@@ -115,9 +120,9 @@ defmodule EHLS.PackageSinkPortsTest do
     assert Enum.any?(own["outputs"], &(&1["ports"] == [%{"provider" => gw, "name" => "start"}]))
     assert Enum.any?(app["outputs"], &(&1["ports"] == [%{"provider" => gw, "name" => "lamp"}]))
 
-    # the application's pipeline ends in the package's sink, its argument the initial value
+    # the application's pipeline ends in the package's sink
     [pl] = for f <- Path.wildcard(Path.join(out, "*.pipeline")), do: read_json!(f)
-    assert %{"block" => "leds", "args" => [5], "gateware" => ^gw} = List.last(pl["stages"])
+    assert %{"block" => "leds", "args" => [], "gateware" => ^gw} = List.last(pl["stages"])
     assert {_, 0} = manifest(out)
   end
 
@@ -127,11 +132,21 @@ defmodule EHLS.PackageSinkPortsTest do
           {[app: "definstance x, on: :fpga do\n input(:button) |> output(:start)\nend"], ~r/endpoint :start is an in here/},
           {[circuits: "input(:lamp) |> output(:lamp)"], ~r/endpoint :lamp is an in here/},
           {[circuits: "input(:start) |> output(:lit)"], ~r/endpoint :start is an out here/},
-          {[app: @app |> String.replace("leds(5)", "leds(18446744073709551616)")], ~r/leds\(18446744073709551616\): the initial value is u64/},
-          {[app: @app |> String.replace("leds(5)", "leds(-1)")], ~r/leds\(-1\): the initial value is u64/},
-          {[app: @app |> String.replace("ticks(1000) |> transform(0, &count/2) |> leds(5)", "zip_with(ticks(10) |> leds(0), ticks(10), &add/2)") |> Kernel.<>("\ndefhls add(a :: u32, b :: u32) :: u32 do\n a + b\nend")],
+          {[app: @app |> String.replace("leds()", "leds(5)")],
+           ~r/leds takes 0 argument\(s\): end the pipeline in \|> leds\(\)\. The initial value is in the package's circuit, input\(:leds\) \|> to_value\(initial: \.\.\.\)/},
+          {[circuits: "input(:leds) |> output(:mirror)"], ~r/:leds is a sink, an event each time a value arrives: input\(:leds\) \|> to_value\(initial: \.\.\.\) holds the last/},
+          {[circuits: "input(:leds) |> to_value() |> output(:mirror)"], ~r/:leds is a sink, an event each time/},
+          {[circuits: "{input(:leds), input(:button)} |> to_clocked(:sys) |> output([:mirror, :start])"], ~r/:leds is a sink, an event each time/},
+          {[endpoints: @endpoints |> String.replace("}}", "}, stop: {:sink, :u1}, clk: {:clock, \"j5:2\", 100.0}}"),
+            blocks: "%{leds: {:sink, 0}, stop: {:sink, 0}}", types: "%{leds: {:u64, nil}, stop: {:u1, nil}}",
+            circuits: "clock_domain :b, clock: :clk, reset: :stop\ninput(:lit) |> output(:start)"],
+           ~r/:stop is a sink, events, no level; not a reset \(a level of the application's is a port/},
+          {[circuits: "input([:leds, :button]) |> output([:mirror, :start])"], ~r/its own circuits take its values, events, with input\(:leds\) alone/},
+          {[circuits: "input(:leds) |> to_value(initial: 18446744073709551616) |> output(:mirror)"], ~r/initial must fit in u64/},
+          {[circuits: "input(:leds) |> to_value(initial: -1) |> output(:mirror)"], ~r/initial must fit in u64/},
+          {[app: @app |> String.replace("ticks(1000) |> transform(0, &count/2) |> leds()", "zip_with(ticks(10) |> leds(), ticks(10), &add/2)") |> Kernel.<>("\n@spec add(u32, u32) :: u32\ndef add(a, b) do\n a + b\nend")],
            ~r/leds is a sink: it gives no stream/},
-          {[app: @app |> String.replace("ticks(1000) |> transform(0, &count/2) |> leds(5)", "y = ticks(1000) |> transform(0, &count/2) |> leds(5)\n y |> leds(1)")],
+          {[app: @app |> String.replace("ticks(1000) |> transform(0, &count/2) |> leds()", "y = ticks(1000) |> transform(0, &count/2) |> leds()\n y |> leds()")],
            ~r/y = \.\.\. ends in leds, a sink/}
         ] do
       {_pkg, _} = package(dir, opts)
@@ -146,12 +161,12 @@ defmodule EHLS.PackageSinkPortsTest do
     for {opts, message} <- [
           {[endpoints: "%{leds: {:sink, :u64}, lamp: {:port, :both, 1}}"], ~r/a port is :in .* or :out/},
           {[endpoints: "%{leds: {:sink, :u64}, lamp: {:port, :out, 65}}"], ~r/a port is 1 to 64 bits/},
-          {[endpoints: "%{leds: {:sink, :u32}}"], ~r/the sink takes :u64 in types\/0, its endpoint :u32/},
+          {[endpoints: "%{leds: {:sink, :u32}}"], ~r/the sink is {:u64, nil} in types\/0, its endpoint takes :u32/},
           {[endpoints: "%{leds: {:sink, :u128}}", types: "%{leds: {:u128, nil}}"], ~r/up to 64 bits/},
           {[endpoints: "%{leds: {:sink, {}}}", types: "%{leds: {{}, nil}}"], ~r/one field at least/},
           {[endpoints: "%{leds: {:sink, {:u8, :any}}}", types: "%{leds: {{:u8, :any}, nil}}"], ~r/one field at least, each of 1 to 32 bits/},
-          {[blocks: "%{leds: {:source, 0}}"], ~r/a sink endpoint is a block of the package's blocks\/0 of kind \{:sink, 1\}/},
-          {[blocks: "%{leds: {:sink, 1}, more: {:sink, 1}}"], ~r/the block :more of blocks\/0 has no source or sink endpoint/}
+          {[blocks: "%{leds: {:source, 0}}"], ~r/a sink endpoint is a block \{:sink, 0\} .*, blocks\/0 says \{:source, 0\}/},
+          {[blocks: "%{leds: {:sink, 0}, more: {:sink, 0}}"], ~r/the block :more of blocks\/0 has no source or sink endpoint/}
         ] do
       {_pkg, _} = package(dir, opts)
       compile!(dir, ["pkg.ex"])
@@ -160,34 +175,55 @@ defmodule EHLS.PackageSinkPortsTest do
     end
   end
 
-  test "a signed sink takes a negative initial value; a tuple's is 0", %{dir: dir} do
+  test "the type in the circuits is the one of endpoints/1: signed, tuples in tuples", %{dir: dir, out: out} do
+    for {type, steps, state, initial, width} <- [
+          {"s16", "ticks(10) |> transform(0, &made/2)", "s16", "-2", 16},
+          {"{u8, {s16, u1}}", "ticks(10) |> transform({0, {0, 0}}, &made/2)", "{u8, {s16, u1}}", "{3, {-2, 1}}", 25}
+        ] do
+      atoms = type |> Code.string_to_quoted!() |> Macro.prewalk(fn {n, _, nil} -> n; a -> a end) |> Macro.to_string()
+
+      {_pkg, _} =
+        package(dir,
+          endpoints: "%{leds: {:sink, #{atoms}}, seen: {:port, :in, #{width}}}",
+          types: "%{leds: {#{atoms}, nil}}",
+          functions: "@spec same(#{type}) :: #{type}\ndef same(v), do: v",
+          circuits: "input(:leds) |> to_value(initial: #{initial}) |> same() |> bits() |> output(:seen)"
+            |> String.replace(" |> bits()", if(type == "s16", do: " |> unsigned()", else: "")),
+          app: "@spec made(u32, #{state}) :: {[#{type}], #{state}}\ndef made(_t, s), do: {[s], s}\ndefinstance show, on: :fpga, do: #{steps} |> leds()"
+        )
+
+      if type == "s16",
+        do: File.write!(Path.join(dir, "circuits.ex"), String.replace(File.read!(Path.join(dir, "circuits.ex")), "def same(v), do: v", "def same(v), do: v\n@spec unsigned(s16) :: u16\ndef unsigned(v), do: v &&& 0xFFFF"))
+
+      File.rm_rf!(out)
+      File.mkdir_p!(out)
+      compile!(dir, ["pkg.ex", "circuits.ex", "app.ex"])
+      [own] = for f <- Path.wildcard(Path.join(out, "*circuits*.wiring")), do: read_json!(f)
+      [hold] = for %{"op" => "event_hold"} = node <- own["nodes"], do: node
+      # (-2 of s16 is 0xFFFE)
+      assert hold["initial"] == if(type == "s16", do: 0xFFFE, else: 3 + Bitwise.bsl(0xFFFE, 8) + Bitwise.bsl(1, 24))
+    end
+  end
+
+  test "the values as a stream of the package's own pipeline, and in another clock domain", %{dir: dir, out: out} do
     {_pkg, _} =
       package(dir,
-        endpoints: "%{leds: {:sink, :s64}}",
-        types: "%{leds: {:s64, nil}}",
-        circuits: "input(:leds) |> output(:leds_seen)",
-        app: "defhls count(_t :: u32, n :: s16) :: {s16, s16} do\n {n - 1, n - 1}\nend\ndefinstance show do\n ticks(1000) |> transform(0, &count/2) |> leds(-1)\nend"
+        endpoints: "%{leds: {:sink, :u16}, clk: {:pins, :in, \"j5:1\"}, bit: {:clock, \"j5:2\", 100.0}, seen: {:pins, :out, \"j5:3\"}}",
+        types: "%{leds: {:u16, nil}}",
+        functions: "@spec low(u16) :: u1\ndef low(v), do: v &&& 1\n@spec inc(u16) :: u16\ndef inc(v), do: v + 1 &&& 0xFFFF\n" <>
+          "definstance words, on: :fpga do\n input(:leds) |> to_stream(buffer: 16, overflow: :drop) |> map(&inc/1) |> run()\nend",
+        circuits: "clock_domain :b, clock: :bit, reset: :clk\ninput(:leds) |> cdc(:b, mode: :fifo, buffer: 4, overflow: :drop) |> to_value(initial: 1) |> low() |> output(:seen)",
+        app: "@spec count(u32, u16) :: {[u16], u16}\ndef count(_t, n), do: {[n + 1 &&& 0xFFFF], n + 1 &&& 0xFFFF}\ndefinstance show, on: :fpga, do: ticks(1000) |> transform(0, &count/2) |> leds()"
       )
 
-    File.write!(Path.join(dir, "pkg.ex"), String.replace(File.read!(Path.join(dir, "pkg.ex")), "%{leds: {:sink, :s64}}", "%{leds: {:sink, :s64}, leds_seen: {:port, :in, 64}}"))
     compile!(dir, ["pkg.ex", "circuits.ex", "app.ex"])
-
-    {_pkg, _} =
-      package(dir,
-        endpoints: "%{leds: {:sink, {:u8, :u8}}}",
-        types: "%{leds: {{:u8, :u8}, nil}}",
-        circuits: "input(:button) |> output(:button)",
-        app: "defhls pair(_t :: u32, n :: u8) :: {{u8, u8}, u8} do\n {{n, n}, n + 1}\nend\ndefinstance show do\n ticks(1000) |> transform(0, &pair/2) |> leds(3)\nend"
-      )
-
-    File.write!(Path.join(dir, "pkg.ex"), String.replace(File.read!(Path.join(dir, "pkg.ex")), "%{leds: {:sink, {:u8, :u8}}}", "%{leds: {:sink, {:u8, :u8}}, button: {:port, :in, 1}}"))
-    compile!(dir, ["pkg.ex"])
-    error = assert_raise CompileError, fn -> compile!(dir, ["app.ex"]) end
-    assert Exception.message(error) =~ "its argument is the value held before the first (an integer; 0 for a tuple)"
+    wirings = for f <- Path.wildcard(Path.join(out, "*circuits*.wiring")), do: read_json!(f)
+    assert length(wirings) == 2
+    for w <- wirings, do: assert(%{"op" => "input", "event" => true} = hd(w["nodes"]))
   end
 
   test "one pipeline ends in a sink", %{dir: dir, out: out} do
-    {_pkg, _} = package(dir, app: @app <> "\ndefinstance again do\n ticks(10) |> transform(0, &count/2) |> leds(1)\nend\n")
+    {_pkg, _} = package(dir, app: @app <> "\ndefinstance again do\n ticks(10) |> transform(0, &count/2) |> leds()\nend\n")
     compile!(dir, ["pkg.ex", "circuits.ex", "app.ex"])
     assert {log, status} = manifest(out)
     assert status != 0 and log =~ "two pipelines end in the sink leds", log
@@ -195,7 +231,7 @@ defmodule EHLS.PackageSinkPortsTest do
 
   # (Migen and LiteX: the job that installs test/requirements.txt)
   @tag :circt
-  test "the SoC backend: the sink holds the last value, the ports join both sides", %{dir: dir, out: out} do
+  test "the SoC backend: the sink's values as events, equal ones too; the ports join both sides", %{dir: dir, out: out} do
     {_pkg, gw} = package(dir)
     compile!(dir, ["pkg.ex", "circuits.ex", "app.ex"])
     assert {_, 0} = manifest(out)

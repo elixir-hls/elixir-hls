@@ -5,10 +5,10 @@ end
 
 defmodule EHLS.NIFModuleTest do
   # use EHLS, on: :nif (EHLS.NIF.Module): the module as written without a runtime, its callbacks wrapped with one, and its
-  # C and report from the .beam. The C against its Elixir runs in host AtomVM (priv/backend/atomvm/test/host_atomvm.sh).
+  # C and report from the .beam. The C against its Elixir runs in host AtomVM (ehls_atomvm/test/host_atomvm.sh).
   use ExUnit.Case, async: false
 
-  @rt %{"EHLS_RUNTIME" => "atomvm", "EHLS_SOC" => "litex", "EHLS_DEVICE" => "gowin_gw5a"}
+  @rt %{"EHLS_RUNTIME" => "EHLS.TestRuntime", "EHLS_SOC" => "litex", "EHLS_DEVICE" => "gowin_gw5a"}
 
   @src """
   defmodule NAME do
@@ -336,55 +336,6 @@ defmodule EHLS.NIFModuleTest do
     refute c =~ "EHLS_NIF_MODULE_REGS_MAP"
   end
 
-  @tag :tmp_dir
-  test "a defhls a placed module reaches runs as its typed C (#247)", %{tmp_dir: dir} do
-    src = Path.join(dir, "typed.ex")
-
-    File.write!(src, """
-    defmodule NIFModuleTestTyped do
-      use EHLS
-
-      defhls step({a, b} :: {u8, s16}, {c, d} :: {u32, u1}) :: {{s16, u8}, u32} do
-        {{b - 1, a + 1}, c + d}
-      end
-
-      defhls neg(x :: s8) :: s8 do
-        0 - x
-      end
-
-      defhls first(x :: u8, _y :: u8) :: u8 do
-        x
-      end
-
-      defhls wide(x :: u64, y :: u8) :: u64 do
-        x + y
-      end
-    end
-
-    defmodule NIFModuleTestTypedUser do
-      use EHLS, on: :nif
-
-      def go(p, q, x), do: {NIFModuleTestTyped.step(p, q), NIFModuleTestTyped.neg(x), NIFModuleTestTyped.first(x, nil)}
-      def big(x), do: NIFModuleTestTyped.wide(x, 1)
-    end
-    """)
-
-    out =
-      with_env(@rt, fn ->
-        ExUnit.CaptureIO.capture_io(fn -> Mix.Tasks.Ehls.Compile.run(["--target", "cpu", "--out", dir, "--vectors", "50", src]) end)
-      end)
-
-    # step, neg and first as typed C, checked against their Elixir; wide stays term-level (a u64), and says why
-    assert out =~ ~r/NIFModuleTestTyped \(reached\): \d+ functions as C \(3 typed\)/
-    assert length(Regex.scan(~r/^RESULT nif_module_test_typed_\w+: vectors=\d+ errors=0 \(typed C\)/m, out)) == 3
-    assert out =~ "wide/2: term-level C, not typed (a u64 value"
-    c = File.read!(Path.join(dir, "cpu/ehls_nif_module.c"))
-    assert c =~ ~r/static void nif_module_test_typed_step__c2_[0-9a-f]{8}_step\(/
-    assert c =~ ~r/nif_module_test_typed_step__c2_[0-9a-f]{8}_step\(a\[0\], a\[1\], a\[2\], a\[3\], rr\);/
-    # first's _y is not checked: read where it is an integer, else 0
-    assert c =~ "a[1] = ehls_int64_of(SL(fo, 2), &x) ? ((uint64_t) x & 0xFFULL) : 0;"
-  end
-
   @direct """
   defmodule NIFModuleTestDev do
     use GenServer
@@ -581,6 +532,62 @@ defmodule EHLS.NIFModuleTest do
     assert_raise CompileError, fn ->
       Code.compile_string("defmodule NIFModuleTestBadDirect do\n  use EHLS, on: :nif, direct: :yes\nend", "bad.ex")
     end
+  end
+
+  @tag :tmp_dir
+  test "a function with a @spec of EHLS's types, the module's own or one it reaches, is what its circuit computes (#247, #392)", %{tmp_dir: dir} do
+    src = Path.join(dir, "typed.ex")
+
+    File.write!(src, """
+    defmodule NIFModuleTestTyped do
+      use EHLS
+
+      @spec step({u8, s16}, {u32, u1}) :: {{s17, u9}, u33}
+      def step({a, b}, {c, d}), do: {{b - 1, a + 1}, c + d}
+
+      @spec next(u8) :: u8
+      def next(x), do: x + 1
+
+      @spec first(u8, u8) :: u8
+      def first(x, _y), do: x
+
+      @spec wide(u64, u8) :: u64
+      def wide(x, y), do: x ||| y
+
+      @spec plain(integer, integer) :: integer
+      def plain(x, y), do: x + y
+    end
+
+    defmodule NIFModuleTestTypedUser do
+      use EHLS, on: :nif
+      alias NIFModuleTestTyped, as: T
+
+      @spec own(u8, u8) :: u8
+      def own(x, y), do: (x ||| y) &&& 0x7F
+
+      def go(p, q, x), do: {T.step(p, q), T.next(x), T.first(x, nil), own(x, 1), T.plain(x, 1)}
+      def big(x), do: T.wide(x, 1)
+    end
+    """)
+
+    out =
+      with_env(@rt, fn ->
+        ExUnit.CaptureIO.capture_io(fn -> Mix.Tasks.Ehls.Compile.run(["--target", "cpu", "--out", dir, "--vectors", "50", src]) end)
+      end)
+
+    # step, next, first and own as typed C, checked against their Elixir; wide stays term-level (a u64), and says why
+    assert out =~ ~r/NIFModuleTestTyped \(reached\): 5 functions as C \(3 typed\)/
+    assert out =~ ~r/NIFModuleTestTypedUser: 5 functions as C \(1 typed\)/
+    assert length(Regex.scan(~r/^RESULT nif_module_test_typed_\w+: vectors=\d+ errors=0 \(typed C\)/m, out)) == 4
+    assert out =~ "wide/2: term-level C, not typed (a u64 value"
+    refute out =~ "plain/2: term-level C"
+    # where the C cuts a value and Elixir does not
+    assert out =~ "The first: NIFModuleTestTyped.next/1 gives 256: 256 is outside u8"
+    c = File.read!(Path.join(dir, "cpu/ehls_nif_module.c"))
+    assert c =~ ~r/static void nif_module_test_typed_step__c2_[0-9a-f]{8}_step\(/
+    assert c =~ ~r/nif_module_test_typed_step__c2_[0-9a-f]{8}_step\(a\[0\], a\[1\], a\[2\], a\[3\], rr\);/
+    # first's _y is not checked: read where it is an integer, else 0
+    assert c =~ "a[1] = ehls_int64_of(SL(fo, 2), &x) ? ((uint64_t) x & 0xFFULL) : 0;"
   end
 
   defp with_env(vars, fun) do

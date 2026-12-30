@@ -1,7 +1,7 @@
 defmodule EHLS.TableTest do
   use ExUnit.Case
 
-  # Tables (Enum.at(@t, i)) in the value circuits of the wiring: in logic, or in block RAM with rom: [:t]
+  # Tables (Enum.at(@t, i)) in the value circuits of the wiring: in logic, or in block RAM: @ehls block_ram: :t, or a large one
 
   @gpio """
   use EHLS, blocks: [{EHLS.GPIO,
@@ -16,9 +16,10 @@ defmodule EHLS.TableTest do
   @t [5, -1, 7, 100, -128, 3, 9, 27, 81, -40, 2]
   @u [0, 16]
 
-  defhls step(b :: u1, {pos, count} :: {u4, u8}) :: {u8, {u4, u8}} do
+  @spec step(u1, {u4, u8}) :: {[u8], {u4, u8}}
+  def step(b, {pos, count}) do
     word = Enum.at(@t, pos) + Enum.at(@u, b)
-    {word + count, {if(b == 1, do: pos + 3, else: pos + 1), count + 1}}
+    {[word + count &&& 0xFF], {if(b == 1, do: pos + 3, else: pos + 1) &&& 15, count + 1 &&& 0xFF}}
   end
   """
 
@@ -46,6 +47,8 @@ defmodule EHLS.TableTest do
     module
   end
 
+  defp in_ram(body), do: fixture("@ehls block_ram: :t\n" <> body)
+
   defp wiring(dir, instance) do
     [path] = Path.wildcard(Path.join(dir, "*_#{instance}.wiring"))
     {path, JSON.decode!(File.read!(path))}
@@ -69,15 +72,15 @@ defmodule EHLS.TableTest do
     assert mlir =~ "arith.select"
     refute mlir =~ "memref"
 
-    # the CPU function: an index past the end reads 0
-    assert module.step(0, {11, 0}) == {0, {12, 1}}
-    assert module.step(1, {4, 2}) == {Bitwise.band(-128 + 16 + 2, 255), {7, 3}}
+    # the CPU function
+    assert module.step(1, {4, 2}) == {[Bitwise.band(-128 + 16 + 2, 255)], {7, 3}}
   end
 
   test "a table read at a constant index is a constant: a shift by it", %{dir: dir} do
     fixture("""
     @shifts [3, 1, 2]
-    defhls scale(b :: u1) :: u8 do
+    @spec scale(u1) :: u8
+    def scale(b) do
       (b <<< Enum.at(@shifts, 0)) + (b <<< Enum.at(@shifts, 2)) + (b <<< Enum.at(@shifts, 5))
     end
 
@@ -94,7 +97,8 @@ defmodule EHLS.TableTest do
   test "a table read in a combinational function", %{dir: dir} do
     fixture("""
     @squares [0, 1, 4, 9, 16, 25, 36, 49, 64, 81]
-    defhls square(b :: u1) :: u8, do: Enum.at(@squares, b + 8)
+    @spec square(u1) :: u8
+    def square(b), do: Enum.at(@squares, b + 8)
 
     definstance logic, on: :fpga do
       input(:a) |> sync(:sys) |> square() |> output(:pins)
@@ -106,10 +110,10 @@ defmodule EHLS.TableTest do
     assert File.read!(Path.join(dir, comb["module"] <> ".comb.mlir")) =~ "arith.select"
   end
 
-  test "rom: places a table read at a state field in block RAM", %{dir: dir} do
-    fixture(@step <> """
+  test "@ehls block_ram: places a table read at a state field in block RAM", %{dir: dir} do
+    in_ram(@step <> """
     definstance ram, on: :fpga do
-      input(:a) |> sync(:sys) |> transform({3, 0}, &step/2, rom: [:t]) |> output(:pins)
+      input(:a) |> sync(:sys) |> transform({3, 0}, &step/2) |> output(:pins)
     end
     """)
 
@@ -124,35 +128,37 @@ defmodule EHLS.TableTest do
     assert mlir =~ "arith.select"
   end
 
-  test "rom: finds the field through a nested state and a binding of a part of it", %{dir: dir} do
-    fixture("""
+  test "block RAM: finds the field through a nested state and a binding of a part of it", %{dir: dir} do
+    in_ram("""
     @t [1, 2, 3, 4]
 
-    defhls step(b :: u1, {count, {flag, pos}} :: {u8, {u1, u2}}) :: {u8, {u8, {u1, u2}}} do
+    @spec step(u1, {u8, {u1, u2}}) :: {[u8], {u8, {u1, u2}}}
+    def step(b, {count, {flag, pos}}) do
       inner = {flag, pos}
       {_, at} = inner
-      {Enum.at(@t, at) + count, {count + b, {flag, pos + 1}}}
+      {[Enum.at(@t, at) + count], {count + b, {flag, pos + 1}}}
     end
 
     definstance ram, on: :fpga do
-      input(:a) |> sync(:sys) |> transform({0, {0, 0}}, &step/2, rom: [:t]) |> output(:pins)
+      input(:a) |> sync(:sys) |> transform({0, {0, 0}}, &step/2) |> output(:pins)
     end
     """)
 
     assert [%{"field" => 2}] = transform_node(dir, "ram")["roms"]
   end
 
-  test "rom: takes elem of the state at a constant index as that field", %{dir: dir} do
-    fixture("""
+  test "block RAM: takes elem of the state at a constant index as that field", %{dir: dir} do
+    in_ram("""
     @t [1, 2, 3, 4]
 
-    defhls step(_b :: u1, s :: {u2, u2}) :: {u8, {u2, u2}} do
+    @spec step(u1, {u2, u2}) :: {[u8], {u2, u2}}
+    def step(_b, s) do
       at = elem(s, 1)
-      {Enum.at(@t, elem(s, 1)) + Enum.at(@t, at), {elem(s, 0) + 1, elem(s, 1) + 1}}
+      {[Enum.at(@t, elem(s, 1)) + Enum.at(@t, at)], {elem(s, 0) + 1, elem(s, 1) + 1}}
     end
 
     definstance ram, on: :fpga do
-      input(:a) |> sync(:sys) |> transform({0, 0}, &step/2, rom: [:t]) |> output(:pins)
+      input(:a) |> sync(:sys) |> transform({0, 0}, &step/2) |> output(:pins)
     end
     """)
 
@@ -160,20 +166,23 @@ defmodule EHLS.TableTest do
   end
 
   # [-1] is one signed bit: its word shifted to the top of a u64 needs no 65th bit, in logic as in block RAM
-  test "rom: follows a state field through a helper of the field's type, not through another cast", %{dir: dir} do
+  test "block RAM: follows a state field through a helper of the field's type, not through another cast", %{dir: dir} do
     helpers = """
     @t [1, 2, 3, 4]
-    defhls look(i :: u2) :: u8, do: Enum.at(@t, i)
-    defhls look3(i :: u3) :: u8, do: Enum.at(@t, i)
+    @spec look(u2) :: u8
+    def look(i), do: Enum.at(@t, i)
+    @spec look3(u3) :: u8
+    def look3(i), do: Enum.at(@t, i)
     """
 
-    fixture(helpers <> """
-    defhls step(_b :: u1, {pos, n} :: {u2, u2}) :: {u8, {u2, u2}} do
-      {look(n), {pos + 1, n}}
+    in_ram(helpers <> """
+    @spec step(u1, {u2, u2}) :: {[u8], {u2, u2}}
+    def step(_b, {pos, n}) do
+      {[look(n)], {pos + 1, n}}
     end
 
     definstance ram, on: :fpga do
-      input(:a) |> sync(:sys) |> transform({0, 0}, &step/2, rom: [:t]) |> output(:pins)
+      input(:a) |> sync(:sys) |> transform({0, 0}, &step/2) |> output(:pins)
     end
     """)
 
@@ -181,37 +190,40 @@ defmodule EHLS.TableTest do
 
     # u2 -> u3 widens: still the field's value, but no longer the state's own register; refused
     assert_raise CompileError, ~r/is not\)/, fn ->
-      fixture(helpers <> """
-      defhls step(_b :: u1, {pos, n} :: {u2, u2}) :: {u8, {u2, u2}} do
-        {look3(n), {pos + 1, n}}
+      in_ram(helpers <> """
+      @spec step(u1, {u2, u2}) :: {[u8], {u2, u2}}
+      def step(_b, {pos, n}) do
+        {[look3(n)], {pos + 1, n}}
       end
 
       definstance ram3, on: :fpga do
-        input(:a) |> sync(:sys) |> transform({0, 0}, &step/2, rom: [:t]) |> output(:pins)
+        input(:a) |> sync(:sys) |> transform({0, 0}, &step/2) |> output(:pins)
       end
       """)
     end
 
-    assert_raise CompileError, ~r/rom: takes the tables by name/, fn ->
+    assert_raise CompileError, ~r/there is no option rom: .* @ehls block_ram: :art/, fn ->
       fixture(helpers <> """
-      defhls step(_b :: u1, n :: u2) :: {u8, u2}, do: {look(n), n + 1}
+      @spec step(u1, u2) :: {[u8], u2}
+      def step(_b, n), do: {[look(n)], n + 1}
 
-      definstance ram_nil, on: :fpga do
-        input(:a) |> sync(:sys) |> transform(0, &step/2, rom: nil) |> output(:pins)
+      definstance ram_opt, on: :fpga do
+        input(:a) |> sync(:sys) |> transform(0, &step/2, rom: [:t]) |> output(:pins)
       end
       """)
     end
   end
 
   # placement only (no circuit is written: a loop is no combinational circuit)
-  test "rom: in a reduce's body, a read before a rebinding is the field, one after it is not" do
+  test "block RAM: in a reduce's body, a read before a rebinding is the field, one after it is not" do
     System.delete_env("EHLS_OUT_DIR")
 
     body = fn read ->
       """
       @t [1, 2, 3, 4]
 
-      defhls step(_b :: u1, {pos, n} :: {u2, u2}) :: {u8, {u2, u2}} do
+      @spec step(u1, {u2, u2}) :: {[u8], {u2, u2}}
+      def step(_b, {pos, n}) do
         total =
           for _k <- 0..1, reduce: 0 do
             acc ->
@@ -219,39 +231,42 @@ defmodule EHLS.TableTest do
               acc + w
           end
 
-        {total, {pos + 1, n}}
+        {[total], {pos + 1, n}}
       end
       """
     end
 
-    fixture(body.("w = Enum.at(@t, pos)\n pos = pos + 1\n _ = pos") <> """
+    in_ram(body.("w = Enum.at(@t, pos)\n pos = pos + 1\n _ = pos") <> """
     definstance ram, on: :fpga do
-      input(:a) |> sync(:sys) |> transform({0, 0}, &step/2, rom: [:t]) |> output(:pins)
+      input(:a) |> sync(:sys) |> transform({0, 0}, &step/2) |> output(:pins)
     end
     """)
 
     assert_raise CompileError, ~r/\(pos is not\)/, fn ->
-      fixture(body.("pos = pos + 1\n w = Enum.at(@t, pos)") <> """
+      in_ram(body.("pos = pos + 1\n w = Enum.at(@t, pos)") <> """
       definstance late, on: :fpga do
-        input(:a) |> sync(:sys) |> transform({0, 0}, &step/2, rom: [:t]) |> output(:pins)
+        input(:a) |> sync(:sys) |> transform({0, 0}, &step/2) |> output(:pins)
       end
       """)
     end
   end
 
   test "a table's word has the same type in logic and in block RAM", %{dir: dir} do
-    for {name, rom} <- [{"logic", ""}, {"ram", ", rom: [:t]"}] do
+    for {name, mark} <- [{"logic", ""}, {"ram", "@ehls block_ram: :t"}] do
       fixture("""
+      #{mark}
       @t [-1]
 
-      defhls step(_b :: u1, pos :: u1) :: {u64, u1} do
-        {Enum.at(@t, pos) <<< 63, pos + 1}
+      @spec step(u1, u1) :: {[u64], u1}
+      def step(_b, pos) do
+        {[Enum.at(@t, pos) <<< 63], pos + 1}
       end
 
-      defhls top_bits(w :: u64) :: u8, do: w >>> 56
+      @spec top_bits(u64) :: u8
+      def top_bits(w), do: w >>> 56
 
       definstance #{name}, on: :fpga do
-        input(:a) |> sync(:sys) |> transform(0, &step/2#{rom}) |> top_bits() |> output(:pins)
+        input(:a) |> sync(:sys) |> transform(0, &step/2) |> top_bits() |> output(:pins)
       end
       """)
 
@@ -259,11 +274,12 @@ defmodule EHLS.TableTest do
     end
   end
 
-  test "rom: follows a part of the state bound inside a branch, in that branch only", %{dir: dir} do
-    fixture("""
+  test "block RAM: follows a part of the state bound inside a branch, in that branch only", %{dir: dir} do
+    in_ram("""
     @t [1, 2, 3, 4]
 
-    defhls step(b :: u1, {pos, n} :: {u2, u2}) :: {u8, {u2, u2}} do
+    @spec step(u1, {u2, u2}) :: {[u8], {u2, u2}}
+    def step(b, {pos, n}) do
       word =
         if b == 1 do
           at = pos
@@ -272,21 +288,22 @@ defmodule EHLS.TableTest do
           Enum.at(@t, pos) + 1
         end
 
-      {word, {pos + 1, n}}
+      {[word], {pos + 1, n}}
     end
 
     definstance ram, on: :fpga do
-      input(:a) |> sync(:sys) |> transform({0, 0}, &step/2, rom: [:t]) |> output(:pins)
+      input(:a) |> sync(:sys) |> transform({0, 0}, &step/2) |> output(:pins)
     end
     """)
 
     assert [%{"field" => 0}] = transform_node(dir, "ram")["roms"]
 
     # a rebinding inside a branch stays there: after the if, at is n again
-    fixture("""
+    in_ram("""
     @t [1, 2, 3, 4]
 
-    defhls step(b :: u1, {pos, n} :: {u2, u2}) :: {u8, {u2, u2}} do
+    @spec step(u1, {u2, u2}) :: {[u8], {u2, u2}}
+    def step(b, {pos, n}) do
       at = n
 
       word =
@@ -297,11 +314,11 @@ defmodule EHLS.TableTest do
           0
         end
 
-      {word + Enum.at(@t, at), {pos + 1, n}}
+      {[word + Enum.at(@t, at)], {pos + 1, n}}
     end
 
     definstance shadowed, on: :fpga do
-      input(:a) |> sync(:sys) |> transform({0, 0}, &step/2, rom: [:t]) |> output(:pins)
+      input(:a) |> sync(:sys) |> transform({0, 0}, &step/2) |> output(:pins)
     end
     """)
 
@@ -309,10 +326,11 @@ defmodule EHLS.TableTest do
 
     # a rebinding in the condition holds in the branches
     assert_raise CompileError, ~r/\(at is not\)/, fn ->
-      fixture("""
+      in_ram("""
       @t [1, 2, 3, 4]
 
-      defhls step(_b :: u1, {pos, n} :: {u2, u2}) :: {u8, {u2, u2}} do
+      @spec step(u1, {u2, u2}) :: {[u8], {u2, u2}}
+      def step(_b, {pos, n}) do
         word =
           if (pos = pos + 1) == 1 do
             at = pos
@@ -321,51 +339,73 @@ defmodule EHLS.TableTest do
             0
           end
 
-        {word, {pos, n}}
+        {[word], {pos, n}}
       end
 
       definstance rebound, on: :fpga do
-        input(:a) |> sync(:sys) |> transform({0, 0}, &step/2, rom: [:t]) |> output(:pins)
+        input(:a) |> sync(:sys) |> transform({0, 0}, &step/2) |> output(:pins)
       end
       """)
     end
   end
 
-  test "rom: rejects a read that is not at a field of the state" do
+  test "block RAM: rejects a read that is not at a field of the state" do
     for {body, message} <- [
-          {"{Enum.at(@t, pos + 1), {pos + 1, n}}", ~r/definstance ram: transform\(&step\/2, rom: \[:t\]\): @t in block RAM is read at a field of the state/},
-          {"{Enum.at(@t, b), {pos + 1, n}}", ~r/\(b is not\)/},
-          {"{Enum.at(@t, pos) + Enum.at(@t, n), {pos + 1, n}}", ~r/@t in block RAM has one read port/},
-          {"pos = pos + 1\n {Enum.at(@t, pos), {pos, n}}", ~r/\(pos is not\)/},
-          {"_x = (pos = pos + 1) + 0\n {Enum.at(@t, pos), {pos, n}}", ~r/\(pos is not\)/},
-          {"(pos = pos + 1) + 0\n {Enum.at(@t, pos), {pos, n}}", ~r/\(pos is not\)/},
-          {"{at, _} = {pos, (pos = n)}\n {Enum.at(@t, at) + Enum.at(@t, pos), {pos, n}}", ~r/@t in block RAM has one read port/},
-          {"{Enum.sum(for pos <- 0..1, do: Enum.at(@t, pos)), {pos + 1, n}}", ~r/\(pos is not\)/},
-          {"word = Enum.at(@t, (m = pos))\n {word, {m, n}}", ~r/takes an index that binds nothing/},
-          {"at = b\n _ = (b == 1) and ((at = pos) == 0)\n {Enum.at(@t, at), {pos, n}}", ~r/\(at is not\)/},
-          {"{0, {pos + 1, n}}", ~r/rom: \[:t\]\): the step does not read @t/}
+          {"{[Enum.at(@t, pos + 1)], {pos + 1, n}}", ~r/definstance ram: transform\(&step\/2\): @t in block RAM is read at a field of the state/},
+          {"{[Enum.at(@t, b)], {pos + 1, n}}", ~r/\(b is not\)/},
+          {"{[Enum.at(@t, pos) + Enum.at(@t, n)], {pos + 1, n}}", ~r/@t in block RAM has one read port/},
+          {"pos = pos + 1\n {[Enum.at(@t, pos)], {pos, n}}", ~r/\(pos is not\)/},
+          {"_x = (pos = pos + 1) + 0\n {[Enum.at(@t, pos)], {pos, n}}", ~r/\(pos is not\)/},
+          {"(pos = pos + 1) + 0\n {[Enum.at(@t, pos)], {pos, n}}", ~r/\(pos is not\)/},
+          {"{at, _} = {pos, (pos = n)}\n {[Enum.at(@t, at) + Enum.at(@t, pos)], {pos, n}}", ~r/@t in block RAM has one read port/},
+          {"{[Enum.sum(for pos <- 0..1, do: Enum.at(@t, pos))], {pos + 1, n}}", ~r/\(pos is not\)/},
+          {"word = Enum.at(@t, (m = pos))\n {[word], {m, n}}", ~r/takes an index that binds nothing/},
+          {"at = b\n _ = (b == 1) and ((at = pos) == 0)\n {[Enum.at(@t, at)], {pos, n}}", ~r/\(at is not\)/},
+          {"{[0], {pos + 1, n}}", ~r/@ehls block_ram: :t: no clocked step of the FPGA wiring reads @t/}
         ] do
       assert_raise CompileError, message, fn ->
-        fixture("""
+        in_ram("""
         @t [1, 2, 3, 4]
 
-        defhls step(b :: u1, {pos, n} :: {u2, u2}) :: {u8, {u2, u2}} do
+        @spec step(u1, {u2, u2}) :: {[u8], {u2, u2}}
+        def step(b, {pos, n}) do
           #{body}
         end
 
         definstance ram, on: :fpga do
-          input(:a) |> sync(:sys) |> transform({0, 0}, &step/2, rom: [:t]) |> output(:pins)
+          input(:a) |> sync(:sys) |> transform({0, 0}, &step/2) |> output(:pins)
         end
         """)
       end
     end
 
-    assert_raise CompileError, ~r/rom: takes the tables by name/, fn ->
-      fixture("""
-      defhls step(b :: u1, n :: u8) :: {u8, u8}, do: {n, n + b}
+    for {mark, message} <- [
+          {"block_ram: :nope", ~r/@ehls block_ram: :nope: the name of a table of the module/},
+          {"registers: :t", ~r/the one option is block_ram: :art/}
+        ] do
+      assert_raise CompileError, message, fn ->
+        fixture("""
+        @t [1, 2]
+        @ehls #{mark}
+        @spec step(u1, u1) :: {[u8], u1}
+        def step(b, n), do: {[Enum.at(@t, n)], n + b}
 
-      definstance ram, on: :fpga do
-        input(:a) |> sync(:sys) |> transform(0, &step/2, rom: :t) |> output(:pins)
+        definstance ram, on: :fpga do
+          input(:a) |> sync(:sys) |> transform(0, &step/2) |> output(:pins)
+        end
+        """)
+      end
+    end
+
+    # a function without a state has no register for the memory's address
+    assert_raise CompileError, ~r/is read here by a function without a state/, fn ->
+      in_ram("""
+      @t [1, 2]
+      @spec look(u1) :: u8
+      def look(b), do: Enum.at(@t, b)
+
+      definstance comb, on: :fpga do
+        input(:a) |> sync(:sys) |> look() |> output(:pins)
       end
       """)
     end
@@ -373,7 +413,8 @@ defmodule EHLS.TableTest do
     assert_raise CompileError, ~r/@t must be a list of integers/, fn ->
       fixture("""
       @t [1, :two]
-      defhls step(b :: u1, n :: u1) :: {u8, u1}, do: {Enum.at(@t, n), b}
+      @spec step(u1, u1) :: {[u8], u1}
+      def step(b, n), do: {[Enum.at(@t, n)], b}
 
       definstance ram, on: :fpga do
         input(:a) |> sync(:sys) |> transform(0, &step/2) |> output(:pins)
@@ -405,23 +446,51 @@ defmodule EHLS.TableTest do
     end
   end
 
+  test "a module of steps marks its table for the module that places them", %{dir: dir} do
+    steps = "TableSteps#{System.unique_integer([:positive])}"
+
+    Code.compile_string("""
+    defmodule #{steps} do
+      use EHLS
+      @small [3, 1, 2, 5]
+      @ehls block_ram: :small
+      @spec step(u1, u2) :: {[u8], u2}
+      def step(b, pos), do: {[Enum.at(@small, pos)], pos + b &&& 3}
+    end
+    """)
+
+    fixture("""
+    definstance placed, on: :fpga do
+      input(:a) |> sync(:sys) |> transform(0, &#{steps}.step/2) |> output(:pins)
+    end
+    """)
+
+    assert [%{"init" => [3, 1, 2, 5]}] = transform_node(dir, "placed")["roms"]
+
+    assert_raise CompileError, ~r/@ehls block_ram: :small: no clocked step/, fn ->
+      Code.compile_string("defmodule #{steps}None do\nuse EHLS\n@small [3, 1]\n@ehls block_ram: :small\n@spec f(u1) :: u1\ndef f(x), do: x\nend")
+    end
+  end
+
   test "a table from a file, in a module attribute", %{dir: dir} do
     File.mkdir_p!(dir)
     path = Path.join(dir, "art.mem")
     File.write!(path, "11 22 33")
 
     module = fixture("""
+    @ehls block_ram: :art
     @external_resource #{inspect(path)}
     @art EHLS.Data.read!(#{inspect(path)}, width: 8, depth: 3)
 
-    defhls step(_b :: u1, pos :: u2) :: {u8, u2}, do: {Enum.at(@art, pos), pos + 1}
+    @spec step(u1, u2) :: {[u8], u2}
+    def step(_b, pos), do: {[Enum.at(@art, pos)], pos + 1}
 
     definstance ram, on: :fpga do
-      input(:a) |> sync(:sys) |> transform(0, &step/2, rom: [:art]) |> output(:pins)
+      input(:a) |> sync(:sys) |> transform(0, &step/2) |> output(:pins)
     end
     """)
 
-    assert Enum.map(0..3, &elem(module.step(0, &1), 0)) == [0x11, 0x22, 0x33, 0]
+    assert Enum.map(0..2, &elem(module.step(0, &1), 0)) == [[0x11], [0x22], [0x33]]
     assert [%{"init" => [0x11, 0x22, 0x33], "field" => 0}] = transform_node(dir, "ram")["roms"]
   end
 
@@ -431,8 +500,9 @@ defmodule EHLS.TableTest do
   @signed_step """
   @t Enum.map(0..15, &(&1 * 13 + 1))
 
-  defhls step(b :: u1, {pos, count} :: {s3, u8}) :: {u8, {s3, u8}} do
-    {Enum.at(@t, pos) + count, {if(b == 1, do: pos - 3, else: pos + 1), count + 1}}
+  @spec step(u1, {s3, u8}) :: {[u8], {s3, u8}}
+  def step(b, {pos, count}) do
+    {[Enum.at(@t, pos) + count], {if(b == 1, do: pos - 3, else: pos + 1), count + 1}}
   end
   """
 
@@ -440,8 +510,9 @@ defmodule EHLS.TableTest do
   @one_step """
   @t [77]
 
-  defhls step(b :: u1, {pos, count} :: {u1, u8}) :: {u8, {u1, u8}} do
-    {Enum.at(@t, pos) + count, {b, count + 3}}
+  @spec step(u1, {u1, u8}) :: {[u8], {u1, u8}}
+  def step(b, {pos, count}) do
+    {[Enum.at(@t, pos) + count], {b, count + 3}}
   end
   """
 
@@ -458,9 +529,11 @@ defmodule EHLS.TableTest do
       definstance logic, on: :fpga do
         input(:a) |> sync(:sys) |> transform(#{init}, &step/2) |> output(:pins)
       end
+      """)
 
+      in_ram(step <> """
       definstance ram, on: :fpga do
-        input(:a) |> sync(:sys) |> transform(#{init}, &step/2, rom: [:t]) |> output(:pins)
+        input(:a) |> sync(:sys) |> transform(#{init}, &step/2) |> output(:pins)
       end
       """)
 
@@ -478,6 +551,28 @@ defmodule EHLS.TableTest do
     end
   end
 
+  test "a large table read at a field of the state is in block RAM by itself; a small one, or one read elsewhere, in logic", %{dir: dir} do
+    body = fn n, read ->
+      """
+      @t Enum.map(0..#{n - 1}, &rem(&1 * 7, 256))
+
+      @spec step(u1, u8) :: {[u8], u8}
+      def step(b, pos), do: {[Enum.at(@t, #{read})], pos + b}
+
+      definstance placed, on: :fpga do
+        input(:a) |> sync(:sys) |> transform(0, &step/2) |> output(:pins)
+      end
+      """
+    end
+
+    for {n, read, roms} <- [{256, "pos", 1}, {128, "pos", 1}, {127, "pos", 0}, {256, "pos + b", 0}] do
+      File.rm_rf!(dir)
+      said = ExUnit.CaptureIO.capture_io(fn -> fixture(body.(n, read)) end)
+      assert length(Map.get(transform_node(dir, "placed"), "roms", [])) == roms
+      assert said =~ "not in block RAM" == (read != "pos")
+    end
+  end
+
   test "a table's entries are as wide as their two's complement needs" do
     assert EHLS.Table.type([0]) == {1, false}
     assert EHLS.Table.type([255, 3]) == {8, false}
@@ -488,9 +583,9 @@ defmodule EHLS.TableTest do
   end
 
   test "a signed index field kept whole is sign-extended to the address; a narrowed one is not", %{dir: dir} do
-    fixture(@signed_step <> """
+    in_ram(@signed_step <> """
     definstance ram, on: :fpga do
-      input(:a) |> sync(:sys) |> transform({-1, 0}, &step/2, rom: [:t]) |> output(:pins)
+      input(:a) |> sync(:sys) |> transform({-1, 0}, &step/2) |> output(:pins)
     end
     """)
 
@@ -498,15 +593,16 @@ defmodule EHLS.TableTest do
   end
 
   test "the word of a placed table cannot meet a variable of the step", %{dir: dir} do
-    fixture("""
+    in_ram("""
     @t [1, 2, 3, 4]
 
-    defhls step(hw__rom_t :: u1, pos :: u2) :: {u8, u2} do
-      {Enum.at(@t, pos) + hw__rom_t, pos + 1}
+    @spec step(u1, u2) :: {[u8], u2}
+    def step(hw__rom_t, pos) do
+      {[Enum.at(@t, pos) + hw__rom_t], pos + 1}
     end
 
     definstance ram, on: :fpga do
-      input(:a) |> sync(:sys) |> transform(0, &step/2, rom: [:t]) |> output(:pins)
+      input(:a) |> sync(:sys) |> transform(0, &step/2) |> output(:pins)
     end
     """)
 

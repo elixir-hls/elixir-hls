@@ -5,14 +5,17 @@ defmodule EHLS.AgentTest do
   @moduletag :tmp_dir
 
   @src """
-  defhls set_n(k :: u16, _n :: u16) :: {u16, u16} do
+  @spec set_n(u16, u16) :: {u16, u16}
+  def set_n(k, _n) do
     {k, k}
   end
 
-  defhls inc_n(_p :: u16, n :: u16) :: {u16, u16} do
+  @spec inc_n(u16, u16) :: {u16, u16}
+  def inc_n(_p, n) do
     {n + 1, n + 1}
   end
 
+  @spec panel(stream(u16), stream(u16)) :: stream(u16)
   definstance panel(ks, ps) do
     {:ok, n} = EHLS.Agent.start_link(0)
     ks |> EHLS.Agent.update(n, &set_n/2)
@@ -44,6 +47,8 @@ defmodule EHLS.AgentTest do
     :ok = [5] |> EHLS.Agent.update(a, &AgentCpu.set_n/2)
     assert [1, 1] |> EHLS.Agent.get_and_update(a, &AgentCpu.inc_n/2) |> Enum.to_list() == [6, 7]
     assert EHLS.Agent.get(a) == 7
+    {:ok, _} = EHLS.Agent.start_link(3, name: AgentCpu.Called)
+    assert EHLS.Agent.get(AgentCpu.Called) == 3
   end
 
   test "an agent with a name: EHLS.Agent.get(Name, fun) reads it from the CPU, as Agent.get" do
@@ -52,6 +57,11 @@ defmodule EHLS.AgentTest do
     assert AgentNamed.panel([5], [1, 1]) == [6, 7]
     assert EHLS.Agent.get(AgentNamed.Count, & &1) == 7
     assert EHLS.Agent.get(AgentNamed.Count, &(&1 * 2)) == 14
+
+    # the same module compiled again, as mix ehls.compile does with an application's
+    compile("AgentNamed", src, %{"EHLS_PLACEMENT" => "cpu"})
+    assert AgentNamed.panel([5], [1]) == [6]
+    assert EHLS.Agent.get(AgentNamed.Count, & &1) == 6
 
     # a name is a module's: one there already stops the compile
     assert_raise CompileError, ~r/a module of that name is there already/, fn ->
@@ -79,13 +89,16 @@ defmodule EHLS.AgentTest do
     msg = fn body ->
       assert_raise(CompileError, fn ->
         compile("AgentBad#{System.unique_integer([:positive])}", """
-        defhls count(_x :: u16, n :: u16) :: {u16, u16} do
+        @spec count(u16, u16) :: {u16, u16}
+        def count(_x, n) do
           {n + 1, n + 1}
         end
-        defhls wide(_x :: u16, n :: u32) :: {u32, u32} do
+        @spec wide(u16, u32) :: {u32, u32}
+        def wide(_x, n) do
           {n + 1, n + 1}
         end
-        defhls plain(x :: u16) :: u16 do
+        @spec plain(u16) :: u16
+        def plain(x) do
           x
         end
         #{body}
@@ -94,13 +107,13 @@ defmodule EHLS.AgentTest do
     end
 
     start = "{:ok, n} = EHLS.Agent.start_link(0)\n"
-    assert msg.("definstance a(x) do\nx |> EHLS.Agent.get_and_update(m, &count/2)\nend") =~ "need an agent"
-    assert msg.("definstance a(x, y) do\n#{start}x |> EHLS.Agent.update(n, &count/2)\ny |> EHLS.Agent.get_and_update(n, &wide/2)\nend") =~ "states are"
-    assert msg.("definstance a(x) do\n#{start}x |> EHLS.Agent.get_and_update(n, &plain/2)\nend") =~ "plain takes no state"
-    assert msg.("definstance a(x) do\n#{start}{:ok, m} = EHLS.Agent.start_link(1)\nx |> EHLS.Agent.get_and_update(n, &count/2)\nend") =~ "the agent m is used by no"
+    assert msg.("@spec a(stream(u16)) :: stream(u16)\ndefinstance a(x) do\nx |> EHLS.Agent.get_and_update(m, &count/2)\nend") =~ "need an agent"
+    assert msg.("@spec a(stream(u16), stream(u16)) :: stream(u32)\ndefinstance a(x, y) do\n#{start}x |> EHLS.Agent.update(n, &count/2)\ny |> EHLS.Agent.get_and_update(n, &wide/2)\nend") =~ "states are"
+    assert msg.("@spec a(stream(u16)) :: stream(u16)\ndefinstance a(x) do\n#{start}x |> EHLS.Agent.get_and_update(n, &plain/2)\nend") =~ "plain takes no state"
+    assert msg.("@spec a(stream(u16)) :: stream(u16)\ndefinstance a(x) do\n#{start}{:ok, m} = EHLS.Agent.start_link(1)\nx |> EHLS.Agent.get_and_update(n, &count/2)\nend") =~ "the agent m is used by no"
     # written with the module, as Elixir's Agent; start_link gives {:ok, agent}
-    assert msg.("definstance a(x) do\nn = agent(0)\nx |> get_and_update(n, &count/2)\nend") =~ "EHLS.Agent.start_link(...)"
-    assert msg.("definstance a(x) do\nn = EHLS.Agent.start_link(0)\nx |> EHLS.Agent.get_and_update(n, &count/2)\nend") =~ "{:ok, n} = EHLS.Agent.start_link"
-    assert msg.("definstance a(x) do\n#{start}x |> EHLS.Agent.update(n, &count/2) |> EHLS.Agent.get(n)\nend") =~ "not there yet"
+    assert msg.("@spec a(stream(u16)) :: stream(u16)\ndefinstance a(x) do\nn = agent(0)\nx |> get_and_update(n, &count/2)\nend") =~ "EHLS.Agent.start_link(...)"
+    assert msg.("@spec a(stream(u16)) :: stream(u16)\ndefinstance a(x) do\nn = EHLS.Agent.start_link(0)\nx |> EHLS.Agent.get_and_update(n, &count/2)\nend") =~ "{:ok, n} = EHLS.Agent.start_link"
+    assert msg.("@spec a(stream(u16)) :: stream(u16)\ndefinstance a(x) do\n#{start}x |> EHLS.Agent.update(n, &count/2) |> EHLS.Agent.get(n)\nend") =~ "not there yet"
   end
 end

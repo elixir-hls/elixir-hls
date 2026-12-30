@@ -49,29 +49,34 @@ defmodule EHLS.WaitingSourceTest do
 
       # the count, offered (valid 1) from the reset on (also while in it: the source takes nothing then) and held
       # until it is taken
-      defhls produce(ready :: u1, {valid, k} :: {u1, u16}) :: {{u1, u16}, {u1, u16}} do
-        if valid == 1 and ready == 1, do: {{valid, k}, {1, k + 1}}, else: {{valid, k}, {1, k}}
+      @spec produce(u1, {u1, u16}) :: {[{u1, u16}], {u1, u16}}
+      def produce(ready, {valid, k}) do
+        if valid == 1 and ready == 1, do: {[{valid, k}], {1, k + 1}}, else: {[{valid, k}], {1, k}}
       end
 
       # (the same, with one input more, unused)
-      defhls produce2({ready, _} :: {u1, u1}, {valid, k} :: {u1, u16}) :: {{u1, u16}, {u1, u16}} do
+      @spec produce2({u1, u1}, {u1, u16}) :: {[{u1, u16}], {u1, u16}}
+      def produce2({ready, _}, {valid, k}) do
         produce(ready, {valid, k})
       end
 
       # the same while go is 1; with go 0 it offers nothing new (the one offered is still held until it is taken)
-      defhls produce_go({ready, go} :: {u1, u1}, {valid, k} :: {u1, u16}) :: {{u1, u16}, {u1, u16}} do
+      @spec produce_go({u1, u1}, {u1, u16}) :: {[{u1, u16}], {u1, u16}}
+      def produce_go({ready, go}, {valid, k}) do
         cond do
-          valid == 1 and ready == 0 -> {{valid, k}, {1, k}}
-          valid == 1 -> {{valid, k}, {go, k + 1}}
-          true -> {{valid, k}, {go, k}}
+          valid == 1 and ready == 0 -> {[{valid, k}], {1, k}}
+          valid == 1 -> {[{valid, k}], {go, k + 1}}
+          true -> {[{valid, k}], {go, k}}
         end
       end
 
-      defhls valid({v, _} :: {u1, u16}) :: u1 do
+      @spec valid({u1, u16}) :: u1
+      def valid({v, _}) do
         v
       end
 
-      defhls count({_, k} :: {u1, u16}) :: u16 do
+      @spec count({u1, u16}) :: u16
+      def count({_, k}) do
         k
       end
 

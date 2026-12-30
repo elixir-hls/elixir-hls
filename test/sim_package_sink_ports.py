@@ -2,8 +2,9 @@
 """A block package written in elixir-hls with a sink and ports (EHLS.Blocks endpoints/1), joined to a SoC by
 ehls_package.py from what mix ehls.compile wrote (wirings.json, packages.json, pipelines.json):
 
-  * the sink stage (`leds(5)` in the application's pipeline) holds 5 from the reset, then the last 64-bit value
-    it took, also while the pipeline is stopped; the package's circuit gives it on to a 64-bit port;
+  * the sink stage (`leds()` in the application's pipeline) gives an event for each 64-bit value it takes, equal ones
+    in a row too; the package's circuit holds the last in a 64-bit port (`to_value(initial: 5)`), 5 from the reset, kept
+    while the pipeline is stopped, and gives {valid, value} (`to_clocked(:sys, initial: 9)`);
   * the CPU writes `button`, the circuit drives the port `start`, the application's circuit drives `lamp` from
     it, and the package's circuit shows `lamp` in the register `lit`.
 Arguments: the hw directory, the package's gateware name."""
@@ -14,7 +15,7 @@ from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "priv/backend/litex"))
 
-from migen import Signal, run_simulation
+from migen import Signal, passive, run_simulation
 from litex.gen import LiteXModule
 
 import ehls_package
@@ -37,8 +38,9 @@ class SoC(LiteXModule):
         for i, w in enumerate(wirings):
             setattr(self, f"wiring{i}", LevelWiring(self, w, {gw: package}, hw))
         self.enable = Signal()
-        # the sink stage, as the pipeline builds it (its arguments the stage's)
-        self.leds = package.BLOCKS["leds"](self, self.enable, *stage["args"])
+        # the sink stage, as the pipeline builds it
+        assert stage["args"] == []
+        self.leds = package.BLOCKS["leds"](self, self.enable)
         self.registers = getattr(self, gw)
 
 
@@ -49,7 +51,6 @@ for csr in regs.csrs.values():
     soc.submodules += csr
 bus = regs.csrs["button"].simple_csrs[0]
 mirror = soc.package._levels["mirror"]
-leds = soc.package._levels["leds"]
 assert soc.leds.in_lane == 64 and len(soc.leds.sink.data) == 64
 
 
@@ -65,7 +66,7 @@ def bench():
     sink = soc.leds.sink
     yield
     # the initial value, before any
-    assert (yield leds) == 5 and (yield mirror) == 5, ((yield leds), (yield mirror))
+    assert (yield mirror) == 5, (yield mirror)
     assert (yield regs.csrs["lit"].status) == 0
     # a 64-bit value taken: held, also once nothing more comes
     big = (1 << 63) | 0x1234_5678_9ABC
@@ -76,9 +77,28 @@ def bench():
     assert (yield sink.ready) == 1
     yield sink.valid.eq(0)
     yield sink.data.eq(7)
-    yield
-    yield
-    assert (yield leds) == big and (yield mirror) == big, hex((yield leds))
+    for _ in range(4):
+        yield
+    assert (yield mirror) == big, hex((yield mirror))
+    # (once, though the sink still has it; the initial value of to_clocked is no event)
+    expected = [big]
+    assert arrived == [big], arrived
+    # equal values, in cycles in a row and apart: each arrives
+    for v, times, gap in [(0x55, 2, 0), (0x55, 3, 2), (0, 2, 0), (0x55, 1, 0)]:
+        for _ in range(times):
+            yield sink.data.eq(v)
+            yield sink.valid.eq(1)
+            yield
+            if gap:
+                yield sink.valid.eq(0)
+                for _ in range(gap):
+                    yield
+        expected += [v] * times
+    yield sink.valid.eq(0)
+    for _ in range(4):
+        yield
+    assert arrived == expected, (arrived, expected)
+    assert (yield mirror) == 0x55
     # stopped: kept, and nothing more taken (what a link still offers)
     yield soc.enable.eq(0)
     yield sink.data.eq(9)
@@ -86,7 +106,9 @@ def bench():
     yield
     yield
     assert (yield sink.ready) == 0
-    assert (yield leds) == big
+    for _ in range(4):
+        yield
+    assert (yield mirror) == 0x55 and arrived == expected
     yield sink.valid.eq(0)
     # the ports: button -> start (package) -> lamp (application) -> lit (package)
     yield from write(1)
@@ -100,4 +122,15 @@ def bench():
     print("sim_package_sink_ports: passed")
 
 
-run_simulation(soc, bench())
+@passive
+def watch():
+    new, now = soc.package._levels["new"], soc.package._levels["now"]
+    assert (yield new) == 0 and (yield now) == 9
+    while True:
+        yield
+        if (yield new):
+            arrived.append((yield now))
+
+
+arrived = []
+run_simulation(soc, [bench(), watch()])

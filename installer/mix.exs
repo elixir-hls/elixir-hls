@@ -6,7 +6,7 @@ defmodule EHLS.New.MixProject do
   def project do
     [
       app: :ehls_new,
-      version: "0.3.0",
+      version: "0.4.0",
       elixir: "~> 1.18",
       deps: [],
       description: "mix ehls.new: the generator of a new Elixir HLS application (mix archive.install hex ehls_new)",

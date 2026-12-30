@@ -28,12 +28,19 @@ testbenches take it as they take one: in<k> (+_valid/_ready) per argument but th
 token; out<k> per result, then the done token. It starts when every input is valid, keeps them untaken
 (their data stays) while it runs, offers every output in the last clock of a returning block, each until
 taken, and takes all its inputs in the clock the last output goes. One element at a time.
+
+A kernel with a state, of one block that takes more than a clock, becomes a pipeline taking an element every clock
+instead where its state allows it (pipeline_hw.py): "schedule": "pipelined", its state inside and streams for ports.
+EHLS_SCHEDULE=sequential keeps the state machine, to compare; <kernel>.static.log says which it is and why.
 """
+import glob
 import json
 import math
 import os
 import re
 import sys
+
+import pipeline_hw
 
 NOT_MINE = 3
 
@@ -131,6 +138,10 @@ def delay(op, w, operands, consts):
             adds = len(digits) - (1 if digits and digits[0][1] > 0 else 0)
             return adds * (M["add"][0] + M["add"][1] * w)
         return M["mul"][0] + M["mul"][1] * w
+    if op in ("ehls.pack", "ehls.high"):    # two factors in one, and the upper of the two sums made with them (sums.py)
+        return M["add"][0] + M["add"][1] * w
+    if op == "ehls.chain":               # products added up by the DSPs they are in (sums.py)
+        return M["products"][1] + M["products"][2] * len(operands)
     return M["other"]
 
 
@@ -229,6 +240,14 @@ def parse(text):
     return params, rtypes, blocks
 
 
+def shared(sig_path, kernel):
+    """whether an instance places the kernel on an agent's state (its .pipeline, beside the .sig)"""
+    for f in glob.glob(os.path.join(os.path.dirname(os.path.abspath(sig_path)), "*.pipeline")):
+        if any(s.get("agent") and s.get("kernel") == kernel for s in json.load(open(f)).get("stages", [])):
+            return True
+    return False
+
+
 def main():
     mlir_path, sig_path, out_path = sys.argv[1:4]
     budget = float(sys.argv[4]) if len(sys.argv) > 4 else 12.0
@@ -277,7 +296,8 @@ def main():
             where[n] = i
         for o in b["ops"]:
             if o["w"] is None:
-                o["w"] = wid[o["args"][0]]
+                # an index: as wide as what it is cast from; a constant one, an address (a cast mlir-opt folded, sign-extended)
+                o["w"] = wid[o["args"][0]] if o["args"] else aw
             if o["res"]:
                 wid[o["res"]] = o["w"]
                 where[o["res"]] = i
@@ -762,6 +782,11 @@ def main():
                 for t, d in terms[1:]:
                     e += f" {'+' if d > 0 else '-'} {t}"
                 return e
+        if op == "ehls.pack":
+            return f"{{{x[0]}, {o['k']}'d0}} + {x[1]}"
+        if op == "ehls.high":
+            # (the lower sum, where it is negative, took 1 from it)
+            return f"{x[0]}[{o['k']} +: {ow}] + {x[0]}[{o['k'] - 1}]"
         if op in BIN:
             return f"{x[0]} {BIN[op]} {x[1]}"
         if op == "arith.shli":
@@ -992,8 +1017,12 @@ def main():
             # them (syn_preserve) makes them registers: the second copy holds the words inverted, inverted
             # back after its read register (the zero-fill's 0 reads as 0 from both).
             pad = f"{{{qw - dw}'d0, r{ri}_mem[r{ri}_a]}}" if dw < qw else f"r{ri}_mem[r{ri}_a]"
+            for line in pipeline_hw.ultra(dw, 1 << rw):
+                w(line)
             w(f"  (* syn_ramstyle = \"block_ram\" *) reg [{dw - 1}:0] r{ri}_mem [0:{(1 << rw) - 1}];")
             if two:
+                for line in pipeline_hw.ultra(dw, 1 << rw):
+                    w(line)
                 w(f"  (* syn_ramstyle = \"block_ram\" *) reg [{dw - 1}:0] r{ri}_mem1 [0:{(1 << rw) - 1}];   // inverted")
                 w(f"  reg [{dw - 1}:0] r{ri}_n1;")
             w("`ifdef __ICARUS__")
@@ -1152,6 +1181,19 @@ def main():
     w("      endcase")
     w("    end")
     w("endmodule")
+    # the same function as a pipeline taking an element every clock, where it can be one
+    stages, why = None, "one clock already"
+    if os.environ.get("EHLS_SCHEDULE") == "sequential":
+        why = "EHLS_SCHEDULE=sequential"
+    elif shared(sig_path, top):
+        why = "an agent's: its state is outside"
+    elif loops or nst > 1:
+        try:
+            text, stages = pipeline_hw.make(sys.modules[__name__], sig, inputs, blocks, wid, consts, regions, aw,
+                                            region_of, expr, budget, os.environ.get("RAM_READ_WHILE_WRITING") != "0")
+            L = [text.rstrip("\n")]
+        except pipeline_hw.No as e:
+            why = str(e)
     open(out_path, "w").write("\n".join(L) + "\n")
     if os.environ.get("STATIC_HW_DEBUG"):
         for i, b in enumerate(blocks):
@@ -1165,8 +1207,11 @@ def main():
           + (f"; through in the same clock: {len(fused)} branches" if fused else "")
           + (f"; loops: {', '.join(blocks[i]['name'] for i in range(len(blocks)) if reaches(i, i))}" if loops else ""),
           file=sys.stderr)
-    sig["schedule"] = "static"
-    if loops:
+    print(f"static_hw: {top}: " + (f"a pipeline of {stages} stages" if stages else f"an element at a time: {why}"), file=sys.stderr)
+    sig["schedule"] = "pipelined" if stages else "static"
+    if stages:
+        sig["latency"] = stages - 1
+    elif loops:
         sig["loops"] = True
     else:
         sig["latency"] = nst - 1

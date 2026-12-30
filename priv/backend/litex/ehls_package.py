@@ -11,9 +11,9 @@ the SoC in place of a Python module of the package:
     async FIFO to :sys when the tap is in another domain. Without `ready` a new event is dropped while it is
     full; with it (a waiting source) the level `ready` names, read by the circuits, is 1 while it takes a word
     (1 too while the instance using it is stopped, or if no pipeline uses the source: every word dropped);
-  * a sink (`kind` "sink"): the package's sink block, `name(initial)` at the end of a pipeline: the last value
-    it took, a level in :sys the package's circuits read (input(name)); `initial` until the first value after
-    the SoC's reset, kept while the pipeline stops (the stage always takes its values);
+  * a sink (`kind` "sink"): the package's sink block, `name()` at the end of a pipeline, that takes a value a cycle:
+    an event in :sys the package's circuits read (input(name)), the value taken and a level that is 1 in the cycle
+    it is new in; no event if no pipeline ends in it;
   * a port (`kind` "port", `mode` "in" or "out" as the application sees it): one level in :sys, driven by the
     package's circuits and read by the application's ("in"), or the other way round ("out"); 0 if nothing
     drives it. The reading side gets it registered, a cycle later: no combinational path crosses the package's
@@ -21,8 +21,8 @@ the SoC in place of a Python module of the package:
   * a memory (`kind` "memory", `mode` "w" the CPU writes, "r" it reads): block RAM of 32-bit words, the
     elements packed little-endian, at `offset` bytes in the package's Wishbone window `<gateware>_mem`
     (uncached; a read acknowledged with the word, one cycle after it is asked for; a write to a "w" memory
-    writes the whole word if any byte select is set, one to an "r" memory nothing). The step that the
-    memory is a part of (transform(..., memory: [part: name])) has the other port, in its domain
+    writes the whole word if any byte select is set, one to an "r" memory nothing). The package's
+    circuits have the other port, read(name, at) or write(name, at, data, when: we), in their domain
     (hls_wiring.py). Zeros at power-on, kept through resets.
   * a wire (`kind` "wire"): one level between the package's own circuits, in the same cycle;
   * pins (`kind` "pins", `mode` "in" or "out"), a bus ("bus") and a clock pin ("clock"): the package's pads,
@@ -135,6 +135,7 @@ class Package:
         self.BLOCKS = {name: self._source(name) for name, e in self.endpoints.items() if e["kind"] == "source"}
         self.BLOCKS.update({name: self._sink(name) for name, e in self.endpoints.items() if e["kind"] == "sink"})
         self.PERIPHERALS = {}
+        self._taken = {}           # a sink -> 1 in the cycle its value (_levels) is new in
         self._levels = {}          # name -> the Signal of a sink's value or of a port (one per SoC: one build)
         # a source's ready level -> the source
         self._ready = {e["ready"]: name for name, e in self.endpoints.items() if e["kind"] == "source" and e.get("ready")}
@@ -400,7 +401,7 @@ class Package:
         return getattr(soc, name)
 
     def memory(self, soc, name):
-        """A memory of the package (32-bit words) and its endpoint, for the step that has its other port."""
+        """A memory of the package (32-bit words) and its endpoint, for the circuits' port."""
         e = self.endpoints.get(name)
         if e is None or e["kind"] != "memory":
             raise SystemExit(f"{self.gateware}: no memory {name}")
@@ -418,6 +419,12 @@ class Package:
             width = sum(w for w, _ in e["fields"]) if e["kind"] == "sink" else e["width"]
             self._levels[name] = Signal(width, name=f"{self.gateware}_{name}")
         return self._levels[name]
+
+    def event_input(self, soc, name):
+        """1 in the cycle a sink's value (level_input) is new in."""
+        if name not in self._taken:
+            self._taken[name] = Signal(name=f"{self.gateware}_{name}_taken")
+        return self._taken[name]
 
     def level_input(self, soc, name):
         registers = self._registers(soc)
@@ -456,14 +463,12 @@ class Package:
     def _sink(self, name):
         e = self.endpoints[name]
 
-        def build(soc, enable, initial):
+        def build(soc, enable):
             value = self._level(name)
             fields = [w for w, _ in e["fields"]]
-            # (the value after the SoC's reset: the stage's argument; a tuple's is 0)
-            value.reset = Constant(initial & ((1 << len(value)) - 1), len(value))
             lane = 64 if len(fields) == 1 and fields[0] > 32 else 32
-            # (kept through the pipeline's stop; nothing taken while it is stopped, what its links still hold)
-            return StreamHold(value, Constant(0, 1), None, fields, lane, takes=enable)
+            # (nothing taken while the pipeline is stopped, what its links still hold)
+            return StreamHold(value, Constant(0, 1), self.event_input(soc, name), fields, lane, takes=enable)
 
         return build
 

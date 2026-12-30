@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate the memory space of a defhls kernel with tables / memories: `<kernel>_space`, the
+"""Generate the memory space of a kernel with tables / memories: `<kernel>_space`, the
 module serving the kernel's external memory ports (CIRCT handshake: in<K>_ld<j> load ports,
 in<K>_st<j> store ports) from its regions (lib/ehls/mlir.ex: ROM tables, RAM memories, each
 at a multiple of its power-of-two size).
@@ -22,6 +22,8 @@ region's next free clock (the kernel's requests wait that one clock), `cpu_q` th
 import json
 import re
 import sys
+
+import pipeline_hw
 
 sig_path, sv_path, out_path = sys.argv[1:4]
 sig = json.load(open(sig_path))
@@ -80,6 +82,8 @@ for ri, r in enumerate(space["regions"]):
         # one write port (a store or the zero-fill) and one registered read: block RAM, even
         # when small (the GW5A has no distributed RAM; registers would cost far more), as
         # wide as the memory's element
+        for line in pipeline_hw.ultra(dw, 1 << rw):
+            w(line)
         w(f"    (* syn_ramstyle = \"block_ram\" *) reg [{dw-1}:0] r{ri}_mem [0:{(1 << rw) - 1}];")
         w(f"    reg r{ri}_clr; reg [{rw-1}:0] r{ri}_cp;")
         w("`ifdef __ICARUS__")

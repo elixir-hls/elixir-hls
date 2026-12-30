@@ -12,7 +12,7 @@ defmodule EHLS.Blocks.Own do
       It needs a stage before it in its pipe (its type). Between a source that cannot wait and the CPU it does not
       keep frames whole: the CPU end takes elements, and `overflow: :drop` drops elements.
   """
-  @behaviour EHLS.Blocks
+  use EHLS.Blocks
 
   @impl true
   def soc, do: nil
@@ -23,9 +23,6 @@ defmodule EHLS.Blocks.Own do
   # latest: what comes in goes out
   @impl true
   def types, do: %{latest: {:any, :same}}
-
-  @impl true
-  def peripherals, do: []
 
   @impl true
   def gateware, do: "hw__internal"

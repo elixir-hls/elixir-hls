@@ -12,7 +12,7 @@ adds `soc.hwstream` (CSRs hwstream_*):
     at least every other), running from reset, stopped by a bit of hwstream_pipe_enable, which
     holds its links and buffer empty, so that a start begins on clean data; a kernel's levels
     wired to instances of levels or pins; instances of levels (hwstream_level_*); the
-    state of named stages and hold stages' words read as a whole (hwstream_peek_stage / _sel / _value).
+    state of named agents and hold stages' words read as a whole (hwstream_peek_stage / _sel / _value).
   * an instance's ends towards the CPU, a DMA engine each (no Wishbone on the data path), the
     engines of all instances sharing one LiteDRAM crossbar port to read and one to write (SharedPort):
     hwstream_end<i>_{base,length,enable,done,finished,...}, base a byte address from the start of SDRAM; an event per end (hwstream_ev_*) on one interrupt, hwstream. A CPU
@@ -41,11 +41,10 @@ from migen.genlib.roundrobin import SP_CE, RoundRobin
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)                 # the built-in blocks (hls_litex_blocks)
-from hls_litex_blocks import CPUIn, CPUOut, SharedPort
+from hls_litex_blocks import CPUIn, CPUOut, SharedPort, ReadLists, StorageGroup, StorageName, WriteLists, end_port
 from hls_wiring import EventStream
 import ehls_package
 from hls_wiring import LevelChanges as WiredLevelChanges, LevelWiring, StreamHold
-from litedram.common import LiteDRAMNativePort
 
 # the stream adapters around the kernels: elixir-hls priv/verilog
 VERILOG_DIR = os.path.join(HERE, "..", "..", "verilog")
@@ -85,6 +84,9 @@ class Kernel(LiteXModule):
         if ns:
             # an empty Cat would be `{}` in Verilog, which Gowin refuses
             self.comb += self.state.eq(Cat(*[state_lanes[W * i:W * i + 32] for i in range(ns)]))
+        if k.get("schedule") == "pipelined":
+            self._pipelined(platform, k, state_lanes)
+            return
         na = len(self.args)
 
         n = ni + ns                      # data inputs (x and the state)
@@ -107,7 +109,7 @@ class Kernel(LiteXModule):
         if space:
             # the kernel's tables / memories (scripts/gen_space.py), restarted with the state
             a, aw = space["arg"], space["aw"]
-            # the CPU's read of a memory word (the SoC's mem_addr / mem_data, for a named state)
+            # a read of a memory word from outside (the simulations' checks: nothing of the SoC reads it)
             self.mem_addr, self.mem_req, self.mem_q, self.mem_done = Signal(aw), Signal(), Signal(32), Signal()
             sp = dict(i_clk=ClockSignal(), i_rst=ResetSignal(), i_restart=self.restart,
                       i_cpu_addr=self.mem_addr, i_cpu_req=self.mem_req, o_cpu_q=self.mem_q, o_cpu_done=self.mem_done)
@@ -139,7 +141,8 @@ class Kernel(LiteXModule):
                 ports[f"o_out{i}"] = k_out_data[W * i:W * (i + 1)]
             ports[f"o_out{i}_valid"] = k_out_valid[i]
             ports[f"i_out{i}_ready"] = k_out_ready[i]
-        self.specials += Instance(k["kernel"], **ports)
+        # (a second instance is numbered, x_2: with a name of its own it is none of a kernel x_2's)
+        self.specials += Instance(k["kernel"], name=k["kernel"] + "_i", **ports)
         platform.add_source(k["sv"])
 
         # in_flight: elements taken and not yet given. A kernel without a state gives one output per input, and a
@@ -179,8 +182,29 @@ class Kernel(LiteXModule):
             )
 
 
+    def _pipelined(self, platform, k, state_lanes):
+        """A kernel taking an element every clock (priv/pipeline_hw.py): its state inside, streams for ports.
+        It is never `engaged` (what it holds comes out without a next element), `in_flight` while it holds one."""
+        assert not self.shared, f"{k['kernel']}: an agent's state is outside its kernel"
+        W, init = self.lane, 0
+        for i, w in enumerate(k["init"]):
+            init |= w << (W * i)
+        self.in_flight = Signal()
+        ports = {f"i_arg{j}": sig for j, sig in enumerate(self.args)}
+        if k.get("static_mem"):
+            aw = k["static_mem"]["aw"]
+            self.mem_addr, self.mem_req, self.mem_q, self.mem_done = Signal(aw), Signal(), Signal(32), Signal()
+            ports.update(i_cpu_addr=self.mem_addr, i_cpu_req=self.mem_req, o_cpu_q=self.mem_q, o_cpu_done=self.mem_done)
+        self.specials += Instance(k["kernel"], name=k["kernel"] + "_i", p_INIT=Constant(init, W * len(k["state"])),
+            i_clk=ClockSignal(), i_rst=ResetSignal(), i_restart=self.restart, o_in_flight=self.in_flight,
+            i_s_valid=self.s_valid, o_s_ready=self.s_ready, i_s_data=self.s_data,
+            o_m_valid=self.m_valid, i_m_ready=self.m_ready, o_m_data=self.m_data,
+            o_state_out=state_lanes, **ports)
+        platform.add_source(k["sv"])
+
+
 class KernelStage(LiteXModule):
-    """A defhls kernel as a pipeline stage: sink / source endpoints; restarted (a stateful
+    """A kernel as a pipeline stage: sink / source endpoints; restarted (a stateful
     kernel's state reset) when the instance is started. While stopped it takes no new word, but
     finishes a frame it has begun, its outputs dropped: otherwise a frame left half-way would come
     out after the start, from the old state."""
@@ -213,6 +237,24 @@ class KernelStage(LiteXModule):
         ]
         # offered and not taken in the last clock (a valid that drops, as an agent's turn moving on, clears it)
         self.sync += offered.eq(kernel.s_valid & ~kernel.s_ready)
+
+
+class Passed(LiteXModule):
+    """A kernel that only passes values on (priv/wires_only.py, `wires`: each result's argument or number): wires, an element
+    there in the clock it comes."""
+    def __init__(self, k):
+        self.lane = W = k.get("lane", 32)
+        self.sink = stream.Endpoint([("data", W * k.get("in_words", 1))])
+        self.source = stream.Endpoint([("data", W * k.get("out_words", 1))])
+        results = []
+        for arg, *how in k["wires"]:
+            if arg is None:
+                results.append(Constant(how[0], W))
+            else:
+                bits, signed = how
+                value = self.sink.data[W * arg:W * arg + bits]
+                results.append(Cat(value, Replicate(value[bits - 1] if signed else 0, W - bits)))
+        self.comb += [self.sink.connect(self.source, omit={"data"}), self.source.data.eq(Cat(*results))]
 
 
 class Agent(LiteXModule):
@@ -264,7 +306,7 @@ class Agent(LiteXModule):
 
 
 def _fields(t):
-    """[(bits, signed)] of a defhls type ("u16", "s18"), one per value: a tuple (a list) has several."""
+    """[(bits, signed)] of a type ("u16", "s18"), one per value: a tuple (a list) has several."""
     if isinstance(t, list):
         return [f for e in t for f in _fields(e)]
     return [(int(t[1:]), t[0] == "s")]
@@ -300,6 +342,272 @@ class Zip(LiteXModule):
             self.sinks[0].ready.eq(both & self.source.ready),
             self.sinks[1].ready.eq(both & self.source.ready),
         ]
+
+
+class Turns(LiteXModule):
+    """Two streams of lists in turns (elixir-hls EHLS.FiniteList): a list of the first input, whole, then one of the second,
+    as elements {which, a, b, some, last}. An input's element is {x, some, last}, `last` ending its list, x of k0 and k1
+    values, `lane` bits each; the values of the input whose turn it is not are what stands there."""
+    def __init__(self, lane, k0, k1):
+        self.lane = L = lane
+        self.sinks = [stream.Endpoint([("data", L * (k + 2))]) for k in (k0, k1)]
+        self.sink = self.sinks[0]
+        self.source = stream.Endpoint([("data", L * (k0 + k1 + 3))])
+        a, b = self.sinks
+        which = Signal()
+        ends = Mux(which, b.data[L * k1:], a.data[L * k0:])        # some, last
+        self.comb += [
+            self.source.valid.eq(Mux(which, b.valid, a.valid)),
+            self.source.data.eq(Cat(which, Replicate(0, L - 1), a.data[:L * k0], b.data[:L * k1], ends)),
+            a.ready.eq(~which & self.source.ready),
+            b.ready.eq(which & self.source.ready),
+        ]
+        self.sync += If(self.source.valid & self.source.ready & self.source.data[L * (k0 + k1 + 2)], which.eq(~which))
+
+
+class Pairs(LiteXModule):
+    """Two streams of lists in step (elixir-hls EHLS.FiniteList): one element of each, together, as {a, b, some, last}, to the end
+    of the shorter list; what the other has beyond it is taken and dropped. An input's element is {x, some, last}."""
+    def __init__(self, lane, k0, k1):
+        self.lane = L = lane
+        self.sinks = [stream.Endpoint([("data", L * (k + 2))]) for k in (k0, k1)]
+        self.sink = self.sinks[0]
+        self.source = stream.Endpoint([("data", L * (k0 + k1 + 2))])
+        a, b = self.sinks
+        over = Signal(2)           # the input whose list goes on beyond the other's
+        some = a.data[L * k0] & b.data[L * k1]
+        ends = [a.data[L * (k0 + 1)], b.data[L * (k1 + 1)]]
+        both = a.valid & b.valid & (over == 0)
+        self.comb += [
+            self.source.valid.eq(both),
+            self.source.data.eq(Cat(a.data[:L * k0], b.data[:L * k1], some, Replicate(0, L - 1), ends[0] | ends[1])),
+            a.ready.eq(both & self.source.ready | over[0]),
+            b.ready.eq(both & self.source.ready | over[1]),
+        ]
+        self.sync += [
+            If(both & self.source.ready & (ends[0] | ends[1]), over.eq(Cat(~ends[0], ~ends[1]))),
+            If(over[0] & a.valid & ends[0], over[0].eq(0)),
+            If(over[1] & b.valid & ends[1], over[1].eq(0)),
+        ]
+
+
+class Again(LiteXModule):
+    """A list of up to n elements, and once more (elixir-hls EHLS.FiniteList): the elements {x, some, last} as they come, as
+    {0, x, some, last}, then all from the memory, as {1, x, some, last}, one a clock; the next list after it. `fields`: (bits, signed) of
+    x's values. (Of a longer list the second time has the first n.) `attributes(bits, depth)`: the Verilog attributes of a memory of that
+    size, {(name, value)}, from the device backend (its `list_memory`), or None."""
+    def __init__(self, fields, n, attributes=None):
+        L = self.lane = 64 if any(b > 32 for b, _ in fields) else 32
+        k = len(fields)
+        self.sink = stream.Endpoint([("data", L * (k + 2))])
+        self.source = stream.Endpoint([("data", L * (k + 3))])
+        bits = sum(b for b, _ in fields)
+        mem = Memory(bits, max(n, 2))
+        if attributes is not None:
+            mem.attr = set(attributes(mem.width, mem.depth))
+        wp = mem.get_port(write_capable=True)
+        rp = mem.get_port(has_re=True)
+        self.specials += mem, wp, rp
+
+        again = Signal()
+        count = Signal(max=n + 1)                        # the list's elements in the memory
+        ri = Signal(max=n + 1)
+        out_valid, out_last = Signal(), Signal()         # the word read is offered
+        fresh = Signal()                                 # the read port has it
+        held = Signal(bits)
+        some, last = self.sink.data[L * k], self.sink.data[L * (k + 1)]
+        took = self.sink.valid & self.sink.ready
+        issue = Signal()
+        self.comb += [
+            wp.adr.eq(count), wp.we.eq(took & some & (count < n)),
+            wp.dat_w.eq(Cat(*[self.sink.data[L * i:L * i + b] for i, (b, _) in enumerate(fields)])),
+            issue.eq(again & (ri < Mux(count == 0, 1, count)) & (~out_valid | self.source.ready)),
+            rp.adr.eq(ri), rp.re.eq(issue),
+        ]
+        word = Signal(bits)
+        self.comb += word.eq(Mux(fresh, rp.dat_r, held))
+        off, outs = 0, []
+        for b, sg in fields:
+            v = word[off:off + b]
+            off += b
+            outs.append(v if b >= L else Cat(v, Replicate(v[b - 1], L - b) if sg else Constant(0, L - b)))
+        self.comb += [
+            If(again,
+                self.source.valid.eq(out_valid),
+                self.source.data.eq(Cat(Constant(1, L), *outs, count != 0, Replicate(0, L - 1), out_last)),
+            ).Else(
+                self.source.valid.eq(self.sink.valid),
+                self.source.data.eq(Cat(Constant(0, L), self.sink.data)),
+                self.sink.ready.eq(self.source.ready),
+            ),
+        ]
+        self.sync += [
+            If(took, If(some & (count < n), count.eq(count + 1)), If(last, again.eq(1))),
+            fresh.eq(issue),
+            If(fresh, held.eq(rp.dat_r)),
+            If(issue, ri.eq(ri + 1), out_valid.eq(1), out_last.eq(ri + 1 >= count)).Elif(self.source.ready, out_valid.eq(0)),
+            If(again & out_valid & self.source.ready & out_last, again.eq(0), out_valid.eq(0), out_last.eq(0), ri.eq(0), count.eq(0)),
+        ]
+
+
+class Beside(LiteXModule):
+    """A value beside each element of its list (elixir-hls EHLS.FiniteList): {v, e}, v of kv values, e of ke, the last of them `last`. The
+    value goes with its list's last element; `which`: the value of e that says a list comes for the second time, or is the second of
+    two, and v is for both (None: there is one)."""
+    def __init__(self, lane, kv, ke, which=None):
+        self.lane = L = lane
+        self.sinks = [stream.Endpoint([("data", L * k)]) for k in (kv, ke)]
+        self.sink = self.sinks[0]
+        self.source = stream.Endpoint([("data", L * (kv + ke))])
+        v, e = self.sinks
+        both = v.valid & e.valid
+        self.comb += [
+            self.source.valid.eq(both),
+            self.source.data.eq(Cat(v.data, e.data)),
+            e.ready.eq(both & self.source.ready),
+            v.ready.eq(both & self.source.ready & e.data[L * (ke - 1)] & (1 if which is None else e.data[L * which])),
+        ]
+
+
+class Whole(LiteXModule):
+    """A stream of lists in parts of n, each without its last part where that is one element (elixir-hls EHLS.FiniteList): the element before it
+    is the last one then, and a list of one element is an empty one. {x, some, last}, x of k values. An element waits here for the next one of
+    its list, which says so; one a clock. n 0: without an end that is no element (`some` 0, after elements)."""
+    def __init__(self, lane, k, n):
+        self.lane = L = lane
+        self.sink = stream.Endpoint([("data", L * (k + 2))])
+        self.source = stream.Endpoint([("data", L * (k + 2))])
+        x, some, last = self.sink.data[:L * k], self.sink.data[L * k], self.sink.data[L * (k + 1)]
+        at = Signal(max=max(n, 2))                  # in the part
+        there, held, held_some, held_last = Signal(), Signal(L * k), Signal(), Signal()
+        alone, taken = Signal(), Signal()
+        self.comb += [
+            alone.eq(some & last & (at == 0) if n else ~some & last),
+            self.source.valid.eq(there & (held_last | self.sink.valid)),
+            self.source.data.eq(Cat(held, held_some, Replicate(0, L - 1), held_last | alone)),
+            self.sink.ready.eq(~there | self.source.ready),
+            taken.eq(self.sink.valid & self.sink.ready),
+        ]
+        self.sync += [
+            If(taken,
+                # (gone with the element before it)
+                there.eq(~(alone & there & ~held_last)),
+                held.eq(x), held_some.eq(some & ~alone), held_last.eq(last),
+                If(last | (at == n - 1), at.eq(0)).Else(at.eq(at + 1)),
+            ).Elif(self.source.ready & held_last, there.eq(0)),
+        ]
+
+
+class Times(LiteXModule):
+    """{v, n}, v of kv values, into {v, i, some, last} for i from 0 to n - 1 (33 bits, so lanes of 64), one a clock (elixir-hls EHLS.FiniteList); n 0: one element with `some` 0."""
+    def __init__(self, lane, kv):
+        self.lane = L = lane
+        self.sink = stream.Endpoint([("data", L * (kv + 1))])
+        self.source = stream.Endpoint([("data", L * (kv + 3))])
+        at, n, some, last = Signal(33), Signal(33), Signal(), Signal()
+        self.comb += [
+            n.eq(self.sink.data[L * kv:L * kv + 33]), some.eq(n != 0), last.eq(~some | (at + 1 == n)),
+            self.source.valid.eq(self.sink.valid), self.sink.ready.eq(self.source.ready & last),
+            self.source.data.eq(Cat(self.sink.data[:L * kv], *[Cat(x, Constant(0, L - len(x))) if len(x) < L else x for x in (at, some, last)])),
+        ]
+        self.sync += If(self.source.valid & self.source.ready, If(last, at.eq(0)).Else(at.eq(at + 1)))
+
+
+class Rows(LiteXModule):
+    """A list in parts of n elements, each part with one element of a second list, then the places of the list the parts go into (elixir-hls
+    EHLS.FiniteList): {which, n, x, p, some_x, some_p, row, place, first, last}. `which` 0: elements as they come, x and p there where some_x and
+    some_p say so (p with its part's first), both in a part where `row`; what one list has beyond the other too. `which` 1: a place each, as many as the
+    last part had elements, or n where there was no part (`first`: none before this one); the last is `last`. An input's element is {x, some, last},
+    ka and kb values. n: `size`, or a value for each two lists at a third input, of `bits` bits as a place, 1 at least (0 is taken as 1)."""
+    def __init__(self, lane, ka, kb, size, bits):
+        self.lane = L = lane
+        self.sinks = [stream.Endpoint([("data", L * (k + 2))]) for k in (ka, kb)]
+        if size is None:
+            self.sinks.append(stream.Endpoint([("data", L)]))
+        self.sink = self.sinks[0]
+        a, b = self.sinks[:2]
+        given = 1 if size is None else 0
+        self.source = stream.Endpoint([("data", L * (ka + kb + 8 + given))])
+        n = Signal(bits + 1)
+        # (0, which Elixir refuses, as 1: the lists end)
+        self.comb += n.eq(Mux(self.sinks[2].data[:bits] == 0, 1, self.sinks[2].data[:bits]) if given else size)
+        ended = [Signal(), Signal()]                # a's, b's list
+        at = Signal(bits)                           # in the part, or the place
+        first = Signal(reset=1)
+        length = Signal(bits + 1)                   # the last part's
+        some = [a.data[L * ka], b.data[L * kb]]
+        last = [a.data[L * (ka + 1)], b.data[L * (kb + 1)]]
+        out = Signal()                              # the places
+        both, row, ends, ended_all = Signal(), Signal(), Signal(), Signal()
+        go = Signal()
+        self.comb += [
+            out.eq(ended[0] & ended[1]),
+            both.eq(~ended[0] & ~ended[1]),
+            row.eq(both & some[0] & some[1]),
+            ends.eq(last[0] | (at + 1 == n)),
+            ended_all.eq(at + 1 == Mux(first, n, length)),
+            self.source.valid.eq((a.valid | ended[0]) & (b.valid | ended[1]) & (self.sinks[2].valid if given else 1)),
+            go.eq(self.source.valid & self.source.ready),
+            # in a part b's element stays for all of it; an empty list's goes alone
+            a.ready.eq(go & ~ended[0] & (row | ~some[0] | ended[1])),
+            b.ready.eq(go & ~ended[1] & (row & ends | ~row & (~some[1] | ended[0]))),
+        ]
+        if given:
+            self.comb += self.sinks[2].ready.eq(go & out & ended_all)
+        flag = lambda s: Cat(s, Replicate(0, L - 1))
+        self.comb += self.source.data.eq(Cat(
+            flag(out), *([self.sinks[2].data] if given else []), a.data[:L * ka], b.data[:L * kb],
+            flag(~ended[0] & some[0] & (row | ended[1])), flag(~ended[1] & some[1] & (row & (at == 0) | ended[0])),
+            flag(row), at, Replicate(0, L - bits), flag(first), flag(out & ended_all)))
+        self.sync += If(go,
+            If(out,
+                at.eq(at + 1),
+                If(ended_all, at.eq(0), first.eq(1), ended[0].eq(0), ended[1].eq(0)),
+            ).Else(
+                If(a.ready & last[0], ended[0].eq(1)),
+                If(b.ready & last[1], ended[1].eq(1)),
+                If(row, at.eq(at + 1), If(ends, at.eq(0), first.eq(0), length.eq(at + 1))),
+            ),
+        )
+
+
+class ListsIn(LiteXModule):
+    """The lists of a CPU end (EHLS.__packed_lists__): each its length, a u32 in as many whole elements as it takes, then its
+    elements, n bytes each. Out: an element with some and last, a byte each, an empty list one with some 0. One clock for each
+    element of a length. `cancelled`: the rest of a list does not come: it ends there, and a new length comes next."""
+    def __init__(self, n):
+        self.sink = stream.Endpoint([("data", 8 * n)])
+        self.source = stream.Endpoint([("data", 8 * (n + 2))])
+        words = (n + 3) // n                       # elements a length takes
+        left = Signal(32)
+        within = Signal()                          # a list's elements come
+        self.cancelled = Signal()
+        ends = Signal()                            # one broken off is to end
+        length = Signal(8 * n * words)
+        taken = self.sink.valid & self.sink.ready
+        if words > 1:
+            had = Signal(8 * n * (words - 1))
+            at = Signal(max=words)
+            self.comb += length.eq(Cat(had, self.sink.data))
+            self.sync += If(taken & ~within, had.eq(Cat(had, self.sink.data)[8 * n:]), at.eq(Mux(at == words - 1, 0, at + 1)))
+            whole = at == words - 1
+        else:
+            self.comb += length.eq(self.sink.data)
+            whole = 1
+        empty = ~within & whole & (length[:32] == 0)
+        self.comb += [
+            self.source.valid.eq(ends | self.sink.valid & (within | empty)),
+            self.source.data.eq(Cat(self.sink.data, within & ~ends, Constant(0, 7), ends | empty | (left == 1), Constant(0, 7))),
+            self.sink.ready.eq(~ends & Mux(within | empty, self.source.ready, 1)),
+        ]
+        self.sync += [
+            If(taken & ~within & whole & (length[:32] != 0), within.eq(1), left.eq(length[:32])),
+            If(taken & within, left.eq(left - 1), If(left == 1, within.eq(0))),
+            If(ends & self.source.ready, ends.eq(0)),
+            If(self.cancelled, within.eq(0), ends.eq(ends & ~self.source.ready | within & ~(taken & (left == 1)))),
+        ]
+        if words > 1:
+            self.sync += If(self.cancelled, at.eq(0))
 
 
 class Fork(LiteXModule):
@@ -546,6 +854,48 @@ class _CallStage:
             self.source, self.out_lane = out_of.source, out_of.lane
 
 
+class Choose(LiteXModule):
+    """Instances chosen by a step's value (elixir-hls EHLS.Calls): a step is {which, values}, `lane` bits each; the instance `which` of
+    `calls` is offered its arguments, each once, the values at `places` of the step, and what it gives goes on, `out_lane` bits a value. The
+    next step is taken once `gives` elements have come. `which` past the instances: none is called; the one after that, no clause
+    took the step: it stays. `wires`: of each call its inputs' _Wire and its output's."""
+    def __init__(self, lane, out_lane, calls, wires, k_in, k_out):
+        self.lane, self.out_lane = lane, out_lane
+        self.sink = stream.Endpoint([("data", lane * k_in)])
+        self.source = stream.Endpoint([("data", out_lane * k_out)])
+        value = [self.sink.data[lane * i:lane * (i + 1)] for i in range(k_in)]
+        sent = Signal(max(len(ins) for ins, _ in wires))              # the arguments it has
+        got = Signal(max=max(c["gives"] for c in calls) + 2)          # the elements it gave
+        done = Signal()
+        self.comb += self.sink.ready.eq(self.sink.valid & done)
+        cases, takes = {}, []
+
+        def widen(x, bits, signed, to):
+            return x[:to] if len(x) >= to else Cat(x, Replicate(x[bits - 1] if signed else 0, to - len(x)))
+
+        for i, (c, (ins, out)) in enumerate(zip(calls, wires)):
+            mine, places = Signal(), iter(c["places"])
+            self.comb += mine.eq(self.sink.valid & (value[0] == i))
+            taken = []
+            for p, w in enumerate(ins):
+                self.comb += [w.sink.valid.eq(mine & ~sent[p]),
+                              w.sink.data.eq(Cat(*[widen(value[1 + next(places)], bits, signed, w.lane) for bits, signed in w.fields]))]
+                taken.append(w.sink.valid & w.sink.ready)
+            more = Signal()                                            # it has not given all
+            self.comb += [more.eq(got != c["gives"]), out.source.ready.eq(mine & more & self.source.ready)]
+            cases[i] = [
+                self.source.valid.eq(self.sink.valid & more & out.source.valid),
+                self.source.data.eq(Cat(*[widen(out.source.data[out.lane * j:out.lane * (j + 1)], bits, signed, out_lane) for j, (bits, signed) in enumerate(out.fields)])),
+                done.eq((sent[:len(ins)] == 2**len(ins) - 1) & ~more),
+            ]
+            takes.append(Cat(*taken))
+        cases[len(calls)] = [done.eq(1)]
+        self.comb += Case(value[0], cases)
+        self.sync += If(self.sink.valid & self.sink.ready, sent.eq(0), got.eq(0)).Else(
+            sent.eq(sent | reduce(or_, takes)),
+            If(self.source.valid & self.source.ready, got.eq(got + 1)))
+
+
 class _Push(LiteXModule):
     """One element given by the CPU without DMA (f(:send, :x, value)): its packed words written (wr, index,
     data), then a push puts them into a small FIFO as one element; `room` is how many more fit."""
@@ -568,8 +918,9 @@ class _Push(LiteXModule):
 
 class _FromCPU(LiteXModule):
     """Packed elements from an input to `lane` bits per value; `_link` extends them. With `push`, the elements the
-    CPU gives one by one (_Push) too, taken in turn with the DMA's, a whole element each."""
-    def __init__(self, end, sizes, push=None):
+    CPU gives one by one (_Push) too, taken in turn with the DMA's, a whole element each. `lists`: lists come, each
+    with its length (ListsIn), some and last the last two of `sizes`."""
+    def __init__(self, end, sizes, push=None, lists=False):
         self.lane = L = _lane(sizes)
         self.source = stream.Endpoint([("data", L * len(sizes))])
         src = end.source
@@ -584,6 +935,11 @@ class _FromCPU(LiteXModule):
             pick = _round_robin(self, srcs, merged.ready)
             self.comb += [merged.valid.eq(pick(s.valid for s in srcs)), merged.data.eq(pick(s.data for s in srcs))]
             src = merged
+        if lists:
+            # a new list when the instance stops, as the DMA's side
+            self.lists = ls = ResetInserter()(ListsIn(sum(sizes) - 2))
+            self.comb += [ls.reset.eq(end.reset), ls.cancelled.eq(end.cancelled), src.connect(ls.sink)]
+            src = ls.source
         self.comb += src.connect(self.source, omit={"data"})
         at = 0
         for i, size in enumerate(sizes):
@@ -602,42 +958,128 @@ class _ToCPU(LiteXModule):
         ]
 
 
-def _ready_links(p):
-    """{(from, from_port, to, port): bool} for the links between an instance's stages: whether the link
-    registers ready backward. On at least every other link along every path: a stage at an even depth
+JOINS = ("hw__zip", "hw__pairs", "hw__beside", "hw__rows")
+THROUGH = ("hw__zip", "hw__pairs", "hw__beside")       # an element out in the clock it comes in
+
+
+def _passed(st, kernels):
+    """Whether a stage is a kernel of wires only (Passed): not one whose state is asked for or shared."""
+    return "kernel" in st and bool(kernels.get(st["kernel"], {}).get("wires")) and not st.get("agent") and "peek" not in st
+
+
+def _straight_forks(p, kernels):
+    """{fork: join} where both of a fork's outputs go through kernels of wires only to one zip or pairs: the two come together in the
+    clock the element comes, so all of it is as one stage. (Two lists: each kernel passes on where the list ends.)"""
+    stages, links = p["stages"], p["links"]
+    kinds = [st.get("block") for st in stages]
+
+    def end(at):
+        """The join an output of the fork comes to, and whether each kernel before it passes on `some` and `last`."""
+        ends = True
+        while _passed(stages[at], kernels):
+            after = [link["to"] for link in links if link["from"] == at]
+            if len(after) != 1:
+                break
+            k = kernels[stages[at]["kernel"]]
+            n = k.get("in_words", 1)
+            ends = ends and [w[:2] for w in k["wires"][-2:]] == [[n - 2, 1], [n - 1, 1]]
+            at = after[0]
+        return at, ends
+
+    out = {}
+    for f, kind in enumerate(kinds):
+        to = [end(link["to"]) for link in links if link["from"] == f] if kind == "hw__fork" else []
+        if len(to) == 2 and to[0][0] == to[1][0]:
+            join = to[0][0]
+            if kinds[join] == "hw__zip" or kinds[join] == "hw__pairs" and to[0][1] and to[1][1]:
+                out[f] = join
+    return out
+
+
+def _ready_links(p, kernels={}):
+    """{(from, from_port, to, port): bool or None} for the links between an instance's stages: None, wires
+    without a register, or whether the link registers ready backward. Wires where an element goes from a read
+    or a stage it goes straight through (THROUGH, Passed) to one it goes straight through: such stages in a
+    row are one, a register after it, in all that follows. Ready on at least every other link along every path: a stage at an even depth
     (longest path from the start) registers it on its outputs, one at an odd depth on its inputs, so a
-    link without (odd -> even) never meets another at a stage. Kept on the links between a fork and a
-    join (a branch holds two elements, not one, as the other one's latency needs; also on a trunk
-    between two such, for simplicity), in an instance called from another, and next to an agent's
+    link without (odd -> even) never meets another at a stage. A register of both kinds on the links between a
+    fork and a join (a branch holds two elements, not one, as the other one's latency needs; also on a trunk
+    between two such, for simplicity; not where both branches are wires, _straight_forks; not after a read, whose FIFO holds what comes), in an instance called in such a branch of another (gen_manifest.py "branch"), and next to an agent's
     functions (one waits for its turn while the other holds it)."""
     n, links = len(p["stages"]), p["links"]
-    depth = [0] * n
-    for _ in range(n):
-        for link in links:
-            depth[link["to"]] = max(depth[link["to"]], depth[link["from"]] + 1)
 
-    def reach(start, forward):
+    def reach(start, forward, end=()):
         seen, todo = set(start), list(start)
         while todo:
             m = todo.pop()
             for link in links:
                 a, b = (link["from"], link["to"]) if forward else (link["to"], link["from"])
-                if a == m and b not in seen:
+                if a == m and b not in seen and b not in end:
                     seen.add(b)
                     todo.append(b)
         return seen
 
     kinds = [st.get("block") for st in p["stages"]]
-    after_fork = reach([i for i, k in enumerate(kinds) if k == "hw__fork"], True)
-    before_join = reach([i for i, k in enumerate(kinds) if k == "hw__zip"], False)
+    straight = _straight_forks(p, kernels)
+    after_fork = reach([i for i, k in enumerate(kinds) if k == "hw__fork" and i not in straight], True, [i for i, k in enumerate(kinds) if k == "hw__read"])
+    before_join = reach([i for i, k in enumerate(kinds) if k in JOINS and i not in straight.values()], False)
     agent_stages = {i for i, st in enumerate(p["stages"]) if st.get("agent")}
-    called = bool(p.get("wired"))
-    out = {}
-    for link in links:
+    branch = bool(p.get("wired", {}).get("branch"))
+    through = [k in THROUGH or i in straight or _passed(st, kernels) for i, (k, st) in enumerate(zip(kinds, p["stages"]))]
+
+    def kept(link):
         i, to = link["from"], link["to"]
-        keep = called or (i in after_fork and to in before_join) or i in agent_stages or to in agent_stages
-        out[(i, link.get("from_port", 0), to, link.get("port", 0))] = depth[i] % 2 == 0 or depth[to] % 2 == 1 or keep
+        return branch or (i in after_fork and to in before_join) or i in agent_stages or to in agent_stages
+
+    wires = [through[link["to"]] and (through[link["from"]] or kinds[link["from"]] == "hw__read") and not kept(link) for link in links]
+    # (stages joined by wires have the same depth, and all of them the register's behind the last)
+    depth, before = [0] * n, None
+    while depth != before:
+        before = list(depth)
+        for link, wire in zip(links, wires):
+            i, to = link["from"], link["to"]
+            depth[to] = max(depth[to], depth[i] + (0 if wire else 1))
+            if wire:
+                depth[i] = max(depth[i], depth[to])
+    out = {}
+    for link, wire in zip(links, wires):
+        i, to = link["from"], link["to"]
+        out[(i, link.get("from_port", 0), to, link.get("port", 0))] = None if wire else depth[i] % 2 == 0 or depth[to] % 2 == 1 or kept(link)
     return out
+
+
+def called_by_steps(pipelines, enables):
+    """The instances a step's value chooses (EHLS.Calls) run while the one that calls them does: stopped in the middle of a step, what
+    they were to give would be taken for the next one's. From each instance's own enable, the one it has; and for each those it calls."""
+    at = {f"{p['module']}.{p['name']}": i for i, p in enumerate(pipelines)}
+    calls = [[at[c["call"]] for st in p["stages"] for c in st.get("calls", [])] for p in pipelines]
+    by = {j: i for i, js in enumerate(calls) for j in js}
+
+    def enable(i):
+        return enables[i] & enable(by[i]) if i in by else enables[i]
+
+    def below(i):
+        return [i] + [k for j in calls[i] for k in below(j)]
+
+    return [enable(i) for i in range(len(pipelines))], [below(i) for i in range(len(pipelines))]
+
+
+def add_storage(to, pipelines, pipes, end):
+    """The engines of what reads or writes data by its name, as `to`'s storage<i>: the instances a step's value chooses are at work one at a
+    time and share theirs, any other has its own. `end(mode, k)`: the port of the k-th engine an instance reads (writes) by."""
+    at = {f"{p['module']}.{p['name']}": i for i, p in enumerate(pipelines)}
+    users = [[at[c["call"]] for c in st["calls"]] for p in pipelines for st in p["stages"] if st.get("calls")]
+    users += [[i] for i in range(len(pipelines)) if not any(i in u for u in users)]
+    for u in users:
+        its = [(pipes[i].reads, pipes[i].writes) for i in u if isinstance(pipes[i], Pipeline) and pipes[i].reads + pipes[i].writes]
+        if its:
+            setattr(to, f"storage{u[0]}", StorageGroup(its, lambda mode, k: end("storage" if mode == "read" else "storage write", k)))
+
+
+class _Wires(LiteXModule):
+    """A link without a register."""
+    def __init__(self, bits):
+        self.sink = self.source = stream.Endpoint([("data", bits)])
 
 
 class Pipeline(LiteXModule):
@@ -649,10 +1091,11 @@ class Pipeline(LiteXModule):
     value in 1, 2 or 4 bytes, a tuple left to right."""
     FIFO_DEPTH = 4
 
-    def __init__(self, soc, p, kernels, enable, port, wires=None, events=None, pushes=None):
+    def __init__(self, soc, p, kernels, enable, port, wires=None, events=None, pushes=None, storage=None):
         wires = wires or {}
         self.rooms = []            # (end, room) of the inputs' FIFOs of elements given one by one
         self.ends = []
+        self.reads, self.writes = [], []       # its ReadLists and WriteLists, for the HWStream's engines
         self.level_inputs = []     # (signal, instance of values) the HWStream wires
         self._kernels = kernels
         self._reset = Signal()     # what the links and the buffer hold dropped
@@ -661,7 +1104,7 @@ class Pipeline(LiteXModule):
         widths = []
         for i, st in enumerate(p["stages"]):
             if "call" in st:
-                stage = _CallStage(wires.get((st["call"], "in")), wires.get((st["call"], "out")))
+                stage = _CallStage(next((w for k, w in wires.items() if k[:2] == (st["call"], "in")), None), wires.get((st["call"], "out")))
             elif "block" in st and st.get("gateware") in _PACKAGES and st["block"] in _PACKAGES[st["gateware"]].BLOCKS:
                 # a source or a sink of a package written in elixir-hls, whatever its name (before the built-ins
                 # named alike)
@@ -686,6 +1129,45 @@ class Pipeline(LiteXModule):
                 self.level_inputs.append((stage.level, st["from"]))
             elif st.get("block") == "hw__zip":
                 stage = Zip(*st["args"])
+            elif st.get("block") == "hw__turns":
+                # the first input's turn again when the instance stops, as the links' contents
+                stage = ResetInserter()(Turns(*st["args"]))
+                self.comb += stage.reset.eq(self._reset)
+            elif st.get("block") == "hw__pairs":
+                stage = ResetInserter()(Pairs(*st["args"]))
+                self.comb += stage.reset.eq(self._reset)
+            elif st.get("block") == "hw__whole":
+                stage = ResetInserter()(Whole(*st["args"]))
+                self.comb += stage.reset.eq(self._reset)
+            elif st.get("block") == "hw__again":
+                stage = ResetInserter()(Again([tuple(f) for f in st["fields"][1:-2]], *st["args"], attributes=getattr(soc, "ehls_list_memory", None)))
+                self.comb += stage.reset.eq(self._reset)
+            elif st.get("block") == "hw__choose":
+                # the step under way is dropped when the instance stops, as the links' contents
+                stage = ResetInserter()(Choose(*st["args"], st["calls"],
+                                               [([wires[(c["call"], "in", i["name"])] for i in c["inputs"]], wires[(c["call"], "out")]) for c in st["calls"]],
+                                               1 + max(max(c["places"]) for c in st["calls"]) + 1, len(st["fields"])))
+                self.comb += stage.reset.eq(self._reset)
+            elif st.get("block") == "hw__beside":
+                stage = Beside(*st["args"])
+            elif st.get("block") == "hw__rows":
+                stage = ResetInserter()(Rows(*st["args"]))
+                self.comb += stage.reset.eq(self._reset)
+            elif st.get("block") == "hw__times":
+                stage = ResetInserter()(Times(*st["args"]))
+                self.comb += stage.reset.eq(self._reset)
+            elif st.get("block") == "hw__read":
+                # its reads by an engine (StorageGroup, HWStream's); stopped, what is on its way comes first (engaged below)
+                sizes = [_packed(bits) for bits, _ in st["fields"][:-2]]
+                stage = storage(ReadLists, st["reader"], sizes, _lane(sizes))
+                self.comb += stage.stop.eq(~enable)
+                self.reads.append(stage)
+            elif st.get("block") == "hw__write":
+                # its writes likewise; what is asked for when the instance stops still goes to the memory
+                sizes = [_packed(bits) for bits, _ in st["element"]]
+                stage = storage(WriteLists, st["reader"], sizes, _lane(sizes), **({"several": True} if st.get("several") else {}))
+                self.comb += stage.stop.eq(~enable)
+                self.writes.append(stage)
             elif st.get("block") == "latest":
                 # the frames dropped when the instance stops, as the links' contents
                 stage = ResetInserter()(Latest([tuple(f) for f in st.get("fields", [[32, False]])], *st["args"]))
@@ -705,7 +1187,7 @@ class Pipeline(LiteXModule):
                     if st["agent"] not in agents:
                         agents[st["agent"]] = Agent(k.get("lane", 32), len(k["state"]), init)
                     agent = agents[st["agent"]]
-                stage = KernelStage(soc.platform, {**k, "init": init}, enable, agent)
+                stage = Passed(k) if _passed(st, kernels) else KernelStage(soc.platform, {**k, "init": init}, enable, agent)
             if not isinstance(stage, _CallStage):
                 setattr(self, f"stage{i}", stage)
             stages.append(stage)
@@ -726,8 +1208,9 @@ class Pipeline(LiteXModule):
             setattr(self, f"agent_{name}", a)
         # stopped, once no kernel still needs the word before it (and a source crossing clocks is drained: EventStream)
         engaged = [st.busy for st in stages if isinstance(st, (KernelStage, EventStream)) and hasattr(st, "busy")]
+        engaged += [s.engaged for s in self.reads + self.writes]
         self.sync += self._reset.eq(~enable & ~reduce(or_, engaged, 0))
-        ready = _ready_links(p)
+        ready = _ready_links(p, kernels)
         for link in p["links"]:
             i = link["from"]
             fp, to, tp = link.get("from_port", 0), link["to"], link.get("port", 0)
@@ -737,9 +1220,9 @@ class Pipeline(LiteXModule):
         # this instance called in another: its input / output wired there instead of a DMA engine
         wired = p.get("wired", {})
         me = f"{p['module']}.{p['name']}" if wired else None
-        if "in" in wired:
-            inp, w = inputs[wired["in"]], wires[(me, "in")]
-            self._link("link_wired_in", w, stages[inp["to"]], p["stages"][inp["to"]], w.fields, inp.get("port", 0))
+        for n in wired.get("in", []):
+            inp, w = inputs[n], wires[(me, "in", n)]
+            self._link("link_wired_in" + (f"_{n}" if len(wired["in"]) > 1 else ""), w, stages[inp["to"]], p["stages"][inp["to"]], w.fields, inp.get("port", 0))
         if wired.get("out"):
             last = p.get("output_from", len(stages) - 1)
             self._link("link_wired_out", stages[last], wires[(me, "out")], {}, widths[last], 0, p.get("output_port") or 0)
@@ -749,13 +1232,14 @@ class Pipeline(LiteXModule):
                 inp = inputs[e["name"]]
                 fields = _end_fields(inp["type"])
                 sizes = [_packed(bits) for bits, _ in fields]
-                end = CPUIn(port("read"), n=sum(sizes))
+                lists = inp.get("lists", False)      # their elements without some and last: ListsIn makes them
+                end = CPUIn(port("read"), n=sum(sizes) - (2 if lists else 0))
                 self.comb += end.reset.eq(self._reset)
                 push = None
-                if pushes is not None:
+                if pushes is not None and not lists:
                     wr, index, data, strobe, sel = pushes
                     push = (wr & (sel == e["index"]), index, data, strobe & (sel == e["index"]))
-                from_cpu = _FromCPU(end, sizes, push)
+                from_cpu = _FromCPU(end, sizes, push, lists)
                 if push is not None:
                     self.rooms.append((e["index"], from_cpu.room))
                 setattr(self, f"from_cpu_{e['name']}", from_cpu)
@@ -782,17 +1266,21 @@ class Pipeline(LiteXModule):
             # what arrives during one computation; the sources upstream buffer the rest
             # (16 deep cost ~2500 flip-flops for the FM radio's five, for nothing).
             buf = stream.SyncFIFO([("data", w)], self.FIFO_DEPTH, buffered=True)
+        elif ready is None:
+            buf = _Wires(w)
         else:
             # valid / data registered forward on every link; ready registered backward (a second copy of
             # the data) where `ready` (every other link between stages, Pipeline; always at the CPU ends
             # and the wires to a calling instance): ready runs through at most two stages in a clock
             buf = stream.Buffer([("data", w)], pipe_valid=True, pipe_ready=ready)
-        buf = ResetInserter()(buf)
-        self.comb += buf.reset.eq(self._reset)
+        if ready is not None:
+            buf = ResetInserter()(buf)
+            self.comb += buf.reset.eq(self._reset)
         setattr(self, name, buf)
         # from `lane` bits per value at a (blocks: 32) to `lane` bits per value at b
         la = getattr(a, "out_lane", getattr(a, "lane", 32))
-        lb = getattr(b, "in_lane", getattr(b, "lane", 32))
+        # (where the inputs differ in it, an in_lanes entry each)
+        lb = b.in_lanes[port] if hasattr(b, "in_lanes") else getattr(b, "in_lane", getattr(b, "lane", 32))
         source = a.sources[from_port] if from_port else a.source      # which output of a (a fork's)
         packed, wide, at = [], [], 0
         for i, (bits, signed) in enumerate(fields):
@@ -823,7 +1311,9 @@ class LevelInstance(LiteXModule):
         self.issued, self.done, self.result = Signal(32), Signal(32), Signal(W * ny)
         enable_d = Signal()
         self.sync += enable_d.eq(enable)
-        self.comb += kernel.restart.eq(enable & ~enable_d)
+        # (not a pipeline: it would drop the element in it, whose result the adapter waits for; it has no state to reset)
+        if k.get("schedule") != "pipelined":
+            self.comb += kernel.restart.eq(enable & ~enable_d)
         self.specials += Instance("hls_level_adapter", p_W=W, p_NI=ni, p_NY=ny, p_INIT=Constant(init, W * ny),
             i_clk=ClockSignal(), i_rst=ResetSignal(), i_enable=enable,
             i_wr=wr, i_wr_index=wr_index, i_wr_data=wr_data, i_start=start,
@@ -846,14 +1336,39 @@ class HWStream(LiteXModule):
                                           "empty (an instance of levels: stopped).")
         by_name = {k["kernel"]: k for k in kernels}
         # the DMA engines of the CPU ends: one crossbar port to read and one to write, shared
-        shared, wanted = {}, {"read": [], "write": []}
+        shared, wanted = {}, {"read": [], "write": [], "storage": [], "storage write": []}
+        # and what reads or writes data by its name (StorageGroup) those of the SoC's own for that, `sdram.storage`, as wide as it is
+        # there; without one, the CPU ends'. Of a list of them the lists an instance reads take turns, the k-th on port k modulo how many: so two
+        # read side by side come at once. All is written by the first
+        storages = getattr(getattr(soc, "sdram", None), "storage", None) or []
+        storages = storages if isinstance(storages, (list, tuple)) else [storages]
 
-        def port(mode):
+        def port(mode, k=0):
+            way, n = "write" if mode in ("write", "storage write") else "read", 0
+            if not storages:
+                mode = way
+            elif mode == "storage" and k % len(storages):
+                n = k % len(storages)
+                mode = f"storage {n}"
+            wanted.setdefault(mode, [])
             if mode not in shared:
-                shared[mode] = soc.sdram.crossbar.get_port(mode=mode, data_width=32)
-            p = LiteDRAMNativePort(mode, shared[mode].address_width, 32)
-            wanted[mode].append(p)
-            return p
+                shared[mode] = (storages[n].get_port(mode=way) if mode.startswith("storage") else
+                                soc.sdram.crossbar.get_port(mode=mode, data_width=32))
+            return mode, shared[mode]
+
+        def end(mode, k=0):
+            mode, its = port(mode, k)
+            wanted[mode].append(end_port(its))
+            return wanted[mode][-1]
+
+        # the names: a CSR prefix read<i> each, by their numbers (gen_manifest.py)
+        names = {}
+
+        def lists(kind, n, sizes, lane, **options):
+            _, its = port("storage" if kind is ReadLists else "storage write")
+            if n not in names:
+                names[n] = StorageName(StorageName.page_bits(its))
+            return kind(names[n], sizes, lane, its.data_width // 8, **options)
 
         # the instances of levels (EHLS.Level): the CPU selects one (level_sel), writes the words of its
         # arguments (level_word_sel, then level_word), then level_start, which takes them all at once and
@@ -892,20 +1407,22 @@ class HWStream(LiteXModule):
         wires = {}
         for p in pipelines:
             me, wired = f"{p['module']}.{p['name']}", p.get("wired", {})
-            if "in" in wired:
-                wires[(me, "in")] = _Wire(next(i["type"] for i in p["inputs"] if i["name"] == wired["in"]))
+            for n in wired.get("in", []):
+                wires[(me, "in", n)] = _Wire(next(i["type"] for i in p["inputs"] if i["name"] == n))
             if wired.get("out"):
                 wires[(me, "out")] = _Wire(p.get("output_type"))
+        pipe_enables, pipe_calls = called_by_steps(pipelines, [self.pipe_enable.storage[i] for i in range(len(pipelines))])
         for i, p in enumerate(pipelines):
             if "level" in p:
                 n = p["level"]["index"]
                 setattr(self, f"pipe{i}", LevelInstance(platform, p, by_name[p["stages"][0]["kernel"]],
                         self.pipe_enable.storage[i], lwr & (lsel == n), lws, lwd, lstart & (lsel == n)))
             else:
-                setattr(self, f"pipe{i}", Pipeline(soc, p, by_name, self.pipe_enable.storage[i], port, wires, events, pushes))
+                setattr(self, f"pipe{i}", Pipeline(soc, p, by_name, pipe_enables[i], end, wires, events, pushes, lists))
         if pipelines:
-            self.comb += self.pipe_stopped.status.eq(Cat(*[getattr(getattr(self, f"pipe{i}"), "_reset", ~self.pipe_enable.storage[i])
-                                                           for i in range(len(pipelines))]))
+            self.comb += self.pipe_stopped.status.eq(Cat(*[
+                reduce(and_, [getattr(getattr(self, f"pipe{j}"), "_reset", ~self.pipe_enable.storage[j]) for j in pipe_calls[i]])
+                for i in range(len(pipelines))]))
         if pushes is not None:
             rooms = dict(r for i in range(len(pipelines)) for r in getattr(getattr(self, f"pipe{i}"), "rooms", []))
             # no room at an end that is no input of an instance of streams, also past the last end
@@ -914,9 +1431,12 @@ class HWStream(LiteXModule):
         if levels:
             issued = Array(getattr(self, f"pipe{i}").issued for i, p in enumerate(pipelines) if "level" in p)
             self.sync += self.level_issued.status.eq(issued[self.level_sel.storage])
+        add_storage(self, pipelines, [getattr(self, f"pipe{i}") for i in range(len(pipelines))], end)
+        for n in sorted(names):
+            setattr(self, f"read{n}", names[n])
         for mode, ports in wanted.items():
             if ports:
-                setattr(self, f"dma_{mode}", SharedPort(shared[mode], ports))
+                setattr(self, f"dma_{mode.replace(' ', '_')}", SharedPort(shared[mode], ports))
         # the CPU ends: a CSR prefix end<i> each, an event when each finishes
         ends = sorted(e for i in range(len(pipelines)) for e in getattr(self, f"pipe{i}").ends)
         if events:
@@ -998,37 +1518,21 @@ class HWStream(LiteXModule):
                 for k, (s, w, st) in enumerate(states)}
             self.sync += Case(stage, {**words, "default": self.peek_value.status.eq(0)})
 
-        # a named state's memories (EHLS.TupleState): a word read by its address in the stage's memory space,
-        # the stage chosen by peek_stage; mem_done 1 once the word is in mem_data
-        mems = [(st["peek"], getattr(self, f"pipe{i}").stages[j].kernel)
-                for i, p in enumerate(pipelines) if "level" not in p
-                for j, st in enumerate(p["stages"]) if "peek" in st and "kernel" in st]
-        mems = [(pk, k) for pk, k in mems if hasattr(k, "mem_addr")]
-        if mems:
-            self.mem_addr = CSRStorage(16, description="Write: read the word at this address of the chosen stage's memory space.")
-            self.mem_data = CSRStatus(32, description="The word read.")
-            self.mem_done = CSRStatus(1, description="1 once mem_data holds the word.")
-            sel = Signal(8)
-            self.comb += sel.eq(self.peek_stage.storage)
-            self.comb += [self.mem_data.status.eq(0), self.mem_done.status.eq(0)]
-            for pk, k in mems:
-                self.comb += [k.mem_addr.eq(self.mem_addr.storage), k.mem_req.eq(self.mem_addr.re & (sel == pk)),
-                              If(sel == pk, self.mem_data.status.eq(k.mem_q), self.mem_done.status.eq(k.mem_done))]
-
         platform.add_source(os.path.join(VERILOG_DIR, "hls_stream_adapter.v"))
         platform.add_source(os.path.join(VERILOG_DIR, "hls_state_adapter.v"))
         platform.add_source(os.path.join(VERILOG_DIR, "hls_level_adapter.v"))
-        platform.toolchain.options["verilog_std"] = "sysv2017"
 
 
 def add_hls(soc, hw_dir, package_dirs=(), pin_pull=None, device=None):
     """Adds the circuits of hw_dir (an application's build/hw) to soc as soc.hwstream, with
     the blocks and peripherals of the block packages in package_dirs (their roots). device: the
     device backend (e.g. gowin_litex): its pin_pull (the pin constraints for a pull) and
-    pad_constraints (a package's pads: drive, the bank's VCCIO, the differential termination);
+    pad_constraints (a package's pads: drive, the bank's VCCIO, the differential termination), and, if it has one, its
+    list_memory(bits, depth) (the attributes, {(name, value)}, of the memory of a list that is read twice: which of the device's kinds);
     pin_pull: the former alone (when no device is given)."""
     soc.ehls_pin_pull = pin_pull if pin_pull is not None else getattr(device, "pin_pull", None)
     soc.ehls_pad_constraints = getattr(device, "pad_constraints", None)
+    soc.ehls_list_memory = getattr(device, "list_memory", None)
     for pkg in package_dirs:
         sys.path.insert(0, os.path.join(os.path.abspath(pkg), "gateware"))
     load = lambda name: json.load(open(os.path.join(hw_dir, name)))

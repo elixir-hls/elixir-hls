@@ -1,12 +1,9 @@
 # That HLS is correct is shown here, with no board and no application.
 name: CI
 
+# Started by hand only: the checks run on the developer's computer, test/check.sh, before a merge.
 on:
-  pull_request:
-    branches: [main]
-  # a pull request's cache serves only itself: the CIRCT tools are cached from main
-  push:
-    branches: [main]
+  workflow_dispatch:
 
 env:
   ELIXIR_VERSION: "1.19"
@@ -22,7 +19,7 @@ jobs:
         with:
           elixir-version: ${{ env.ELIXIR_VERSION }}
           otp-version: ${{ env.OTP_VERSION }}
-      - run: mix test
+      - run: test/check.sh test atomvm
 
   # every kernel in simulation against its Elixir function
   circt:
@@ -55,7 +52,7 @@ jobs:
           mkdir -p "$CIRCT_BIN"
           curl -fsSL "https://github.com/llvm/circt/releases/download/firtool-$CIRCT_VERSION/circt-full-static-linux-x64.tar.gz" |
             tar -xz -C "$CIRCT_BIN" --strip-components=2 --wildcards '*/bin/hlstool' '*/bin/mlir-opt' '*/bin/circt-opt' '*/bin/firtool'
-      - run: EHLS_TEST_CIRCT=1 mix test --only circt
+      - run: test/check.sh circt
 
   # the circuits around the kernels, in Migen
   sim:
@@ -69,18 +66,4 @@ jobs:
           cache-dependency-path: test/requirements.txt
       - run: sudo apt-get update && sudo apt-get install -y iverilog
       - run: pip install -r test/requirements.txt
-      - run: python3 test/sim_cpu_ends.py
-      - run: python3 test/sim_zip.py
-      - run: python3 test/sim_latest.py
-      - run: python3 test/sim_events.py
-      - run: python3 test/sim_ehls_gpio.py
-      - run: python3 test/sim_links.py
-      - run: python3 test/sim_level_wiring.py
-      - run: python3 test/sim_clocked_startup.py
-      - run: python3 test/sim_comb_transform.py
-      - run: python3 test/sim_clock_domains.py
-      - run: python3 test/sim_cdc_ratios.py
-      - run: python3 test/sim_cdc_related.py
-      - run: python3 test/sim_rom_convert.py
-      - run: python3 test/sim_register_merge.py
-      - run: python3 test/sim_package_memory_mode.py
+      - run: test/check.sh sim

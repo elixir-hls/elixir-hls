@@ -44,6 +44,12 @@ defmodule EHLS.NIF.Module.Wrap do
       end
     end
 
+    # on the host, as written: marked in the .beam, for the tests that watch what it calls (EHLS.TypeCheck)
+    if EHLS.Compiler.on_host?() do
+      Module.register_attribute(env.module, :ehls_on, persist: true)
+      Module.put_attribute(env.module, :ehls_on, code)
+    end
+
     # wrapped for a runtime, and always in the --target cpu build: the .beam the C is written from is the board's
     if code == :nif and (EHLS.runtime() != nil or System.get_env("EHLS_TARGET") == "cpu"), do: wrap(env), else: nil
   end

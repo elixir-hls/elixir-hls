@@ -7,14 +7,15 @@ defmodule EHLS.KernelCheckTest do
 
   # #191: the ports carry the leaves; the function is called with them regrouped as declared
   @tag :tmp_dir
-  test "a defhls taking a nested tuple is checked with its argument in that shape", %{tmp_dir: dir} do
+  test "a function taking a nested tuple is checked with its argument in that shape", %{tmp_dir: dir} do
     file = Path.join(dir, "nested.ex")
 
     File.write!(file, """
     defmodule KernelCheckNested do
       use EHLS
 
-      defhls pick({occurs, {go, frame}} :: {u1, {u1, u11}}) :: {u1, u11} do
+      @spec pick({u1, {u1, u11}}) :: {u1, u11}
+      def pick({occurs, {go, frame}}) do
         {if(occurs == 1 and go == 1, do: 1, else: 0), frame}
       end
     end
@@ -33,9 +34,11 @@ defmodule EHLS.KernelCheckTest do
     defmodule KernelCheckShapes do
       use EHLS
 
-      defhls deep({a, {b, c}} :: {u8, {u8, u8}}) :: {u8, {u8, u8}}, do: {c, {a, b}}
+      @spec deep({u8, {u8, u8}}) :: {u8, {u8, u8}}
+      def deep({a, {b, c}}), do: {c, {a, b}}
 
-      defhls single(x :: u8) :: {{u8}}, do: {{x + 1}}
+      @spec single(u8) :: {{u8}}
+      def single(x), do: {{x + 1 &&& 0xFF}}
     end
     """)
 

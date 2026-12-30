@@ -138,7 +138,8 @@ defmodule EHLS.PackageCircuitsTest do
     defmodule #{pkg}.Circuits do
       use EHLS, blocks: [#{pkg}]
 
-      defhls low({_valid, w} :: {u1, u32}) :: u8, do: w &&& 0xFF
+      @spec low({u1, u32}) :: u8
+      def low({_valid, w}), do: w &&& 0xFF
 
       definstance limits, on: :fpga do
         ticks(1000) |> to_clocked(:sys, type: :u32, initial: 0) |> low() |> output(:shown)
@@ -159,7 +160,8 @@ defmodule EHLS.PackageCircuitsTest do
         ticks(1000) |> map(&low/1)
       end
 
-      defhls low(w :: u32) :: u8, do: w &&& 0xFF
+      @spec low(u32) :: u8
+      def low(w), do: w &&& 0xFF
     end
     """)
 
@@ -246,7 +248,8 @@ defmodule EHLS.PackageCircuitsTest do
         ticks(1000) |> map(&low/1)
       end
 
-      defhls low(w :: u32) :: u8, do: w &&& 0xFF
+      @spec low(u32) :: u8
+      def low(w), do: w &&& 0xFF
     end
     """)
 
@@ -260,7 +263,9 @@ defmodule EHLS.PackageCircuitsTest do
           {"%{a: {:register, :w, 33}}", "1 to 32 bits"},
           {"%{a: {:register, :r, 8, written: :b}}", "written: names the event of a written register"},
           {"%{a: {:register, :w, 8, written: :a}}", "a name used twice"},
-          {"%{a: {:source, :u8, buffer: 4}}", "a block of the package's blocks/0"},
+          {"%{a: {:source, :u8, buffer: 4}}", "the block :limits of blocks/0 has no source or sink endpoint"},
+          {"%{limits: {:sink, :u8}}", "a sink endpoint is a block {:sink, 0} (no argument: its circuit has the initial value), blocks/0 says {:source, 0}"},
+          {"%{limits: {:source, :u8, buffer: 4}}\n  def blocks, do: %{limits: {:sink, 0}}", "a source endpoint is a block {:source, 0}, blocks/0 says {:sink, 0}"},
           {"%{limits: {:source, :u8, buffer: 3}}", "a power of two"},
           {"%{hold: {:source, :u8, buffer: 4}, limits: {:source, :u8, buffer: 4}}\n  def blocks, do: %{limits: {:source, 0}, hold: {:source, 0}}",
            "a name of a built-in block or stage"},
@@ -277,9 +282,8 @@ defmodule EHLS.PackageCircuitsTest do
           {"%{limits: {:source, :u8, buffer: 4}}\n  def waits, do: [:limits]", "waits with ready: in endpoints/1; waits/0 is []"},
           {"%{limits: {:source, :u8, buffer: 4}}\n  def peripherals, do: [:lcd]", "no peripherals yet; peripherals/0 is []"},
           {"%{limit: {:register, :w, 8}}", "the block :limits of blocks/0 has no source or sink endpoint"},
-          {"%{limits: {:source, :u16, buffer: 4}}", "gives :u8 in types/0"},
+          {"%{limits: {:source, :u16, buffer: 4}}", "the source is {nil, :u8} in types/0, its endpoint gives :u16"},
           {"%{limits: {:source, :u8, buffer: 4}, a: {:register, :w, 8, written: false}}", "written: names the event"},
-          {"%{limits: {:source, :u8, buffer: 4}}\n  def types, do: %{}", "give the source's type in types/0 too, limits: {nil, :u8}"},
           {"%{limits: {:source, :u8, buffer: 4}}\n  def registers, do: %{limit: :w}", "of registers/0 is no register of endpoints/1"}
         ] do
       sub = Path.join(dir, "e#{System.unique_integer([:positive])}")
@@ -336,7 +340,8 @@ defmodule EHLS.PackageCircuitsTest do
     defmodule #{pkg}.Circuits do
       use EHLS, blocks: [#{pkg}]
 
-      defhls big(x :: u8) :: u1 do
+      @spec big(u8) :: u1
+      def big(x) do
         if x > 100, do: 1, else: 0
       end
 

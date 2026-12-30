@@ -1,7 +1,7 @@
 defmodule Mix.Tasks.Ehls.Compile do
-  @shortdoc "Compiles defhls / definstance functions to SystemVerilog, checked in simulation"
+  @shortdoc "Compiles functions and instances to SystemVerilog, checked in simulation"
   @moduledoc """
-  Compiles the defhls functions and pipelines of Elixir files to SystemVerilog with CIRCT and
+  Compiles the functions and pipelines of Elixir files to SystemVerilog with CIRCT and
   checks every kernel in simulation (iverilog) against the same function run by Elixir:
 
       mix ehls.compile --out build file.ex...
@@ -23,6 +23,18 @@ defmodule Mix.Tasks.Ehls.Compile do
   (the backends, `EHLS.Backend`), `PIPE_BUDGET` (ns; default: the device's). Needs python3
   and iverilog.
 
+  ## Without a board
+
+  To stop at the description of the circuits (SystemVerilog), not going on to a board, name the SoC backend where the code
+  uses `ticks`, `hold` or `run`:
+
+      EHLS_SOC=litex mix ehls.compile lib/my_app.ex
+      EHLS_SOC=litex mix ehls.sim lib/my_app.ex
+
+  The circuits of these functions come from the SoC backend (LiteX today), so which one to use has to be said; without it the
+  compile stops at the function. A build for a board takes it from the board's target, and code without these functions needs
+  none. A block package's circuits have those of the backend the package is for (`c:EHLS.Blocks.soc/0`).
+
   ## The check in simulation
 
   No test is written by hand: for each kernel the inputs, the expected results and the testbench
@@ -36,7 +48,7 @@ defmodule Mix.Tasks.Ehls.Compile do
       too: the circuit and the function both cut them, which is checked as well. A tuple gets the
       edge values at each of its values in turn, the others random, then random tuples. The seed is
       fixed, so every run has the same inputs.
-    * **Expected results:** the same `defhls` function run by Elixir, on the BEAM, over the same
+    * **Expected results:** the same function run by Elixir, on the BEAM, over the same
       inputs. The function is the specification.
     * **A kernel without state:** one input at a time, its result compared; `latency=a..b` is
       the fewest and the most clocks an input took.
@@ -79,7 +91,7 @@ defmodule Mix.Tasks.Ehls.Compile do
     end
   end
 
-  # --target cpu: each defhls as C for the CPU, built with the host's C compiler and checked against Elixir
+  # --target cpu: each function as C for the CPU, built with the host's C compiler and checked against Elixir
   defp cpu(opts, files) do
     out = Path.join(out_dir(opts), "cpu")
     srcs = Enum.map(Keyword.get_values(opts, :with) ++ files, &Path.expand(&1, caller_dir()))
@@ -101,8 +113,18 @@ defmodule Mix.Tasks.Ehls.Compile do
       end
     end
 
-    case System.cmd("elixirc", pa ++ ["-o", hostc | srcs], env: [{"EHLS_OUT_DIR", out}, {"EHLS_TARGET", "cpu"}, {"EHLS_PLACEMENT", to_string(EHLS.placement())}, {"EHLS_CPU", to_string(EHLS.cpu_code())}, EHLS.Blocks.options_env()], stderr_to_stdout: true) do
-      {_, 0} -> :ok
+    env =
+      [
+        {"EHLS_OUT_DIR", out},
+        {"EHLS_TARGET", "cpu"},
+        {"EHLS_PLACEMENT", to_string(EHLS.placement())},
+        {"EHLS_CPU", to_string(EHLS.cpu_code())},
+        EHLS.Blocks.options_env()
+      ] ++ EHLS.Backend.chosen_env()
+
+    case System.cmd("elixir", pa ++ [Path.join(to_string(:code.priv_dir(:elixir_hls)), "elixirc.exs"), "-o", hostc | srcs], env: env, stderr_to_stdout: true) do
+      # the `def`s of EHLS's types that are no circuits, and why
+      {log, 0} -> for "not a circuit: " <> _ = line <- String.split(log, "\n"), do: IO.puts(line)
       {log, _} -> Mix.raise("elixirc failed:\n" <> log)
     end
 
@@ -117,17 +139,25 @@ defmodule Mix.Tasks.Ehls.Compile do
     end
 
     if results == [] and natives == [],
-      do: Mix.raise("ehls.compile --target cpu: no defhls function or module on: :nif in #{Enum.join(files, ", ")}")
+      do: Mix.raise("ehls.compile --target cpu: no function with a @spec of EHLS's types nor module on: :nif in #{Enum.join(files, ", ")}")
 
     for {k, v, e} <- results, do: IO.puts("RESULT #{k}: vectors=#{v} errors=#{e} (cpu)")
     if Enum.any?(results, fn {_, _, e} -> e > 0 end), do: Mix.raise("ehls.compile --target cpu: a kernel differs from its function")
 
-    # the defhls a placed module calls as typed C (elixir-hls-dev#247), against their Elixir functions
+    # the functions of EHLS's types a placed module calls as typed C, what their circuits compute (elixir-hls-dev#247), against
+    # their Elixir functions
     used = Path.join([out, "calls", "used.txt"])
     used = if natives != [] and File.exists?(used), do: String.split(File.read!(used), "\n", trim: true), else: []
     typed = if used == [], do: [], else: EHLS.NIF.check_calls(out, opts[:vectors] || 2000, used)
-    for {k, v, e} <- typed, do: IO.puts("RESULT #{k}: vectors=#{v} errors=#{e} (typed C)")
-    if Enum.any?(typed, fn {_, _, e} -> e > 0 end), do: Mix.raise("ehls.compile --target cpu: a typed C call differs from its function")
+
+    for {k, v, e, left} <- typed do
+      IO.puts("RESULT #{k}: vectors=#{v} errors=#{e} (typed C)")
+
+      with {n, text} <- left,
+        do: IO.puts("  #{n} not compared, where the C cuts a value to its type and Elixir does not. The first: #{text}")
+    end
+
+    if Enum.any?(typed, fn {_, _, e, _} -> e > 0 end), do: Mix.raise("ehls.compile --target cpu: a typed C call differs from its function")
 
     # the runtime backend (EHLS_RUNTIME) builds the kernels in; no SoC or device is needed for the CPU
     runtime = EHLS.Backend.runtime()
@@ -156,15 +186,32 @@ defmodule Mix.Tasks.Ehls.Compile do
       # nor its block options (config :elixir_hls, block_options:), nor whether registers are shared
       EHLS.Blocks.options_env(),
       {"EHLS_MERGE_REGISTERS", if(EHLS.merge_registers?(), do: "1", else: "0")},
-      {"DELAY_MODEL", JSON.encode!(device.delay_model())}
-    ]
+      {"DELAY_MODEL", JSON.encode!(device.delay_model())},
+      {"RAM_READ_WHILE_WRITING", if(EHLS.Device.read_while_writing?(device), do: "1", else: "0")}
+    ] ++ EHLS.Backend.chosen_env()
 
     {_, status} =
       System.cmd(Path.join(priv, "hls_compile.sh"), srcs, env: env, into: IO.stream(), stderr_to_stdout: true)
 
     if status != 0, do: Mix.raise("ehls.compile failed (#{status})")
+    if not EHLS.Device.takes_sdc?(device), do: for(line <- no_sdc(packages(out)), do: Mix.shell().error([:yellow, "warning: ", :reset, line]))
     if runtime, do: runtime.generate(out)
     check_sources!(srcs, out)
+  end
+
+  @doc false
+  # what a device that takes no lines of SDC leaves out: a package's pins with timing:, its Verilog modules with sdc:
+  def no_sdc(packages) do
+    for p <- packages,
+        m = String.replace_prefix(p["module"] || p["gateware"], "Elixir.", ""),
+        what <- for(e <- p["endpoints"] || [], e["timing"], do: "timing: of the pin #{inspect(String.to_atom(e["name"]))}") ++
+                  for(v <- p["verilog"] || [], v["sdc"] not in [nil, []], do: "sdc: of the Verilog module #{inspect(String.to_atom(v["name"]))} (#{v["module"]})"),
+        do: "#{m}: #{what} has no effect on this board: it is not given to Vivado, so the build does not check it"
+  end
+
+  defp packages(out) do
+    packages = Path.join([out, "hw", "packages.json"])
+    if File.exists?(packages), do: packages |> File.read!() |> JSON.decode!(), else: []
   end
 
   @doc false
@@ -172,8 +219,7 @@ defmodule Mix.Tasks.Ehls.Compile do
 
   # what the block packages find in the sources (EHLS.Blocks.check_sources/2) stops the build
   defp check_sources!(srcs, out) do
-    packages = Path.join([out, "hw", "packages.json"])
-    packages = if File.exists?(packages), do: packages |> File.read!() |> JSON.decode!(), else: []
+    packages = packages(out)
     # every file compiled, the circuits of the packages written in elixir-hls too (priv/hls_compile.sh)
     compiled = Path.join([out, "hw", "sources.txt"])
     srcs = if File.exists?(compiled), do: Enum.uniq(srcs ++ String.split(File.read!(compiled), "\n", trim: true)), else: srcs
@@ -205,13 +251,15 @@ defmodule Mix.Tasks.Ehls.Compile do
     dir
   end
 
+  @doc false
   # paths are relative to where mix was started (EHLS_CALLER_DIR when run as a dependency
   # from another directory, e.g. `mix -C`), else the current directory
-  defp caller_dir, do: System.get_env("EHLS_CALLER_DIR") || File.cwd!()
+  def caller_dir, do: System.get_env("EHLS_CALLER_DIR") || File.cwd!()
 
   # where elixir_hls', the project's and its dependencies' compiled modules are (the block packages a module
   # uses), ':'-separated: as a dependency the project's compile path holds only the project's
-  defp ebin_paths do
+  @doc false
+  def ebin_paths do
     deps = Path.wildcard(Path.join(Mix.Project.build_path(), "lib/*/ebin"))
 
     ([Path.join(to_string(:code.lib_dir(:elixir_hls)), "ebin"), Mix.Project.compile_path()] ++ deps)

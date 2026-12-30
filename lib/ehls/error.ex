@@ -20,7 +20,7 @@ defmodule EHLS.Error do
     try do
       fun.()
     rescue
-      e in __MODULE__ -> compile_error(file, e.line, e.message, __STACKTRACE__)
+      e in __MODULE__ -> compile_error(file, e.line || line, e.message, __STACKTRACE__)
       e in ArgumentError -> compile_error(file, line, Exception.message(e), __STACKTRACE__)
     end
   end

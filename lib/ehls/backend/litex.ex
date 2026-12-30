@@ -16,7 +16,7 @@ defmodule EHLS.SoC.LiteX do
     * the blocks and peripherals of the block packages (their `gateware/` Python modules,
       `EHLS.Blocks`), configured with the application's options.
 
-  CSRs: `hwstream_*` (the AtomVM runtime's NIFs use them). Built-in blocks:
+  CSRs: `hwstream_*` (the AtomVM runtime's NIFs use them). Built-in hardware functions:
   `EHLS.SoC.LiteX.Blocks`.
 
   A block package for LiteX (`EHLS.Blocks`, `soc/0` = `:litex`) has its gateware as a Python
@@ -67,10 +67,7 @@ defmodule EHLS.SoC.LiteX.Blocks do
   The blocks of the language itself (`latest/1`, `EHLS.Blocks.Own`) are made by the SoC backend too
   (`hls_litex.py`), as joins and forks are.
   """
-  @behaviour EHLS.Blocks
-
-  @impl true
-  def soc, do: :litex
+  use EHLS.Blocks
 
   @impl true
   def blocks, do: %{ticks: {:source, 1}, level_changes: {:source, 2}, run: {:sink, 0}, hold: {:level, 1}, broadcast: {:sink, 1}, subscribe: {:source, 1}}
@@ -80,9 +77,6 @@ defmodule EHLS.SoC.LiteX.Blocks do
 
   @impl true
   def types, do: %{ticks: {nil, :u32}, level_changes: {nil, :u1}, hold: {:any, nil}, run: {:any, nil}, broadcast: {:any, nil}, subscribe: {nil, nil}}
-
-  @impl true
-  def peripherals, do: []
 
   @impl true
   def gateware, do: "hls_litex_blocks"

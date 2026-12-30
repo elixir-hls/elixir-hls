@@ -8,7 +8,7 @@ defmodule Mix.Tasks.Ehls.NewTest do
     {:ok, dir: dir}
   end
 
-  test "an application for tang25k", %{dir: dir} do
+  test "an application for tang25k_riscv", %{dir: dir} do
     path = Path.join(dir, "my-app")
     Mix.Tasks.Ehls.New.run([path])
 
@@ -22,14 +22,14 @@ defmodule Mix.Tasks.Ehls.NewTest do
     mix = File.read!(Path.join(path, "mix.exs"))
     assert mix =~ "defmodule MyApp.MixProject"
     assert mix =~ "app: :my_app,"
-    assert mix =~ ~s({:atomvm_tang25k_hls, "~> 0.3"})
+    assert mix =~ ~s({:ehls_tang25k_riscv, "~> 0.4"})
     lib = File.read!(Path.join(path, "lib/my_app.ex"))
     assert lib =~ "defmodule MyApp do"
     # what runs on the board: only what AtomVM's libraries have (IO.inspect/2 is not there)
     refute lib =~ ~r/IO\.inspect\([^)]*,\s*label:/
     assert File.read!(Path.join(path, "README.md")) =~ "mix ehls.run"
     config = File.read!(Path.join(path, "config/config.exs"))
-    assert config =~ "config :elixir_hls, target: :tang25k, start: MyApp"
+    assert config =~ "config :elixir_hls, target: :tang25k_riscv, start: MyApp"
     assert config =~ ~s{import_config("local.exs")}
     assert File.read!(Path.join(path, ".gitignore")) =~ "/config/local.exs"
 
@@ -41,7 +41,7 @@ defmodule Mix.Tasks.Ehls.NewTest do
 
   test "--app, --module and --target", %{dir: dir} do
     path = Path.join(dir, "x")
-    Mix.Tasks.Ehls.New.run([path, "--app", "blinky", "--module", "My.Blinky", "--target", "tang25k"])
+    Mix.Tasks.Ehls.New.run([path, "--app", "blinky", "--module", "My.Blinky", "--target", "tang25k_riscv"])
     assert File.read!(Path.join(path, "lib/blinky.ex")) =~ "defmodule My.Blinky do"
     assert File.read!(Path.join(path, "test/blinky_test.exs")) =~ "My.Blinky.scale(7)"
   end

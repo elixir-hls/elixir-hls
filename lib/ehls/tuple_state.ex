@@ -1,15 +1,16 @@
 defmodule EHLS.TupleState do
   @moduledoc false
-  # A defhls whose state holds tuples, placed with `transform(init, &f/2, memory: [:hist])`: the tuples named there
-  # become memories (block RAM) instead of registers. `f(x :: t, {pos, hist} :: {u8, tuple(s16, 8)})` returning
+  # A function whose state holds tuples, placed with `transform(init, &f/2)`: those of `mems` (EHLS.Level: the large
+  # ones, and those marked block_ram(...) at the initial value) become memories (block RAM) instead of registers. `f(x :: t, {pos, hist} :: {u8, tuple(s16, 8)})` returning
   # `{output, {pos2, hist2}}`, hist2 made from hist by put_elem. On the CPU the function is the Elixir one as written.
   # For the circuit it is lowered here to the compiler's memory kernel: each named tuple a memory argument after the
   # state, elem(m, i) a read, and the writes of put_elem done at the end of the step, as a register takes its next value
   # (every read in the body sees the tuple as it came in; a read of a tuple already rewritten in the step takes the value
-  # written at that index). What is left of the state is the kernel's state; an empty one is a u1 that stays 0.
+  # written at that index). An `if` may choose between two versions of a tuple. What is left of the state is the kernel's state; an empty one is a u1 that stays 0.
   #
   # lower(name, params, ret, body, mems) -> {params, ret, body, layout}
   #   mems: the state's variables to make memories (a whole state of one variable: that variable)
+  # A tuple of tuples, tuple(tuple(s16, 16), 256), is a memory for each value of an element, read and written together.
   #   layout: %{shape: :whole | [{:mem, var, n} | {:val, pattern}], mems: [{var, etype, n}]}
 
   def lower(name, [x, {:"::", sm, [pat, stype]} | levels], ret, body, mems) do
@@ -18,10 +19,10 @@ defmodule EHLS.TupleState do
     {out_t, next_t} = result!(name, ret)
 
     unless Macro.to_string(next_t) == Macro.to_string(stype),
-      do: raise(ArgumentError, "defhls #{name}: the state is #{Macro.to_string(stype)} and the result gives #{Macro.to_string(next_t)} as the next one")
+      do: raise(ArgumentError, "#{name}: the state is #{Macro.to_string(stype)} and the result gives #{Macro.to_string(next_t)} as the next one")
 
     sp = {:hw__sp, [], nil}
-    mem_params = for {v, et, n} <- mems, do: {:"::", [], [mvar(v), {:memory, [], [et, pow2(n)]}]}
+    mem_params = for {v, et, n} <- mems, {m, t} <- leaves(v, et), do: {:"::", [], [mvar(m), {:memory, [], [t, pow2(n)]}]}
     state_param = {:"::", sm, [sp, {:state, [], [internal_state.type]}]}
     bind = internal_state.bind.(sp)
     body = lower_body(name, body, mems_and_vals, internal_state)
@@ -30,25 +31,76 @@ defmodule EHLS.TupleState do
   end
 
   def lower(name, _params, _ret, _body, _mems),
-    do: raise(ArgumentError, "transform(init, &#{name}/2, memory: [...]): #{name} takes the element and a state")
+    do: raise(ArgumentError, "transform(init, &#{name}/2): #{name} takes the element and a state")
 
   # the kernel's memory for the tuple v (a name of its own: v itself is not a value in the circuit)
   defp mvar(v), do: {:"hw__m_#{v}", [], nil}
 
-  # a type of n values of one type: tuple(t, n), or {t, t, ...} written out; {element type, n} or nil
-  defp one_type({:tuple, _, [t, n]}), do: {t, n}
-  defp one_type({a, b}), do: one_type({:{}, [], [a, b]})
+  @doc false
+  # The memories of the tuple v of elements et, [{name, type}]: v itself, or, its elements tuples, one for each of
+  # their values, all read and written at the same index
+  def leaves(v, et), do: [places(v, et)] |> List.flatten()
 
-  defp one_type({:{}, _, [t | _] = ts}) do
+  @doc false
+  # what the memories named hold of the tuple t: [{name, tuple}]
+  def columns([name], t) when not is_tuple(elem(t, 0)), do: [{name, t}]
+
+  def columns(names, t) do
+    rows = for x <- Tuple.to_list(t), do: flat(x)
+    Enum.zip(names, rows |> Enum.zip_with(&List.to_tuple/1))
+  end
+
+  defp flat(x) when is_tuple(x), do: x |> Tuple.to_list() |> Enum.flat_map(&flat/1)
+  defp flat(x), do: [x]
+
+  # the element's shape, nested lists, with {memory, type} at each value
+  defp places(v, et) do
+    case items(et) do
+      nil -> {v, et}
+      ts -> elem(places(v, ts, 0), 0)
+    end
+  end
+
+  defp places(v, ts, k) do
+    Enum.map_reduce(ts, k, fn t, k ->
+      case items(t) do
+        nil -> {{:"#{v}__#{k}", t}, k + 1}
+        ts -> places(v, ts, k)
+      end
+    end)
+  end
+
+  defp items({:tuple, _, [t, n]}) when is_integer(n), do: List.duplicate(t, n)
+  defp items({a, b}), do: [a, b]
+  defp items({:{}, _, ts}), do: ts
+  defp items(_), do: nil
+
+  # the word at j: the element, a tuple of a word of each of its memories
+  defp read(places, j) when is_list(places), do: {:{}, [], Enum.map(places, &read(&1, j))}
+  defp read({m, _}, j), do: {:hw__word, [], [mvar(m), j]}
+
+  # the element x (a variable) written at i, a write for each of its memories
+  defp writes(places, i, x) when is_list(places) do
+    places |> Enum.with_index() |> Enum.flat_map(fn {p, k} -> writes(p, i, quote(do: elem(unquote(x), unquote(k)))) end)
+  end
+
+  defp writes({m, _}, i, x), do: [{:=, [], [mvar(m), {:hw__put_word, [], [mvar(m), i, x]}]}]
+
+  @doc false
+  # a type of n values of one type: tuple(t, n), or {t, t, ...} written out; {element type, n} or nil
+  def one_type({:tuple, _, [t, n]}), do: {t, n}
+  def one_type({a, b}), do: one_type({:{}, [], [a, b]})
+
+  def one_type({:{}, _, [t | _] = ts}) do
     if Enum.all?(ts, &(Macro.to_string(&1) == Macro.to_string(t))), do: {t, length(ts)}
   end
 
-  defp one_type(_), do: nil
+  def one_type(_), do: nil
 
   # the state's parts, each named in memory: a memory of a tuple of one type, the others values
   defp bind!(name, {v, _, c}, stype, mems) when is_atom(v) and is_atom(c) do
-    unless mems == [v], do: raise(ArgumentError, "transform(init, &#{name}/2, memory: #{inspect(mems)}): #{name}'s state is #{v}")
-    {et, n} = one_type(stype) || raise(ArgumentError, "transform(init, &#{name}/2, memory: [:#{v}]): #{v} is no tuple of one type (tuple(t, n))")
+    unless mems == [v], do: raise(ArgumentError, "transform(init, &#{name}/2): #{name}'s state is #{v}")
+    {et, n} = one_type(stype) || raise(ArgumentError, "transform(init, &#{name}/2): #{v} is no tuple of one type (tuple(t, n))")
     [{:mem, v, et, n!(name, n)}]
   end
 
@@ -57,28 +109,28 @@ defmodule EHLS.TupleState do
       case pat do
         {a, b} -> [a, b]
         {:{}, _, ps} -> ps
-        _ -> raise ArgumentError, "transform(init, &#{name}/2, memory: [...]): the state is written as its parts, {pos, hist} :: {u8, tuple(s16, 8)}"
+        _ -> raise ArgumentError, "transform(init, &#{name}/2): the state is written as its parts, {pos, hist} :: {u8, tuple(s16, 8)}"
       end
 
     types =
       case stype do
         {a, b} -> [a, b]
         {:{}, _, ts} -> ts
-        _ -> raise ArgumentError, "defhls #{name}: the state's pattern #{Macro.to_string(pat)} and its type #{Macro.to_string(stype)}"
+        _ -> raise ArgumentError, "#{name}: the state's pattern #{Macro.to_string(pat)} and its type #{Macro.to_string(stype)}"
       end
 
-    unless length(pats) == length(types), do: raise(ArgumentError, "defhls #{name}: the state's pattern has #{length(pats)} parts, its type #{length(types)}")
+    unless length(pats) == length(types), do: raise(ArgumentError, "#{name}: the state's pattern has #{length(pats)} parts, its type #{length(types)}")
 
     names = for {v, _, c} <- pats, is_atom(v) and is_atom(c), do: v
 
     for m <- mems, m not in names,
-        do: raise(ArgumentError, "transform(init, &#{name}/2, memory: [:#{m}]): no part #{m} in #{name}'s state #{Macro.to_string(pat)}")
+        do: raise(ArgumentError, "transform(init, &#{name}/2): no part #{m} in #{name}'s state #{Macro.to_string(pat)}")
 
     for {p, t} <- Enum.zip(pats, types) do
       case p do
         {v, _, c} when is_atom(v) and is_atom(c) ->
           if v in mems do
-            {et, n} = one_type(t) || raise(ArgumentError, "transform(init, &#{name}/2, memory: [:#{v}]): #{v} is no tuple of one type (tuple(t, n))")
+            {et, n} = one_type(t) || raise(ArgumentError, "transform(init, &#{name}/2): #{v} is no tuple of one type (tuple(t, n))")
             {:mem, v, et, n!(name, n)}
           else
             {:val, p, t}
@@ -91,7 +143,7 @@ defmodule EHLS.TupleState do
   end
 
   defp n!(name, n) do
-    unless is_integer(n) and n > 0, do: raise(ArgumentError, "defhls #{name}: tuple(type, n), n a positive integer")
+    unless is_integer(n) and n > 0, do: raise(ArgumentError, "#{name}: tuple(type, n), n a positive integer")
     n
   end
 
@@ -119,7 +171,7 @@ defmodule EHLS.TupleState do
   defp shape(_pat, parts), do: for(p <- parts, do: (case p, do: ({:mem, v, _, n} -> {:mem, v, n}; {:val, p, _} -> {:val, p})))
 
   defp result!(_name, {o, s}), do: {o, s}
-  defp result!(name, _), do: raise(ArgumentError, "defhls #{name}: the result is {output, next_state}")
+  defp result!(name, _), do: raise(ArgumentError, "#{name}: the result is {output, next_state}")
 
   defp prepend(stmts, {:__block__, m, es}), do: {:__block__, m, stmts ++ es}
   defp prepend([], e), do: e
@@ -130,7 +182,9 @@ defmodule EHLS.TupleState do
     es = case body, do: ({:__block__, _, es} -> es; e -> [e])
     {stmts, [last]} = Enum.split(es, -1)
     mems = for {:mem, v, _, _} <- parts, into: %{}, do: {v, {v, []}}
-    ctx = %{name: name, versions: mems, n: 0}
+    places = for {:mem, v, et, _} <- parts, into: %{}, do: {v, places(v, et)}
+    sizes = for {:mem, v, _, n} <- parts, into: %{}, do: {v, pow2(n)}
+    ctx = %{name: name, versions: mems, places: places, sizes: sizes, n: 0}
 
     {out, ctx} =
       Enum.reduce(stmts, {[], ctx}, fn s, {acc, ctx} ->
@@ -162,7 +216,7 @@ defmodule EHLS.TupleState do
 
         _ ->
           raise ArgumentError,
-                "defhls #{name}: with a tuple(t, n) in the state the body ends in {output, next_state} written out, " <>
+                "#{name}: with a tuple(t, n) in the state the body ends in {output, next_state} written out, " <>
                   "or an if choosing between two of them"
       end
 
@@ -178,30 +232,27 @@ defmodule EHLS.TupleState do
         {vs, ws} ->
           case e do
             {:version, ^v, wl} ->
-              {vs, ws ++ for({wi, wx} <- wl, do: {:=, [], [mvar(v), {:write, [], [mvar(v), wi, wx]}]})}
+              {vs, ws ++ Enum.flat_map(wl, fn {wi, wx} -> writes(places[v], wi, wx) end)}
 
             {:either, cv, {:version, ^v, wa}, {:version, ^v, wb}} ->
               chosen = for({wi, wx} <- wa, do: {wi, wx, true}) ++ for({wi, wx} <- wb, do: {wi, wx, false})
 
               {done, vals_stmts} =
                 Enum.reduce(chosen, {[], []}, fn {wi, wx, a?}, {done, stmts} ->
-                  current = Enum.reduce(done, {:read, [], [mvar(v), wi]}, fn {di, dv}, acc ->
-                    quote(do: if(unquote(wi) == unquote(di), do: unquote(dv), else: unquote(acc)))
-                  end)
-
+                  current = there(v, done, wi, ctx)
                   t = {:"hw__cw#{length(done)}_#{v}", [], nil}
                   value = if a?, do: quote(do: if(unquote(cv), do: unquote(wx), else: unquote(current))),
                                  else: quote(do: if(unquote(cv), do: unquote(current), else: unquote(wx)))
                   {done ++ [{wi, t}], stmts ++ [{:=, [], [t, value]}]}
                 end)
 
-              {vs ++ vals_stmts, ws ++ for({wi, t} <- done, do: {:=, [], [mvar(v), {:write, [], [mvar(v), wi, t]}]})}
+              {vs ++ vals_stmts, ws ++ Enum.flat_map(done, fn {wi, t} -> writes(places[v], wi, t) end)}
 
             {:either, _, {:version, a, _}, {:version, b, _}} ->
-              raise ArgumentError, "defhls #{name}: the next #{v} is made from #{if a == v, do: b, else: a}: a tuple goes on in its own place; that would be a copy, not there yet"
+              raise ArgumentError, "#{name}: the next #{v} is made from #{if a == v, do: b, else: a}: a tuple goes on in its own place; that would be a copy, not there yet"
 
             {:version, other, _} ->
-              raise ArgumentError, "defhls #{name}: the next #{v} is made from #{other}: a tuple goes on in its own place; that would be a copy, not there yet"
+              raise ArgumentError, "#{name}: the next #{v} is made from #{other}: a tuple goes on in its own place; that would be a copy, not there yet"
           end
       end
 
@@ -226,10 +277,10 @@ defmodule EHLS.TupleState do
         {[_], e} -> [e]
         {_, {a, b}} -> [a, b]
         {_, {:{}, _, es}} -> es
-        _ -> raise ArgumentError, "defhls #{ctx.name}: the next state is written as its parts, {pos + 1, put_elem(hist, i, x)}"
+        _ -> raise ArgumentError, "#{ctx.name}: the next state is written as its parts, {pos + 1, put_elem(hist, i, x)}"
       end
 
-    unless length(es) == length(parts), do: raise(ArgumentError, "defhls #{ctx.name}: the next state has #{length(es)} parts, the state #{length(parts)}")
+    unless length(es) == length(parts), do: raise(ArgumentError, "#{ctx.name}: the next state has #{length(es)} parts, the state #{length(parts)}")
 
     {pre, nexts, ctx} =
       Enum.reduce(Enum.zip(es, parts), {[], [], ctx}, fn
@@ -254,7 +305,7 @@ defmodule EHLS.TupleState do
       {stmts, rhs} = expr_stmt(rhs, ctx)
 
       if Map.has_key?(ctx.versions, v),
-        do: raise(ArgumentError, "defhls #{ctx.name}: #{v} names a tuple of the state; another value would need another name")
+        do: raise(ArgumentError, "#{ctx.name}: #{v} names a tuple of the state; another value would need another name")
 
       _ = s
       {stmts ++ [{:=, [], [{v, [], c}, rhs]}], ctx}
@@ -269,13 +320,14 @@ defmodule EHLS.TupleState do
   defp version?({v, _, c}, ctx) when is_atom(v) and is_atom(c), do: Map.has_key?(ctx.versions, v)
   defp version?({:put_elem, _, [a, _, _]}, ctx), do: version?(a, ctx)
   defp version?({:|>, _, [a, {:put_elem, _, [_, _]}]}, ctx), do: version?(a, ctx)
+  defp version?({:if, _, [_, [do: a, else: b]]}, ctx), do: version?(a, ctx) or version?(b, ctx)
   defp version?(_, _), do: false
 
   # {statements binding the write's index and value, {:version, memory, writes}, ctx}
   defp version!({v, _, c}, ctx) when is_atom(v) and is_atom(c) do
     case Map.fetch(ctx.versions, v) do
       {:ok, {m, ws}} -> {[], {:version, m, ws}, ctx}
-      :error -> raise ArgumentError, "defhls #{ctx.name}: #{v} is no tuple of the state"
+      :error -> raise ArgumentError, "#{ctx.name}: #{v} is no tuple of the state"
     end
   end
 
@@ -291,8 +343,42 @@ defmodule EHLS.TupleState do
     {s1 ++ s2 ++ s3 ++ [{:=, [], [wi, i]}, {:=, [], [wx, x]}], {:version, m, ws ++ [{wi, wx}]}, %{ctx | n: k + 1}}
   end
 
+  # if(c, do: put_elem(m, i, x), else: m): the writes of both after those before the if, each of what is there already where its branch is
+  # not chosen
+  defp version!({:if, _, [c, [do: a, else: b]]}, ctx) do
+    {s, c} = expr_stmt(c, ctx)
+    cv = {:"hw__c#{ctx.n}", [], nil}
+    {sa, {:version, m, wa}, ctx} = version!(a, %{ctx | n: ctx.n + 1})
+    {sb, {:version, other, wb}, ctx} = version!(b, ctx)
+    if other != m, do: raise(ArgumentError, "#{ctx.name}: an if gives #{m} or #{other}: a tuple goes on in its own place; that would be a copy, not there yet")
+    before = wa |> Enum.zip(wb) |> Enum.take_while(fn {x, y} -> x == y end) |> Enum.map(&elem(&1, 0))
+    [wa, wb] = for ws <- [wa, wb], do: Enum.drop(ws, length(before))
+
+    {stmts, ws, ctx} =
+      for {{wi, wx}, a?} <- Enum.map(wa, &{&1, true}) ++ Enum.map(wb, &{&1, false}), reduce: {[], before, ctx} do
+        {stmts, ws, ctx} ->
+          there = there(m, ws, wi, ctx)
+          t = {:"hw__wx#{ctx.n}", [], nil}
+          value = if a?, do: quote(do: if(unquote(cv), do: unquote(wx), else: unquote(there))), else: quote(do: if(unquote(cv), do: unquote(there), else: unquote(wx)))
+          {stmts ++ [{:=, [], [t, value]}], ws ++ [{wi, t}], %{ctx | n: ctx.n + 1}}
+      end
+
+    {s ++ [{:=, [], [cv, c]}] ++ sa ++ sb ++ stmts, {:version, m, ws}, ctx}
+  end
+
   defp version!(e, ctx),
-    do: raise(ArgumentError, "defhls #{ctx.name}: the next tuple is the one of the state with put_elem, got #{Macro.to_string(e)}; a new tuple would be a copy, not there yet")
+    do: raise(ArgumentError, "#{ctx.name}: the next tuple is the one of the state with put_elem, or an if choosing between two such, got #{Macro.to_string(e)}; a new tuple would be a copy, not there yet")
+
+  # the word at j of the memory m after the writes ws
+  defp word(m, ws, j, ctx) do
+    Enum.reduce(ws, read(ctx.places[m], j), fn {wi, wx}, acc -> quote(do: if(unquote(j) == unquote(wi), do: unquote(wx), else: unquote(acc))) end)
+  end
+
+  # what is at the place where a write not chosen goes: its index may be outside the tuple, and is cut to the memory's size as the write's
+  defp there(m, ws, j, ctx) do
+    cut = &{:&&&, [], [&1, ctx.sizes[m] - 1]}
+    Enum.reduce(ws, read(ctx.places[m], j), fn {wi, wx}, acc -> quote(do: if(unquote(cut.(j)) == unquote(cut.(wi)), do: unquote(wx), else: unquote(acc))) end)
+  end
 
   # an expression: elem(t, j) of a tuple of the state a read (with the writes of its version so far before it); any
   # other use of a tuple of the state, or put_elem below the top level, stops the compile
@@ -301,20 +387,23 @@ defmodule EHLS.TupleState do
       Macro.prewalk(e, fn
         {:elem, _, [a, j]} = n ->
           if version?(a, ctx) do
+            unless match?({_, _, c} when is_atom(c), a),
+              do: raise(ArgumentError, "#{ctx.name}: elem(#{Macro.to_string(a)}, ...): name the tuple first, t = #{Macro.to_string(a)}")
+
             {[], {:version, m, ws}, _} = version!(a, ctx)
-            Enum.reduce(ws, {:read, [], [mvar(m), j]}, fn {wi, wx}, acc -> quote(do: if(unquote(j) == unquote(wi), do: unquote(wx), else: unquote(acc))) end)
+            word(m, ws, j, ctx)
           else
             n
           end
 
         {:put_elem, _, [a | _]} = n ->
           if version?(a, ctx),
-            do: raise(ArgumentError, "defhls #{ctx.name}: put_elem of a tuple of the state at the top level of the body, or in the next state"),
+            do: raise(ArgumentError, "#{ctx.name}: put_elem of a tuple of the state at the top level of the body, or in the next state"),
             else: n
 
         {v, _, c} = n when is_atom(v) and is_atom(c) ->
           if Map.has_key?(ctx.versions, v),
-            do: raise(ArgumentError, "defhls #{ctx.name}: #{v}, a tuple of the state, is read with elem(#{v}, i) and goes on with put_elem"),
+            do: raise(ArgumentError, "#{ctx.name}: #{v}, a tuple of the state, is read with elem(#{v}, i) and goes on with put_elem"),
             else: n
 
         n ->
@@ -342,7 +431,7 @@ defmodule EHLS.TupleState do
     {parts, []} =
       Enum.map_reduce(0..(size - 1), vals, fn i, vs ->
         case List.keyfind(mems, i, 0) do
-          {^i, n} -> {:erlang.make_tuple(n, 0), vs}
+          {^i, zeros} -> {zeros, vs}
           nil -> {hd(vs), tl(vs)}
         end
       end)

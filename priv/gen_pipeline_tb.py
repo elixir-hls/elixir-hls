@@ -79,6 +79,18 @@ def stage(i, st):
     ni, ny, space = k.get("in_words", 1), k.get("out_words", 1), k.get("space")
     W = lane(k)
     L.append(f"  wire {p}_s_valid, {p}_s_ready, {p}_m_valid, {p}_m_ready; wire [{ni * W - 1}:0] {p}_s_data; wire [{ny * W - 1}:0] {p}_m_data;")
+    if k.get("schedule") == "pipelined":
+        # its state inside, streams for ports (pipeline_hw.py)
+        init = st.get("init", k["init"])
+        assert len(init) == ns, f"{k['kernel']}: {len(init)} initial words for {ns} state words"
+        ports = [f".clk(clk), .rst(rst), .restart(restart), .in_flight(), .state_out(), .s_valid({p}_s_valid), .s_ready({p}_s_ready), "
+                 f".s_data({p}_s_data), .m_valid({p}_m_valid), .m_ready({p}_m_ready), .m_data({p}_m_data)"]
+        ports += [f".arg{j}(32'h{prm['default'] & 0xFFFFFFFF:08x})" for j, prm in enumerate(st.get("args") or k.get("args", []))]
+        if k.get("static_mem"):
+            ports.append(".cpu_addr('0), .cpu_req(1'b0), .cpu_q(), .cpu_done()")
+        hexinit = "".join(f"{w:0{W // 4}x}" for w in reversed(init))
+        L.append(f"  {k['kernel']} #(.INIT({ns * W}'h{hexinit})) {p}_kernel ({', '.join(ports)});")
+        return
     n, no = ni + ns, (1 + nl * ny if nl else ny) + ns     # [the count, the places,] y, the state
     L.append(f"  wire [{n * W - 1}:0] {p}_ki; wire [{no * W - 1}:0] {p}_ko;")
     L.append(f"  wire [{n}:0] {p}_kiv, {p}_kir; wire [{no}:0] {p}_kov, {p}_kor;")

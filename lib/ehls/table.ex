@@ -6,7 +6,7 @@ defmodule EHLS.Table do
   # the table's address bits and an index past the last entry reads 0.
   #
   # In logic (lut/2) a table is a tuple of its entries padded with zeros to a power of two, read with elem at the
-  # index's low bits: a select per entry. Placed in block RAM with `transform(init, &step/2, rom: [:t])` (place/5) a
+  # index's low bits: a select per entry. Placed in block RAM (a large one, or one of `@ehls block_ram: :t`; place/7) a
   # table is read at a field of the clocked state: the read becomes an input of the step's circuit, which the backend
   # drives from a synchronous memory whose address register holds what that field holds (EHLS.Wiring, hls_wiring.py).
 
@@ -47,14 +47,14 @@ defmodule EHLS.Table do
     Macro.prewalk(body, fn
       # a memory's word (EHLS.ClockedMemory), for EHLS.Range: any value of its type, read at the index as a table is
       # (entries outside the type's range, cast to it, range over the whole type; the index's address bits are read)
-      {:table, _, [{:@, _, [{t, _, _}]}, i]} when is_map_key(known, t) ->
+      {:hw__at, _, [{:@, _, [{t, _, _}]}, i]} when is_map_key(known, t) ->
         {w, signed} = known[t].type
         size = length(known[t].values)
         outside = if signed, do: Bitwise.bsl(1, w), else: -1
         word = {:elem, [], [{:{}, [], List.duplicate(outside, size)}, {:&&&, [], [i, size - 1]}]}
         {if(signed, do: :signed, else: :unsigned), [], [word, w]}
 
-      {:table, _, [{:@, _, [{t, _, _}]}, i]} ->
+      {:hw__at, _, [{:@, _, [{t, _, _}]}, i]} ->
         values = values!(module, t, who)
         size = Bitwise.bsl(1, address_width(length(values)))
         {w, signed} = type(values)
@@ -83,11 +83,11 @@ defmodule EHLS.Table do
   def place(body, ts, state, state_type, module, who, known) do
     # each word a variable no other can be: the step's own names are its business
     vars = Map.new(ts, &{&1, :"hw__rom#{System.unique_integer([:positive])}_#{&1}"})
-    {body, {_env, placed}} = ev(body, {%{state => {:path, []}}, %{}}, %{ts: vars, stype: state_type, who: who})
+    {body, {_env, placed}} = ev(body, {%{state => {:path, []}}, %{}}, %{ts: vars, stype: state_type, who: who, known: known})
 
     placed =
       for t <- ts do
-        field = placed[t] || raise(ArgumentError, "#{who}: the step does not read @#{t}")
+        field = placed[t] || raise(ArgumentError, "#{who}: the step does not read #{shown(t, known)}")
 
         # a memory's (EHLS.ClockedMemory): its content at power-on and its declared type
         case known do
@@ -145,25 +145,25 @@ defmodule EHLS.Table do
     {{scope, m, args}, {env, placed}}
   end
 
-  defp ev({:table, m, [{:@, _, [{t, _, _}]} = attr, i]}, st, c) do
+  defp ev({:hw__at, m, [{:@, _, [{t, _, _}]} = attr, i]}, st, c) do
     {i, {env, placed} = st, part} = valued(i, st, c)
 
     if Map.has_key?(c.ts, t) do
       # the read becomes the word: an index binding a variable would lose it
       if binds(i) != [],
-        do: raise(ArgumentError, "#{c.who}: @#{t} in block RAM takes an index that binds nothing (#{written(i)})")
+        do: raise(ArgumentError, "#{c.who}: #{shown(t, c.known)} in block RAM takes an index that binds nothing (#{written(i)})")
 
-      field = field!(i, part, c.stype, t, c.who)
+      field = field!(i, part, t, c)
 
       case placed do
         %{^t => other} when other != field ->
-          raise ArgumentError, "#{c.who}: @#{t} in block RAM has one read port: read it at one field of the state"
+          raise ArgumentError, "#{c.who}: #{shown(t, c.known)} in block RAM has one read port: read it at one field of the state"
 
         _ ->
           {{c.ts[t], [], nil}, {env, Map.put(placed, t, field)}}
       end
     else
-      {{:table, m, [attr, i]}, st}
+      {{:hw__at, m, [attr, i]}, st}
     end
   end
 
@@ -288,17 +288,21 @@ defmodule EHLS.Table do
     vars
   end
 
-  defp field!(i, part, stype, t, who) do
+  defp field!(i, part, t, %{stype: stype, who: who, known: known}) do
     with {:path, path} <- part,
          {:ok, field} <- leaf(stype, path) do
       field
     else
       _ ->
         raise ArgumentError,
-              "#{who}: @#{t} in block RAM is read at a field of the state: Enum.at(@#{t}, field) " <>
+              "#{who}: #{shown(t, known)} in block RAM is read at a field of the state: " <>
+                if(known[t], do: "elem(#{known[t].name}, field) ", else: "Enum.at(@#{t}, field) ") <>
                 "with field a part of the state as the step receives it (#{written(i)} is not)"
     end
   end
+
+  # a table, or a memory of the state (EHLS.ClockedMemory) by the step's name for it
+  defp shown(t, known), do: if(known[t], do: "#{known[t].name}", else: "@#{t}")
 
   # an expression as written: without the prefixes inlining gives the variables
   defp written(ast), do: Regex.replace(~r/hw__c\d+_/, Macro.to_string(ast), "")

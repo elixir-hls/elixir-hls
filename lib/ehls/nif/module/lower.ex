@@ -35,7 +35,7 @@ defmodule EHLS.NIF.Module.Lower do
 
   # modules: [{module, core}] placed; load: module -> core | nil, the Core of a module they reach (EHLS.NIF.Module.Gen:
   # a module of the build, not kept in the BEAM). -> {[function], index %{{mod, name, arity} => id}, [module loaded]}
-  # typed: the callables (a defhls as typed C, elixir-hls-dev#247), {mod, name, arity} => their description: such a
+  # typed: the callables (a function of EHLS's types as typed C, elixir-hls-dev#247), {mod, name, arity} => their description: such a
   # function reached is a call of its step function, its Core not lowered (nor walked)
   # regs: the build's register numbers (hw/packages.json, elixir-hls-dev#250), %{gateware => %{name => number}}, or nil
   # when there is none: :hw_kernels.reg/2 with a literal package and name is the number, with names in terms a lookup
@@ -256,12 +256,12 @@ defmodule EHLS.NIF.Module.Lower do
   # a function that is a call of its typed C: the arguments in slots 1..arity, the result in the next. A value its
   # types do not describe (a tuple of another size, a leaf not an integer of at most 64 bits) raises function_clause
   # (EHLS.NIF.Module.C), where the Elixir function may raise function_clause, badmatch or badarith, or cut a bigint:
-  # such a value is a design bug (dev-notes decisions.md, numbers), not compared
+  # such a value is a design bug, not compared
   defp typed_function(desc, arity, fun) do
     d = arity + 1
 
     %{nslots: d, beam: nil, calls: [], line: line(fun) || 0, typed: desc["kernel"],
-      code: [{:label, :entry}, {:typed, d, desc["kernel"], desc["args"], desc["used"] || Enum.map(desc["args"], fn _ -> true end), desc["ret"]}, {:ret, {:s, d}}]}
+      code: [{:label, :entry}, {:typed, d, desc["kernel"], desc["args"], desc["used"], desc["ret"]}, {:ret, {:s, d}}]}
   end
 
   # A function of a placed module is its C entry too (EHLS.NIF.Module.Wrap): its Elixir renamed __ehls_beam_<name>, the

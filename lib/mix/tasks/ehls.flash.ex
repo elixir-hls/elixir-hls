@@ -21,6 +21,8 @@ defmodule Mix.Tasks.Ehls.Flash do
   def run(argv) do
     {opts, parts} = OptionParser.parse!(argv, strict: @switches)
     project = EHLS.Project.load!(start: opts[:start])
+    EHLS.Target.require!(project, :flash, 3, "mix ehls.flash")
+    EHLS.Target.require!(project, :flash_images, 1, "mix ehls.flash")
 
     if opts[:forget] do
       EHLS.Flash.forget(project)
@@ -32,7 +34,8 @@ defmodule Mix.Tasks.Ehls.Flash do
       parts =
         case parts do
           [] ->
-            needs = project.target.run_needs()
+            # a target that does not say what a run needs: all its parts
+            needs = if function_exported?(project.target, :run_needs, 0), do: project.target.run_needs(), else: known
             wanted = if opts[:standalone], do: needs ++ (known -- needs), else: needs
             EHLS.Flash.stale(project, wanted)
 

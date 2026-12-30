@@ -37,7 +37,7 @@ defmodule EHLS.PubSub do
   @doc """
   Receive the events of `topic`: the elements an instance gives to `EHLS.PubSub.broadcast(topic)` (`EHLS.Pipeline`,
   "Events"), each as a message `{topic, value}` to this process. Any number of processes can subscribe
-  to a topic (up to 4 at once today). Returns `:ok`, or `{:error, :full}`. Needs the runtime backend (on
+  to a topic (up to 4 at once on the Tang Primer 25K). Returns `:ok`, or `{:error, :full}`. Needs the runtime backend (on
   the board); without one it raises.
 
       EHLS.PubSub.subscribe(:presses)

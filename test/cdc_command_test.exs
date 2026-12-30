@@ -1,6 +1,6 @@
 defmodule EHLS.CdcCommandTest do
-  # The crossings a controller on another clock needs, from a package's registers (docs/concepts.md, "Clock
-  # crossings"): a command from the CPU as one event with its register, its answer back, a word kept by the circuit
+  # The crossings a controller on another clock needs, from a package's registers (docs/circuit_examples.md, "Clock
+  # domain crossing"): a command from the CPU as one event with its register, its answer back, a word kept by the circuit
   # as a snapshot, a status bit
   use ExUnit.Case
 
@@ -45,17 +45,19 @@ defmodule EHLS.CdcCommandTest do
 
       # a command where it occurs and was written; the answer (held while idle) counts the commands in its top
       # byte, so equal answers are still changes
-      defhls engine({occurs, {go, cmd}} :: {u1, {u1, u32}}, {n, last} :: {u8, u32}) :: {u32, {u8, u32}} do
+      @spec engine({u1, {u1, u32}}, {u8, u32}) :: {[u32], {u8, u32}}
+      def engine({occurs, {go, cmd}}, {n, last}) do
         if occurs == 1 and go == 1 do
           answer = ((n + 1) <<< 24) ||| (cmd &&& 0xFFFFFF)
-          {answer, {n + 1, answer}}
+          {[answer], {n + 1, answer}}
         else
-          {last, {n, last}}
+          {[last], {n, last}}
         end
       end
 
-      defhls count(on :: u32, n :: u32) :: {u32, u32} do
-        {n, n + (on &&& 1)}
+      @spec count(u32, u32) :: {[u32], u32}
+      def count(on, n) do
+        {[n], n + (on &&& 1)}
       end
 
       definstance control, on: :fpga do
@@ -83,9 +85,9 @@ defmodule EHLS.CdcCommandTest do
     [{circuits, _} | _] = Code.compile_file(Path.join(dir, "control.ex")) |> Enum.filter(fn {m, _} -> String.ends_with?(inspect(m), "Circuits") end)
 
     # the answer: the count and the command, held while idle
-    assert {0x01000007, {1, 0x01000007}} = circuits.engine({1, {1, 7}}, {0, 0})
-    assert {0x01000007, {1, 0x01000007}} = circuits.engine({1, {0, 7}}, {1, 0x01000007})
-    assert {0x02000007, {2, 0x02000007}} = circuits.engine({1, {1, 7}}, {1, 0x01000007})
+    assert {[0x01000007], {1, 0x01000007}} = circuits.engine({1, {1, 7}}, {0, 0})
+    assert {[0x01000007], {1, 0x01000007}} = circuits.engine({1, {0, 7}}, {1, 0x01000007})
+    assert {[0x02000007], {2, 0x02000007}} = circuits.engine({1, {1, 7}}, {1, 0x01000007})
     [wiring] = Path.wildcard(Path.join(out, "*_control.wiring"))
     nodes = JSON.decode!(File.read!(wiring))["nodes"]
     crossings =

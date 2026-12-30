@@ -4,10 +4,10 @@ defmodule EHLS.Project do
   target (`EHLS.Target`).
 
       config :elixir_hls,
-        target: :tang25k,       # the board (else the only target among the dependencies)
+        target: :tang25k_riscv, # the board (else the only target among the dependencies)
         start: MyApp,           # the module whose start/0 runs on the board (else the app's name camelized)
         gowin: [place: 2],      # the target's own options (here Gowin's placement)
-        blocks: [:atomvm_tang25k_i2s]   # the block packages (else every dependency that is one)
+        blocks: [:ehls_blocks]   # the block packages (else every dependency that is one)
 
   The machine's paths (`GOWIN_HOME`, `CIRCT_BIN`, ...) are not here but in `EHLS.Machine`.
   """
@@ -61,6 +61,27 @@ defmodule EHLS.Project do
       config: config,
       target: target || EHLS.Target.find!(config[:target])
     }
+  end
+
+  @doc """
+  The block packages of the application, each after those it depends on: `config :elixir_hls, blocks:`, else every
+  dependency that depends on elixir-hls, itself or through another, but the boards and the runtimes.
+  """
+  def blocks(project), do: project.config[:blocks] || derived_blocks()
+
+  defp derived_blocks do
+    tree = Mix.Project.deps_tree()
+    others = for {app, _} <- EHLS.Target.implementing([EHLS.Target, EHLS.Runtime]), do: app
+    reaches? = fn reaches?, app -> Enum.any?(tree[app] || [], &(&1 == :elixir_hls or reaches?.(reaches?, &1))) end
+    in_order(Enum.sort(for {app, _} <- tree, app not in others, reaches?.(reaches?, app), do: app), tree, [])
+  end
+
+  @doc false
+  def in_order([], _tree, done), do: Enum.reverse(done)
+
+  def in_order(todo, tree, done) do
+    {ready, rest} = Enum.split_with(todo, fn a -> Enum.all?(tree[a] || [], &(&1 not in todo)) end)
+    if ready == [], do: Enum.reverse(done) ++ todo, else: in_order(rest, tree, Enum.reverse(ready) ++ done)
   end
 
   @doc "The directory of a dependency, or nil."

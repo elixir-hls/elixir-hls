@@ -487,7 +487,7 @@ instance_bench("u32", "u32", bytes(range(12)))
 # ---- several ends on one port to the memory (SharedPort)
 import random  # noqa: E402
 
-from hls_litex_blocks import SharedPort  # noqa: E402
+from hls_litex_blocks import SharedPort, end_port  # noqa: E402
 
 
 class Crossbar:
@@ -611,6 +611,168 @@ def shared_out():
 
 
 run(dut, mem.serve(), give(0), give(1), give(2), shared_out())
+
+
+# ---- a memory behind AXI: a word is there when its response says so (`written`), addresses of more than 32 bits
+class Confirming:
+    """A shared write port's other side: commands and words taken apart from each other, a word in memory only when
+    `written` says so, late. `most`: how many were on their way at once."""
+    def __init__(self, port, seed=1, late=(20, 90)):
+        self.port, self.words, self.rand, self.late, self.most = port, {}, random.Random(seed), late, 0
+
+    @passive
+    def serve(self):
+        port, rand = self.port, self.rand
+        commands, data, waiting, t = [], [], [], 0
+        while True:
+            takes, takes_data = rand.random() < 0.8, rand.random() < 0.8
+            yield port.cmd.ready.eq(takes)
+            yield port.wdata.ready.eq(takes_data)
+            written = bool(waiting) and waiting[0][0] <= t
+            yield port.written.eq(written)
+            yield
+            if takes and (yield port.cmd.valid):
+                commands.append((yield port.cmd.addr))
+            if takes_data and (yield port.wdata.valid):
+                data.append((yield port.wdata.data))
+            if written:
+                _, addr, word = waiting.pop(0)
+                self.words[addr] = word
+            while commands and data:
+                waiting.append((t + rand.randint(*self.late), commands.pop(0), data.pop(0)))
+            self.most = max(self.most, len(waiting))
+            t += 1
+
+
+def confirmed(n, writes):
+    port = LiteDRAMNativePort("write", 47, 32)
+    port.written, port.writes = Signal(), writes
+    ports = [LiteDRAMNativePort("write", 47, 32) for _ in range(n)]
+    ends = [CPUOut(p) for p in ports]
+    dut = Module()
+    dut.submodules += [SharedPort(port, ports)] + ends
+    return dut, port, ends
+
+
+for n, writes in ((1, 64), (3, 64), (3, 4)):
+    dut, port, outs = confirmed(n, writes)
+    mem = Confirming(port, seed=n)
+    late = [True]
+    ended = {}
+
+    def confirmed_out(i, sizes):
+        # the same lower address for all: only the bits from 32 up tell them apart
+        yield outs[i]._base_high.storage.eq(8 + i)
+        for j, size in enumerate(sizes):
+            before = {a: v for a, v in mem.words.items() if a >> 30 == 8 + i}
+            yield from transfer(outs[i], 0x100, size)
+            ok = yield from wait_finished(outs[i], 20000)
+            got = [mem.words.get(((8 + i) << 30) + 0x100 + k) for k in range(size)]
+            fresh = got[0] is not None and (not before or got[0] != before[((8 + i) << 30) + 0x100])
+            check(f"confirmed, {n} ends, {writes} on their way: end {i}, transfer {j}, all there when finished",
+                  ok and fresh and got == list(range(got[0], got[0] + size)), (ok, got[:3]))
+        ended[i] = len(mem.words)
+
+    plans = [[1, 7, 40], [400], [3, 1, 20]][:n]
+    run(dut, mem.serve(), *[give(i) for i in range(n)], *[confirmed_out(i, sizes) for i, sizes in enumerate(plans)])
+    check("  never more on their way than allowed", 1 < mem.most <= writes, mem.most)
+    if n == 3:
+        check("  the short ones finish while the long one writes", max(ended[0], ended[2]) < ended[1], ended)
+
+
+# ---- a memory that answers late: `reads` of the port says how many words are asked for ahead
+def late_reads(n, reads):
+    """Clocks until n inputs have 400 words each from a memory 40 clocks away; the most words on their way."""
+    port = LiteDRAMNativePort("read", 24, 32)
+    if reads:
+        port.reads = reads
+    ports = [end_port(port) for _ in range(n)]
+    ins = [CPUIn(p) for p in ports]
+    dut = Module()
+    dut.submodules += [SharedPort(port, ports)] + ins
+    mem = Crossbar(port, {i: 0x1000 + i for i in range(400 * n)}, read=(40, 40), ready=1)
+    got, clocks, most, asked = [[] for _ in ins], [0], [0], [0]
+
+    @passive
+    def taken(i):
+        yield ins[i].source.ready.eq(1)
+        while True:
+            yield
+            if (yield ins[i].source.valid):
+                got[i].append((yield ins[i].source.data))
+
+    @passive
+    def count():
+        while True:
+            yield
+            clocks[0] += 1
+            asked[0] += (yield port.cmd.valid & port.cmd.ready) - (yield port.rdata.valid & port.rdata.ready)
+            most[0] = max(most[0], asked[0])
+
+    def go():
+        for i, end in enumerate(ins):
+            yield from transfer(end, 400 * i, 400)
+        for end in ins:
+            check(f"late reads, {n} inputs, reads {reads}: finished", (yield from wait_finished(end, 9000)))
+        check("  every word, in order", got == [[0x1000 + 400 * i + j for j in range(400)] for i in range(n)])
+
+    run(dut, mem.serve(), count(), *[taken(i) for i in range(n)], go())
+    return clocks[0], most[0]
+
+
+for n in (1, 3):
+    (slow, few), (fast, many) = late_reads(n, None), late_reads(n, 64)
+    check("  8 an input and 16 in all without it", few <= min(8 * n, 16), few)
+    check("  with it as many as the clocks of the latency, and no more than it says", 40 <= many <= 64, many)
+    check("  then nearly a word each clock", fast < 400 * n * 1.2 + 100 < slow, (fast, slow))
+
+
+# a port that joins words into transactions (`burst`): an engine's words come in a row
+def rows(burst):
+    port = LiteDRAMNativePort("read", 24, 32)
+    if burst:
+        port.burst = burst
+    port.reads = 64
+    ports = [end_port(port) for _ in range(2)]
+    ins = [CPUIn(p) for p in ports]
+    dut = Module()
+    dut.submodules += [SharedPort(port, ports)] + ins
+    mem = Crossbar(port, {i: i for i in range(1000)}, read=(20, 20), ready=1)
+    asked, got = [], [0, 0]
+
+    @passive
+    def watch():
+        for i in ins:
+            yield i.source.ready.eq(1)
+        while True:
+            yield
+            if (yield port.cmd.valid) and (yield port.cmd.ready):
+                asked.append((yield port.cmd.addr))
+            for i in (0, 1):
+                got[i] += (yield ins[i].source.valid)
+
+    def go():
+        # the second is a short one: it is not held up by the first's rows
+        yield from transfer(ins[0], 0, 400)
+        yield from transfer(ins[1], 500, 40)
+        check(f"rows, burst {burst}: the short one finishes", (yield from wait_finished(ins[1], 3000)))
+        check("  while the long one goes on", not (yield ins[0].finished.status))
+        check("  which finishes too", (yield from wait_finished(ins[0], 3000)))
+        check("  with every word", got == [400, 40], got)
+
+    run(dut, mem.serve(), watch(), go())
+    turns = [1]
+    for a, b in zip(asked, asked[1:]):
+        if b == a + 1:
+            turns[-1] += 1
+        else:
+            turns.append(1)
+    # while both ask: up to the short one's last word
+    return turns[:next(i for i, n in enumerate(turns) if sum(turns[:i + 1]) >= 80)]
+
+
+check("  without it a word each in turn", max(rows(None)[1:]) == 1)
+check("  with it 16 in a row and no more", max(rows(16)[1:]) == 16)
 
 
 # taking turns: two long inputs move together, neither waits for the other to finish

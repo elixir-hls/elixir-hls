@@ -46,11 +46,11 @@ defmodule EHLS.NIF.Module.Gen do
       # wrappers (their renamed Elixir is the function)
       exports =
         for {m, core, _} <- modules, defs = defs(core), e <- :cerl.module_exports(core), {f, a} = :cerl.var_name(e),
-            f not in [:module_info, :__info__, :__ehls_local__], not MapSet.member?(defs, {Lower.beam_name(f), a}),
+            f not in [:module_info, :__info__, :__ehls_local__, :__mix_recompile__?], not MapSet.member?(defs, {Lower.beam_name(f), a}),
             do: {m, f, a}
 
       load = fn m -> if not MapSet.member?(beam, m), do: core(m, ebin) end
-      # the defhls as typed C (cpu/calls/, elixir-hls-dev#247): those that can be, and the reasons of the others
+      # the functions of EHLS's types as typed C (cpu/calls/, elixir-hls-dev#247): those that can be, and the reasons of the others
       {typed, untyped} = calls(dir)
       # the build's register numbers, when its hardware pass wrote them (elixir-hls-dev#250)
       regs = regs(dir)
@@ -183,7 +183,7 @@ defmodule EHLS.NIF.Module.Gen do
       "#{inspect(mod)}: #{Enum.count(functions, &is_nil(&1.beam))} functions as C" <>
         if(typed > 0, do: " (#{typed} typed)", else: "") <> ", #{Enum.count(functions, & &1.beam)} in the BEAM" <> regs
 
-    # a defhls that stays term-level C: why it is not typed
+    # one of EHLS's types that stays term-level C: why it is not typed
     plain =
       for f <- functions, f.beam == nil, why = untyped[{f.mod, Lower.public_name(f.name), f.arity}] do
         "#{file}:#{f.line}: #{Lower.public_name(f.name)}/#{f.arity}: term-level C, not typed (#{why})"

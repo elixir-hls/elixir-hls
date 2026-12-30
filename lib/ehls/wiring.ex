@@ -1,8 +1,511 @@
 defmodule EHLS.Wiring do
-  @moduledoc false
+  @moduledoc ~S"""
+  The rules of the notation for pins, clocks and registers, in full. Begin with the guide,
+  [Elixir that describes hardware](describing_hardware.md), which explains the notation, and
+  [Often found in circuits](circuit_examples.md), which has small examples; this page has the rare options and the finer rules.
+
+  ## Levels and registers
+
+  A value, also called a level, is there at any time and has no `valid` or `ready`. In a hardware
+  `definstance`, `input(:name)` and `output(:name)` connect declared endpoints.
+  A pipe between levels forms a combinational path, including through a
+  compatible scalar function or a pure named level instance in the same module.
+
+  ```elixir
+  use EHLS, blocks: [{EHLS.GPIO, in: [src: "j5:0"], out: [dst: "j5:1"]}]
+
+  definstance loopback do
+    input(:src) |> output(:dst)
+  end
+  ```
+
+  With single-bit pins, `input([:a, :b])` returns a `u2` with `:a` at bit 0.
+  `output([:x, :y])` splits the word in the same order. A list may also hold endpoints wider than a bit,
+  each taking as many bits as it has. GPIO also accepts
+  `groups: [bus: [:a, :b]]` so the same input can be written as `input(:bus)`.
+
+  Use `reg(:sys, initial: 0)` for a register that updates every system clock. It returns to `initial:` while
+  its domain is in reset; with `reset: false` it stays outside the reset and keeps capturing, `initial:` being
+  only its value at power-on. In a domain with a reset, `reset: false` takes a value (an input, say), not a clocked
+  signal, whose availability starts again after each reset; in a domain without one every register is so already. Registers at the pads are often written so: the first clock out of reset then
+  already sees what the external device did in the last clock of the reset.
+  A physical GPIO input can change at any time relative to the system clock.
+  `input(:src) |> sync(:sys)` passes a single-bit level through two flip-flops
+  in series, both clocked by `:sys`. This reduces the risk of metastability
+  propagating to downstream logic. The result is a clocked `u1` in `:sys`, ready to connect to a clocked operation. To cross a multi-bit word coherently, use a protocol that transfers it as a word.
+
+  ```elixir
+  definstance button_events do
+    synced = input(:src) |> sync(:sys)
+    sampled = ticks(1_000) |> sample(synced)
+    changes(sampled, :both) |> EHLS.PubSub.broadcast(:button)
+  end
+  ```
+
+  `sample` captures the level at each tick on the system clock and holds it
+  between ticks. `changes` uses the first available sample as a baseline and
+  turns later transitions into stream elements. A physical input must be
+  synchronized before edge detection. While the stream stalls, the offered
+  word stays stable and later edges are coalesced into the latest pending
+  level. The existing stream stages `sample(:src)` and
+  `pin_out(:dst)` retain their behavior.
+
+  ## Clocked circuits
+
+  `to_clocked(:sys)` treats a value already synchronized to `:sys` as a clocked signal. The signal passes through without an added register. A clocked signal carries a value every cycle and has no valid/ready handshake.
+
+  ```elixir
+  @spec delay_bit(u1, u1) :: {[u1], u1}
+  def delay_bit(bit, previous) do
+    {[previous], bit}
+  end
+
+  definstance clocked_gpio, on: :fpga do
+    input(:src)
+    |> sync(:sys)
+    |> transform(0, &delay_bit/2, initial: 1)
+    |> output(:dst)
+  end
+  ```
+
+  `transform(state_initial, &step/2, initial: output_initial)` computes `{[output], next_state}` in combinational logic and registers both on every clock edge. The output reset defaults to zero. In the example, the synchronized bit takes two edges to reach the output: one to enter the state and one to enter the output register. In a chain, each transform reads the previous stage's output from before the edge. `output/1` wires that result directly. Scalar and tuple inputs, state and outputs are supported.
+
+  ### Combinational outputs (Mealy)
+
+  With `output: :comb`, only the state is registered: the output is computed from the current input and the current state in the same cycle, as the function returns it (a Mealy machine). Use it when an output must answer an input without a clock of delay, such as releasing a bus in the cycle its other side takes it. When the input is always available (input endpoints and what is built from them, no `sync(:sys)` or `sample` waiting for startup), a field of the state returned as it is comes out of the state register itself, with no logic in between, so it can still be placed in an I/O register; an input that becomes available later puts a multiplexer for `initial:` in front of the output. In reset the state returns to its initial value and the output follows from it. Until the input is available (after `sync(:sys)`, say) the output is `initial:`.
+
+  ```elixir
+  @spec step({u1, u1}, u1) :: {[u1], u1}
+  def step({dir, req}, owned) do
+    drive = if owned == 1 and dir == 0, do: 1, else: 0
+    {[drive], if(dir == 1, do: 0, else: req ||| owned)}
+  end
+
+  input_pair |> transform(0, &step/2, output: :comb) |> output(:drive)
+  ```
+
+  ### Resets and initial values
+
+  After each system reset is released, downstream operations that use startup availability wait for two system clock edges before consuming the output of `sync(:sys)`. `sample` makes its output available after the first tick that captures an available input. On a clocked signal, `reg(:sys)` and `transform` hold their initial values until they can capture the input and make their outputs available on that edge. This startup condition stays satisfied until reset. A plain value register still captures on every edge, and `output/1` always drives the current value, including the initial value.
+
+  With `reset: false` (`transform(init, &step/2, reset: false)`) the state, and the output register of a registered output, stay outside the domain's reset: `init` is only their value at power-on, and in reset the step goes on as outside it, as long as its input is available. With inputs that are always available (input endpoints and what is built from them) that is through reset too, so what a reset clears is written in the step, with the reset signal as an input: a circuit that clears some of its registers in reset and keeps the others, such as a frame counter that survives the reset of the sender, is one step function. An input that waits for startup (`sync(:sys)`, `sample`) is not available in reset and again until it settles: the state holds meanwhile, and an `output: :comb` output is `initial:`. It combines with `output: :comb`.
+
+  ```elixir
+  @spec step({u1, u1}, {u1, u16}) :: {[u16], {u1, u16}}
+  def step({rst, tick}, {busy, count}) do
+    # rst clears busy only; count runs on through it
+    {[count], {if(rst == 1, do: 0, else: busy ||| tick), count + tick &&& 0xFFFF}}
+  end
+
+  {input(:rst, clock: :ulpi), input(:tick, clock: :ulpi)}
+  |> to_clocked(:ulpi)
+  |> transform({0, 0}, &step/2, output: :comb, reset: false)
+  |> output(:count)
+  ```
+
+  ### Register optimization
+
+  The state registers are not necessarily as wide as the declared types. The compiler analyses the step function: starting from the initial state, it finds the range of values each state field can take for any input, and narrows the register to the bits that range needs. A counter that loads `@reload` and counts down to zero, for example, takes the width of `@reload` even when declared `u32`. A field of which only the low bits are read, such as an address whose outputs carry only its low bits, narrows to the bits read. A field used in a comparison, or whose range cannot be established, keeps its declared width. The step's circuit, the input and output types and the behaviour seen from outside stay the same.
+
+  A setting fixed per build, such as the system clock frequency, is a constant to this analysis when it is an integer module attribute. Built again with another setting, the widths are computed again.
+
+  ```elixir
+  @sys_clk String.to_integer(System.get_env("SYS_CLK", "50000000"))
+  @poll_reload div(@sys_clk, 200) - 1
+  ```
+
+  `<circuit>.state.log` in `EHLS_OUT_DIR` gives each field's width and why (its range of values, the low bits read). To compare, build with `EHLS_NARROW_STATE=0` for the declared widths.
+
+  The [clocked SPI example](https://github.com/elixir-hls/elixir-hls/blob/main/examples/clocked_spi.ex) uses a clocked transform to drive GPIO directly. It sends the fixed byte `0xA6` MSB first in SPI mode 0. CS idles high, SCK idles low, and each bit takes two system clocks. Hold `start` high to request one transfer and bring it low to re-arm.
+
+  A step often returns part of its next state as its output, as `{{next_cs, next_sclk}, {next_cs, next_sclk, count}}`. Then the output register and the state register would hold the same bits. When the circuit is built, a flip-flop is shared by register bits that always hold the same value. Those bits have the same clock and the same update condition. Their initial values are equal, and their next values are the same bit. CIRCT's result tells which bits of the step's result are the same. This applies to every register of the wiring: `transform`, `reg`, events and samples. It also applies across different stages. A bit whose initial value differs keeps its own flip-flop, and `sync` and `cdc` synchronizers are never shared. Sharing is on by default. Turn it off with `config :elixir_hls, merge_registers: false` or `EHLS_MERGE_REGISTERS=0`. The circuit behaves the same either way, only the number of flip-flops differs.
+
+  ## Signal conversion
+
+  ### Conversion to a level
+
+  `clocked |> to_value()` changes the connection kind from a clocked signal to a value for downstream operations. The same signal passes through with its startup availability and no added register. A subsequent `reg(:sys)` uses the ordinary value-register behavior. Use `synced |> to_value(on: ticks(1_000), initial: 0)` to capture on a tick and hold between captures. That form returns a value whether its source is a value or a clocked signal.
+
+  On a `:sys` signal, `sync(:sys) |> to_value() |> to_clocked(:sys)` has the same signal, latency, and startup behavior as `sync(:sys)` alone.
+
+  An FPGA stream can end in `words |> to_value(type: :u8, initial: 0)`. Declare a scalar type up to 32 bits or a tuple of such fields. The upstream element type must be known so the compiler can check that the value fits. The result drives the initial value at reset and then holds the most recently accepted element. Transfer happens on valid/ready. Pipeline reset restores the initial value.
+
+  ### Edge detection
+
+  Use `to_event(on: :change)` on a synchronized value or clocked signal to emit its new value when it changes. For a `u1` input, `:rising` and `:falling` select one edge. The first available input establishes the baseline. An event can occur on consecutive cycles and has no handshake. `to_value(initial: 0)` holds the latest event payload and drives the initial value before the first event.
+
+  ```elixir
+  input(:src)
+  |> sync(:sys)
+  |> to_event(on: :change)
+  |> to_value(initial: 0)
+  |> output(:dst)
+  ```
+
+  ### Event FIFO
+
+  Use `event |> to_stream(buffer: 16, overflow: :drop)` to enqueue event payloads in a FIFO. The stream uses valid/ready and delivers queued payloads in order. When the FIFO cannot accept an incoming event, that event is dropped. The pipeline reset clears the FIFO together with the stream links. Bind the resulting stream to a variable before passing it to a stage such as `zip`. Event payloads may be scalars up to 32 bits or tuples of such fields.
+
+  Use `clocked |> to_stream(when: &selected/1, buffer: 16, overflow: :drop)` to select cycles from a clocked signal. The module's predicate takes the payload type and returns `u1`. Once the input is available, every cycle with a result of `1` offers its payload to the same FIFO. Consecutive matching cycles can offer identical values.
+
+  ### Detecting handshakes
+
+  Use `words |> to_clocked(:sys, type: :u8, initial: 0)` to feed a clocked `transform` whose step accepts `{valid, payload} :: {u1, u8}`. The bridge registers both fields together. When no element is accepted, valid is zero and the payload holds its most recent value. On reset, valid is zero and the payload returns to the initial value.
+
+  Use `words |> to_event(on: :accept, type: :u8)` for an event on every acceptance. Consecutive transfers with identical payloads each produce an event. Both conversions accept statically typed streams with scalar fields of up to 32 bits.
+
+  The example drives a GPIO group with the low two bits of the tick count. After startup the transform runs on every clock edge. It updates its state only when `valid` is high, so the pins hold their levels between ticks.
+
+  ```elixir
+  defmodule ClockedCounter do
+    use EHLS, blocks: [{EHLS.GPIO,
+      out: [led0: "j5:0", led1: "j5:1"],
+      groups: [leds: [:led0, :led1]]}]
+
+    @spec low_bits(u32) :: u2
+    def low_bits(word), do: word &&& 3
+
+    @spec step({u1, u2}, u2) :: {[u2], u2}
+    def step({valid, word}, held) do
+      next = if valid == 1, do: word, else: held
+      {[next], next}
+    end
+
+    definstance counter, on: :fpga do
+      ticks(1_000)
+      |> map(&low_bits/1)
+      |> to_clocked(:sys, type: :u2, initial: 0)
+      |> transform(0, &step/2, initial: 0)
+      |> output(:leds)
+    end
+  end
+  ```
+
+  ## ROM and RAM
+
+  ### Block ROM
+
+  A clocked `transform` or a combinational function can read a table with `Enum.at(@t, i)`. Keep the index within the table: past the last entry Elixir gives `nil`, and the circuit something else. A small table becomes logic, with one select per entry. A large one, of 64 entries and 1024 bits or more, such as an image, goes into block RAM where a clocked step reads it at one field of its state:
+
+  ```elixir
+  @art_file Path.expand("../priv/panel_art.mem", __DIR__)
+  @external_resource @art_file
+  @art EHLS.Data.read!(@art_file, width: 32, depth: 600)
+
+  @spec draw(u1, {u10, u9}) :: {[u32], {u10, u9}}
+  def draw(_tick, {pos, x}) do
+    {[Enum.at(@art, pos)], {if(pos == 599, do: 0, else: pos + 1), x}}
+  end
+
+  definstance panel, on: :fpga do
+    input(:tick) |> sync(:sys) |> transform({0, 0}, &draw/2) |> output(:word)
+  end
+  ```
+
+  `EHLS.Data.read!` reads a file of hex words when the module compiles. A missing file, a token that is not a hex word, a word wider than `width:` bits, and a word count that differs from `depth:` all stop the build. A relative path is resolved from the current directory, which in a build for a board need not be the project's root: write the path from the source file, `__DIR__`.
+
+  In block RAM, the step reads the values at one field of the state: in `Enum.at(@art, pos)`, `pos` is part of the state as the step receives it. A block RAM read takes its address at a clock edge, and the address register holds what the state field holds. The step therefore sees the same words at the same clocks as with the values in logic, and no stage is added. With an index computed in the step, such as `Enum.at(@art, pos + 1)`, or reads at two fields (the block RAM has one read port here), the table stays in logic, and `mix ehls.compile` says why: keep that index in the state instead. `@ehls block_ram: :art` beside the table asks for block RAM whatever its size, and stops the compile where it cannot be. A combinational function has no clock for a memory's read, so its tables are logic. The backend emits the values as a synchronous-read memory with initial contents, the same form as LiteX's own memories, and the synthesis tool maps it to block RAM. Check the placement in the synthesis report.
+
+  ### Memories (RAM)
+
+  Values are written while the circuit runs and read later, as in a buffer that keeps the data that came in.
+
+  A clocked step can keep a buffer in its state as a tuple, `tuple(u8, 64)`, read with `elem` and written with `put_elem`. On the CPU it is a plain Elixir tuple. In the circuit a small one is registers, and a large one, of 64 elements and 1024 bits or more, goes into block RAM where the step uses it as a memory can (below), the values the same either way:
+
+  ```elixir
+  @spec step({u1, u8, u8}, {u8, tuple(u8, 256)}) :: {[u8], {u8, tuple(u8, 256)}}
+  def step(w, {pos, buf}) do
+    {we, wa, d} = w
+    word = elem(buf, pos)
+    buf2 = if we == 1, do: put_elem(buf, wa, d), else: buf
+    {[word], {pos + 1 &&& 255, buf2}}
+  end
+
+  definstance fifo, on: :fpga do
+    # writes: a clocked {we, addr, data}
+    writes |> transform({0, Tuple.duplicate(0, 256)}, &step/2, reset: false) |> output(:word)
+  end
+  ```
+
+  A reset does not clear a block RAM. So a tuple goes there only where a reset leaves the state as it is, with `reset: false` or in a domain without a reset. Elsewhere it stays in registers, which a reset takes back to the initial value.
+
+  The other conditions for block RAM:
+
+  * The number of elements is a power of two, and they are integers of one type.
+  * The step reads at a field of its state as it receives it, `elem(buf, pos)`, of an unsigned type that fits the number of elements. An index computed in the step does not do: keep it in the state.
+  * Each path through the step makes at most one `put_elem`, and every read sees the tuple as it came in. Give a written version a new name (`buf2`) that nothing else in the step uses.
+  * The next state is a tuple of its parts with the memory in its own place, `{word, {pos + 1, buf2}}`, in the step's last expression or in variables and branches that it gives.
+  * The initial state is written as its parts, `{0, Tuple.duplicate(v, n)}`, a literal tuple or an attribute in the memory's place: its content at power-on.
+
+  `mix ehls.compile` says which large tuple is not in block RAM, and why. To choose by hand, mark that part of the initial value: `{0, block_ram(Tuple.duplicate(0, 32))}` puts a small one there and stops the compile where that cannot be, `{0, registers(Tuple.duplicate(0, 256))}` keeps a large one in registers. On the CPU both are the value itself.
+
+  ### Memory shared with the CPU
+
+  A block package written in elixir-hls (`circuits/0`) can have a memory in common with the CPU, for packet buffers and the like. The package declares it in `endpoints/1`, with the side the CPU takes: `:w`, the CPU writes and the circuit reads; `:r`, the circuit writes and the CPU reads.
+
+  ```elixir
+  def endpoints(_options),
+    do: %{tx_buf: {:memory, :w, :u8, 512},
+          rx_buf: {:memory, :r, :u8, 512, at: 0x800},
+          start: {:register, :w, 1},
+          done: {:register, :r, 1}}
+  ```
+
+  The package's circuits use it by name, with clocked signals. This form is to be removed after 0.4.0, when circuits too will use a shared memory by way of an `Agent`; the new form is not decided yet. Until then nothing arbitrates between the CPU and the circuit:
+
+  ```elixir
+  word = read(:tx_buf, at)                 # the element at `at`, a clock after it
+  write(:rx_buf, at, data, when: we)       # data to `at`, in the clocks `we` is 1; a line of its own
+  ```
+
+  Without `when:`, `write` writes in every clock. What goes with a word read is a clock behind its address too: `pos |> reg(:sys)` is the number of the word that `read(:tx_buf, pos)` gives.
+
+  The circuit can be in any domain, all the signals of a `read` or a `write` in one; the memory has one port there and another in `:sys` for the CPU. Nothing is written while the domain is in reset. The content is zeros at power-on and stays through resets. The CPU sees a memory as 32-bit words, with the elements packed little-endian. The memories sit in the package's Wishbone window `<gateware>_mem`. Each is at its `at:` offset. Without one, it goes at the lowest free offset aligned to its size, in order of name. Over the bus, a CPU write to a `:w` memory writes the whole word if any byte select is set, and nothing if none is. A memory has a power-of-two number of elements, at least two and at least one 32-bit word. A word belongs to one side at a time, handed over through the package's registers. For example, the CPU writes `tx_buf` before it sets `start`, and reads `rx_buf` once `done` is set. If both sides use the same word at once, the result is undefined. Each memory is read or written at one place of the circuits.
+
+  The CPU has it with `EHLS.Memory.of(package, name)`. It is made in an `Agent` and used with `read` and `write`, as a memory of the board is ([Memory](syntax_and_rules.md#board-memory)):
+
+  ```elixir
+  Agent.start_link(fn -> %{tx: EHLS.Memory.of(USBHost, :tx_buf), rx: EHLS.Memory.of(USBHost, :rx_buf)} end, name: Buffers)
+
+  Agent.update(Buffers, fn m ->
+    EHLS.Memory.write(m.tx, [{0, 3}], [[0x2D, 0x00, 0x10]])
+    m
+  end)
+
+  Agent.get(Buffers, &EHLS.Memory.read(&1.rx, [{0, 3}]))
+  ```
+
+  `of` only says where the memory is and reads nothing. The other elements of a word that is written stay as they are. A place outside the memory, a value outside its element type and a `write` to an `:r` memory raise `ArgumentError`.
+
+  ## Package endpoints
+
+  ### Sinks and ports
+
+  A block package written in elixir-hls can also take an application's stream, and share levels with the application's circuits without the CPU. Both are declared in `endpoints/1`, which may depend on the package's options.
+
+  ```elixir
+  def endpoints(_options) do
+    %{leds_out: {:sink, :u64}, start: {:port, :in, 1}, lamp: {:port, :out, 1}}
+  end
+  ```
+
+  The application's pipeline ends in the sink, `... |> leds_out()`. In the package's circuits `input(:leds_out)` is an event in `:sys`, one for each value that arrives, two equal ones in a row too. The circuit says what it does with them:
+
+  ```elixir
+  input(:leds_out) |> to_value(initial: 0)                    # the last value, 0 until the first after the SoC's reset
+  input(:leds_out) |> to_clocked(:sys, initial: 0)            # {valid, value}, valid 1 for one cycle a value
+  input(:leds_out) |> to_stream(buffer: 16, overflow: :drop)  # a stream, of up to 32 bits a field
+  ```
+
+  The type is the one in `endpoints/1`, so `type:` is not given: an integer of up to 64 bits, or a tuple of fields of up to 32 bits, whose `initial:` is a tuple too. The value `to_value` holds is kept while the pipeline is stopped. At most one pipeline ends in a sink, and nothing comes after it. The sink takes a value a cycle and does not wait for the circuit: one that is busy with the last value keeps the next, or loses it.
+
+  A port is one level in `:sys`. Its direction is the application's. On `:in`, the package's circuits drive it with `output(:start)` and the application's circuits read it with `input(:start)`; on `:out` it is the other way round, as `input(:start) |> output(:lamp)` in the application. One side drives a port, and it is 0 if nothing does. The reading side sees the value one cycle later: the port is registered there, so two ports driven from each other across the package's edge make no combinational loop. A touch switch of a panel is an `:in` port, its LED an `:out` one.
+
+  ### Sources with backpressure
+
+  A package's source (`{:source, type, buffer: n}` in `endpoints/1`) gives the application's pipeline what its circuits output to it, through a FIFO `n` deep. A word that comes while the FIFO is full is dropped. With `ready:` the source makes the circuits wait instead (backpressure), as a receive path that may not lose a byte needs:
+
+  ```elixir
+  def endpoints(_), do: %{iq: {:source, :u8, buffer: 1024, ready: :iq_ready}}
+  ```
+
+  The circuits read `input(:iq_ready)`, which is 1 while the source takes a word. A word goes in only in a cycle where the circuits offer it and `iq_ready` is 1, so they hold the word until then: valid / ready, the valid as `when:`. `when:` takes a predicate of the output, or a `u1` signal of the same clock, such as a valid beside the data:
+
+  ```elixir
+  clock_domain(:ulpi, clock: :ulpi_clk)
+  offer = input(:iq_ready, clock: :ulpi) |> to_clocked(:ulpi) |> transform(initial, &engine/2, output: :comb)
+  offer |> data() |> output(:iq, when: offer |> valid())
+  ```
+
+  The definstance that outputs to the source reads `ready`, in the domain of the output, and offers a clocked signal with `when:` (an event is gone the next cycle, it cannot wait). The output may be in another clock domain than `:sys`; the source's FIFO then crosses to `:sys`. While the pipeline that takes the source is stopped, or when no pipeline does, the source takes every word and drops it, so the circuits never stand still for a stopped application. One pipeline takes a source that waits. A stream to the CPU from it needs no `overflow: :drop`.
+
+  A FIFO that crosses clocks has no reset. After a stop of the pipeline it takes no words once the stop reaches the circuits' clock, and it is emptied; the stop is through (the next start waits for it) once it is empty, and the start after a reset of `:sys` begins only then too, so the stream gives only words offered after its start (a start after a stop that timed out does not empty the pipeline's links). The start reaches the circuits' clock a few of its cycles later; the words offered before that are dropped as while stopped. This needs the circuits' clock running. While the circuits' domain is in reset, `ready` is 0 and nothing goes in, so a step that keeps its state through the reset (`reset: false`) holds its word; the words already taken stay. (A source no pipeline takes keeps `ready` at 1: every word dropped, in a reset too.)
+
+  ### Internal signals (wires)
+
+  A package's circuits can be several definstances joined by wires, as Verilog modules are joined by nets: `{:wire, width}` in `endpoints/1`, 1 to 64 bits. One definstance drives a wire with `output(name)`, others read it with `input(name, clock: c)` (`input(name)` in `:sys`), in the same cycle: nothing is put between them. Only the package's own circuits see its wires.
+
+  ```elixir
+  def endpoints(_), do: %{k: {:wire, 8}, ack: {:wire, 1}, seen: {:wire, 8}}
+
+  # (in the package's circuits)
+  @spec ask(u1, u8) :: {[u8], u8}
+  def ask(ack, k) do
+    if ack == 1, do: {[k], k + 1 &&& 255}, else: {[k], k}
+  end
+
+  @spec answer(u8, u8) :: {[{u1, u8}], u8}
+  def answer(k, seen) do
+    if k != seen, do: {[{1, seen}], k}, else: {[{0, seen}], k}
+  end
+
+  definstance asker, on: :fpga do
+    input(:ack) |> to_clocked(:sys) |> transform(0, &ask/2, output: :comb) |> output(:k)
+  end
+
+  definstance answerer, on: :fpga do
+    input(:k) |> to_clocked(:sys) |> transform(255, &answer/2) |> output([:ack, :seen])
+  end
+  ```
+
+  Here `k` comes from the asker's state in the same cycle, and `ack` is 1 in the cycle after the answerer sees a new `k`: `k` goes 0, 0, 1, 1, 2, ... from the reset.
+
+  The driver gives a signal synchronous to its clock: a step's output, a synchronized pin, another wire (`to_clocked` takes the same). Its readers are on the same clock: in each definstance a domain whose `clock:` is the same pin (their resets may differ). A wire is no clock or reset of a domain. A wire read by a circuit is driven by one, and a wire nobody reads is allowed.
+
+  A loop through wires needs a register in it, judged by the steps' logic: a field of an `output: :comb` step's output follows its input in the same cycle only if the function computes it from the input. Above, `ask/2` returns `k` from its state in both branches, so the answerer may take `output: :comb` too. With `ask_now/2`, whose output is the new count (`if ack == 1, do: {k + 1, k + 1}, else: {k, k}`), and both with `output: :comb`, the build stops: `the wires ack -> k -> ack of ... make a loop in one cycle`. A function of several wires follows those its logic computes each field from, as a step does. The check goes by wires and fields, not bits: a field computed from some bits of a wider one follows all of it, and a wire follows every wire any of its bits comes from. Where that makes a loop the bits do not, split the wire into wires of their own.
+
+  ### Pins and I/O buffers
+
+  A package written in elixir-hls has its own pins, for a chip on the board that its circuits talk to directly: `endpoints/1` declares them, and its circuits read and drive them. Only the package's own circuits see them.
+
+  ```elixir
+  def endpoints(_) do
+    %{ulpi_clk: {:clock, "j4:7", 16.667},
+      dir: {:pins, :in, "j4:5", timing: [clock: :ulpi_clk, min: 1.5, max: 5.5]},
+      stp: {:pins, :out, "j4:0", timing: [clock: :ulpi_clk, setup: 5.5, hold: 0.5]},
+      data: {:bus, ["j5:0", "j5:1", "j5:2", "j5:3", "j5:4", "j5:5", "j5:6", "j5:7"], enable: :data_oe,
+             timing: [clock: :ulpi_clk, min: 1.5, max: 5.5, setup: 5.5, hold: 0.5]}}
+  end
+  ```
+
+  * `{:pins, :in | :out, pins, opts}`: one pin or a list (a level of their bits, the first the lowest). The circuits read an input with `input(name, clock: c)` and drive an output with `output(name)`; an output no circuit drives is 0. Options: `io_standard:` (`"LVCMOS33"` by default), an input's `pull:` (`:up`, `:down`, `:none`) and `timing:`.
+  * `{:bus, pins, enable: e}` (and the options): pins both ways. `input(name, clock: c)` reads the pins; `output(name)` gives the data, and `output(e)`, an endpoint of one bit the bus declares, its enable: the pins are driven with the data while it is 1 and let go while it is 0 (it is an input while no circuit drives it). The two are ends of their own, so a step can let go of the bus in the cycle the other side asks for it (as a ULPI link does on `dir`).
+  * `{:clock, pin, period_ns}`: a clock from the pin, for `clock_domain(:ulpi, clock: :ulpi_clk)`. The SoC backend constrains its period and makes it asynchronous to the other clocks: the circuits cross from its domain with `cdc`. A clock pin is no level, and other pins are no clock.
+
+  `timing:` says when the chip's pins change, against a clock pin of the package, in ns: for an input the window after the clock's edge in which it arrives (`min:` / `max:`, the chip's clock-to-output and the board's skew), for an output the setup and hold time the chip needs (`setup:` / `hold:`). The SoC backend turns them into the I/O constraints of the build and puts those paths in the timing report (with elixir-hls' Gowin device backend, which writes them into the build's SDC and there checks that no other port takes a pad's ball and no clock the toolchain knows has a clock pin's name; SDC lines a board writes itself it does not read), so the report shows whether the pads meet the chip. A pin with `timing:` is read and driven in the domain of that clock, in the same cycle when the protocol needs it (a pin to a register or to another pin, the paths the timing report checks against the chip's). Taken straight into `cdc`, it is synchronized as an asynchronous input, and its `timing:` constrains nothing.
+
+  ## Verilog modules
+
+  Some parts of a chip only its primitives can do: a PLL, a serializer at 1 Gbps, a differential input buffer. A package
+  writes those in Verilog and places them beside its circuits with `verilog/1`, as a Verilog designer instantiates a
+  vendor primitive in a top module. The module's ports go to the package's endpoints: wires to and from its circuits,
+  pads it alone uses, a clock it drives, and the board's clock.
+
+  ```elixir
+  def endpoints(_) do
+    %{bclk: {:clock, :module, 16.667},
+      dx: {:pads, [p: "j4:0", n: "j4:4"], io_standard: "LVCMOS33D", drive: 8, diff_termination: :off},
+      rx: {:wire, 8},
+      tx: {:wire, 8}}
+  end
+
+  def verilog(_) do
+    %{phy: %{module: "my_phy", sources: [Path.expand("../gateware/my_phy.v", __DIR__)],
+             ports: %{clk_ref: {:in, {:clock, :board, 50_000_000}}, clk_out: {:out, :bclk},
+                      rx_data: {:out, :rx, clock: :bclk}, tx_data: {:in, :tx},
+                      dx_p: {:inout, {:pads, :dx, :p}}, dx_n: {:inout, {:pads, :dx, :n}}},
+             sdc: ["create_clock -name phy_clk -period 16.667 [get_pins {{instance}/u_div/CLKOUT}]"]}}
+  end
+  ```
+
+  * `{:pads, pins, opts}`: pins handed to a module port as they are; the module has their I/O buffers. A keyword list
+    of pins is one resource's subsignals, a differential pair. Besides `io_standard:` and `pull:`, `drive:` (mA),
+    `vccio:` and `diff_termination: :off`, which the device backend turns into its own constraints (Gowin's
+    `DIFF_RESISTOR=OFF` only on balls of banks that have the termination). The circuits do not read or drive them.
+  * `{:clock, :module, period_ns}`: a clock a module port drives (`{:out, :bclk}`), for `clock_domain(:b, clock:
+    :bclk)`, asynchronous to the other clocks. Its constraint is the module's: its `sdc:` lines, `{instance}` standing
+    for the module's instance in the Verilog (`<gateware>_<name>`).
+  * A wire the module drives names the clock it changes on (`{:out, :rx, clock: :bclk}`): the circuits read it in that
+    domain, as a wire a circuit drives. A wire it reads is driven by a circuit. Its outputs are taken as registered.
+  * `{:in, {:clock, :board, hz}}` is the board's clock (the platform's default clock), checked to be `hz`; `mix
+    ehls.verilog --soc` makes it a top port `board_clk`, with the modules' sources in `sources.txt`.
+
+  ## Clock domain crossing (CDC)
+
+  ### Tuples and clock domains
+
+  A clocked `transform` and a combinational function can carry nonempty tuples, including nested tuples. Initial state and output literals follow the declared shape. An explicit zero also clears every field. Grouped GPIO outputs pack the first field into the least-significant bits, then pack each remaining field in order. For stream conversions, each scalar field is at most 32 bits. Declare a tuple stream type with, for example, `type: {:u8, :s16}`.
+
+  Writing `{a, b}` (or `{a, b, c, ...}`, nested as needed) in a hardware `definstance` puts values of one clock domain side by side in a tuple, the first field in the least-significant bits. The tuple is clocked when every field is clocked in the same domain, and available when every field is. An integer that never changes is a level written with its type, as an argument of an instance: `7500 :: u16`, `{0, 0} :: {u1, u7}`, `@cycle :: u16`. A constant (such an integer, a function of constants, a tuple of them) is in every domain: a field of a tuple of any domain's signals, changing neither the tuple's clock nor its availability; `to_clocked(:dev)` or `reg(:dev)` of one is in `:dev`; it drives a pin or a wire read on any clock, and serves as `when:`. It crosses nothing: `cdc` of a constant is an error. A value that does not fit its type is an error. Bound to a name, `cycle = 7500 :: u16` (Elixir reads it as `(cycle = 7500) :: u16`, the wiring as the constant bound); before a pipe, in parentheses: `(7500 :: u16) |> widen()`. A step of several inputs takes them this way, matched by a tuple pattern:
+
+  ```elixir
+  {{input(:dir, clock: :ulpi), input(:nxt, clock: :ulpi), input(:data, clock: :ulpi)},
+   {input(:tx_valid, clock: :ulpi), input(:tx_data, clock: :ulpi)}}
+  |> to_clocked(:ulpi)
+  |> transform(initial, &link/2, output: :comb)
+  |> output([:data_o, :data_oe, :tx_ack])
+  ```
+
+  A tuple given to a list with endpoints wider than a bit is checked field by field: each top-level field (or each scalar) must be as wide as its endpoint. Over single-bit pins a tuple spreads by its packed bits, as over a group. No endpoint may be driven twice, also through a group in the list. Fields from different domains stop the compile; cross them with `cdc` first.
+
+  An event in the same domain can become a clocked pair with `event |> to_clocked(:sys, initial: 0)`. Its payload type comes from the event.
+
+  ### External clocks and timing constraints
+
+  ```elixir
+  defmodule ExternalCapture do
+    use EHLS, blocks: [{EHLS.GPIO,
+      in: [aux_clk: "j5:0", aux_reset: "j5:1", d0: "j5:2", d1: "j5:3"],
+      out: [q0: "j5:4", q1: "j5:5"],
+      groups: [aux_data: [:d0, :d1], captured: [:q0, :q1]]}]
+
+    definstance capture, on: :fpga do
+      clock_domain(:aux, clock: :aux_clk, reset: :aux_reset)
+
+      input(:aux_data, clock: :aux)
+      |> to_clocked(:aux)
+      |> cdc(:sys, mode: :snapshot)
+      |> output(:captured)
+    end
+  end
+  ```
+
+  `clock_domain` declares a clock within the enclosing `definstance`: `clock:` is a single-bit input endpoint, and so is `reset:`, which is optional. The reset is active high. An input is taken as it comes and must be synchronous to its domain. A level of `:sys` (a register the CPU writes, a package's port; not a `written:` event, a pulse) is synchronized for it, together with the SoC's reset, by the platform's reset synchronizer (LiteX's `AsyncResetSynchronizer`): released on the domain's own clock a few edges later (two on Gowin). Where the platform's lowering asserts it at once (Gowin's), the domain is in reset from the first edge of its clock even when that clock was stopped meanwhile (a device that stops its clock while the CPU holds it in reset); a platform without that lowering cannot build such a domain. A domain without a reset (`clock_domain(:aux, clock: :aux_clk)`) suits one that only has, say, a memory port or pad registers: its registers and the state of its `transform`s only have their power-on values, as with `reset: false` (and `reset: true` there is an error). `reset(:aux)` reads a domain's reset as a level of one bit in that domain, 1 while the domain is in reset, as the domain has it (synchronized with the SoC's reset, for a level of `:sys`): a step with `reset: false` that keeps some of its state through a reset can clear the rest itself, `{input(:tick, clock: :aux), reset(:aux)} |> to_clocked(:aux) |> transform(0, &step/2, reset: false)`. The state takes the level at its clock's edges, as any input, when the step's inputs are available in reset (an input waiting for its startup, a `cdc`'s for one, holds the step, its `output: :comb` output at its `initial:` value; otherwise that output follows the level at once): a reset that comes and goes while the clock is stopped clears nothing (a domain reset by a level of `:sys` is held in reset until its clock is back). A reset from a level of `:sys` is asserted at once, at any time against the domain's clock, and released on it: at the edge it arrives near, a step with `reset: false` may take its next state from either side of it, field by field, as the hand-written partial resets on such a synchronizer do. From the second edge in reset on, every field is cleared together. `reset(:sys)` is the SoC's reset; a domain without a reset has none to read. A snapshot or an event FIFO (`cdc` with `mode: :snapshot` or `:fifo`) needs both its domains with a reset or both without, as its two sides are reset together (below); `mode: :bit` crosses between any two. Using `input(..., clock: :aux)` declares that the input meets that domain's timing. For `:sys`, the port provider must already declare the input synchronous, or the wiring must use `sync(:sys)`. Set clock and I/O timing constraints for the wiring in the board project (a package's own pins carry them: see Pins and I/O buffers).
+
+  The pin assignments are examples. Check the board schematic and place `aux_clk` on a suitable clock input. This SDC illustrates a 50 MHz clock and an input arrival window of 1–4 ns at the FPGA. Use the generated top-level port names and derive the delay bounds from the external device and board delays. In the post-route report, verify clock recognition and setup and hold timing at the external inputs. Apply the board toolchain's CDC constraints, including the requirements for Gray-coded FIFO signals.
+
+  ```tcl
+  create_clock -name aux_external -period 20.000 [get_ports {ehls_gpio_aux_clk}]
+  set aux_inputs [get_ports {ehls_gpio_d0 ehls_gpio_d1 ehls_gpio_aux_reset}]
+  set_input_delay -clock aux_external -min 1.000 $aux_inputs
+  set_input_delay -clock aux_external -max 4.000 $aux_inputs
+  ```
+
+  | What to cross | Operation | Transfer behavior |
+  |---|---|---|
+  | A stable bit | `cdc(:sys, mode: :bit)` | Two flip-flops (a synchronizer) synchronize the level. Short pulses can be missed. |
+  | A multi-bit snapshot | `cdc(:sys, mode: :snapshot)` | The bits stay together. One word per handshake round trip (about three clocks of each side), source cycles in between are skipped. |
+  | Ordered events | `cdc(:sys, mode: :fifo, buffer: 4, overflow: :drop)` | Queued events retain their order. A new event is dropped when the queue is full. |
+  | A value between related clocks | `cdc(:h, mode: :related)` | One register in the receiving domain, no synchronizer: the receiver holds, at each of its edges, what the source register held just before it. Only between domains of related clocks (below). |
+
+  Related clocks come from one source with their edges coinciding and an integer ratio of periods: a PLL's outputs, a
+  divider's. A package declares them where it declares its module's clocks, `fclk: {:clock, :module, 8.333}, hclk:
+  {:clock, :module, 16.667, related: :fclk}` (one names the other, which names none itself; several may name the same
+  one, and are then related to each other too), and
+  its module's `sdc:` times the two together (one group, with what only the module knows, such as the skew between its
+  dividers). Between their domains a register crosses as one register, as hand-written RTL does with clocks of one
+  PLL. The path into that register is timed as any path between the two clocks (through logic before it as within one
+  domain); keeping it within the faster clock's period (a value the slower side reads updated only in the faster cycle
+  before the slower edge, say) is the design's, as in RTL, and static timing checks it.
+
+  The event FIFO (an asynchronous FIFO) capacity must be a power of two and at least two entries. A snapshot takes no queue: the sending side holds a word until the receiver has taken it, a toggle synchronized each way (registers about twice the word's width, the only memory). With `:snapshot` or `:fifo` between two domains with a reset, the crossing is emptied whenever either domain is reset: each of its sides is reset at once (the platform's reset synchronizer, as for a domain reset by a level of `:sys`) and let go on its own clock a few edges after both domains are out of reset, once the other side has been reset on its clock too: while one clock is stopped, the other side waits in reset until it is back. So the two domains may reset apart. What was on its way is lost (a word the receiver took before the reset is still delivered, unless the receiver's domain is reset too; one offered while the crossing's write side is still in reset is dropped), the receiver takes only words written after the reset, and a receiver not reset itself keeps its last value (between two domains without a reset, the crossing is never reset). FPGA stream pipelines run on `:sys`. Cross events from other domains to `:sys` before using `to_stream`.
+
+  A command from the CPU to a circuit on another clock is one event: the register's value together with its
+  `written:` pulse (EHLS.Blocks `endpoints/1`) changes at each write (to `{1, cmd}`, then back to `{0, cmd}`), and
+  the event carries both, so the circuit takes the command whole. Its answer comes back the same way: the circuit
+  holds its last answer and puts a count in it, so that two equal answers are still two changes. The FIFOs drop
+  when full, so the CPU sends one command at a time and waits for its answer (the count moved on) before the next:
+  then neither FIFO holds more than two entries.
+
+  ```elixir
+  {input(:xfer_go), input(:xfer_cmd)}           # written: pulse and the register, in :sys
+  |> to_clocked(:sys)
+  |> to_event(on: :change)                      # each write: {1, cmd}, then {0, cmd}
+  |> cdc(:ulpi, mode: :fifo, buffer: 4, overflow: :drop)
+  |> to_clocked(:ulpi, initial: 0)              # {occurs, {go, cmd}}: a command where occurs and go are 1
+  |> transform({0, 0}, &engine/2)            # {count, last answer}
+  |> to_event(on: :change)
+  |> cdc(:sys, mode: :fifo, buffer: 4, overflow: :drop)
+  |> to_value(initial: 0)
+  |> output(:xfer_stat)                         # a register the CPU reads
+  ```
+
+  A word the circuit keeps (a counter, a status) crosses as a snapshot, a single status bit with `mode: :bit`.
+  """
 
   @event_value_error "an event must be converted with to_value(initial: ...) before use as a value"
 
+  @doc false
   def wiring?(body) do
     {_, found?} =
       Macro.prewalk(body, false, fn
@@ -10,6 +513,8 @@ defmodule EHLS.Wiring do
         {:output, _, [_, _]} = node, _ -> {node, true}
         {:output, _, [_, _, [{:when, _}]]} = node, _ -> {node, true}
         {:clock_domain, _, [_, _]} = node, _ -> {node, true}
+        # (a memory of the package by its name; the board's memory is an argument, a variable)
+        {:write, _, [name, _, _ | _]} = node, _ when is_atom(name) -> {node, true}
         node, found? -> {node, found? or accept_conversion?(unpipe_call(node))}
       end)
 
@@ -41,6 +546,7 @@ defmodule EHLS.Wiring do
     found?
   end
 
+  @doc false
   def stream_bridges?(body, builtin_to_stream?) do
     {_, found?} =
       Macro.prewalk(body, false, fn
@@ -54,6 +560,7 @@ defmodule EHLS.Wiring do
     found?
   end
 
+  @doc false
   def compile!(name, body, caller, functions, instances, describe, emit, builtin_to_stream?) do
     ctx = Map.put(context(name, caller, functions, instances, describe, emit), :builtin_to_stream?, builtin_to_stream?)
 
@@ -71,7 +578,7 @@ defmodule EHLS.Wiring do
 
     has_hold? = Enum.any?(ctx.nodes, &(&1.op == :stream_hold))
 
-    if ctx.taps == [] and ctx.outputs == [] do
+    if ctx.taps == [] and ctx.outputs == [] and not Enum.any?(ctx.nodes, &(&1.op == :memory_write)) do
       if has_hold?, do: error(ctx, "stream conversion result must feed a value output or another stream conversion")
       {body, MapSet.new()}
     else
@@ -112,8 +619,83 @@ defmodule EHLS.Wiring do
 
       {:output, _, [source, target]} -> {nil, connect(source, target, [], ctx)}
       {:output, meta, [source, target, options]} -> {nil, EHLS.Error.at(meta[:line], fn -> connect(source, target, options, ctx) end)}
+      {:write, meta, [name, at, data | options]} when is_atom(name) ->
+        {nil, EHLS.Error.at(meta[:line], fn -> memory_write(name, at, data, options, ctx) end)}
+
       _ -> stream_bridges(expression, ctx)
     end
+  end
+
+  # read(:tx_buf, at): the word at `at` of a memory the package shares with the CPU (EHLS.Blocks endpoints/1), one clock
+  # after `at`, in its domain: the memory's port has the register
+  defp memory_read(name, at, ctx) do
+    memory = memory!(name, :w, "read(#{inspect(name)}, at)", ctx)
+    {ref, type, ctx} = level(at, ctx)
+    memory_address!(name, memory, type, ctx)
+    clock = memory_clock!(name, ref, ctx)
+    node = %{op: :memory_read, source: ref, clock: clock, memory: Map.take(memory, [:provider, :name]), synchronous: true}
+    add(ctx, node, {memory.width, memory.signed})
+  end
+
+  # write(:rx_buf, at, data, when: we): data is at `at` of the memory from the next clock on, in the clocks we is 1
+  defp memory_write(name, at, data, options, ctx) do
+    memory = memory!(name, :r, "write(#{inspect(name)}, at, data)", ctx)
+
+    enable =
+      case options do
+        [] -> {:"::", [], [1, {:u1, [], nil}]}
+        [[when: enable]] -> enable
+        _ -> error(ctx, "write(#{inspect(name)}, at, data) takes one option, when: a u1, the clocks it writes in")
+      end
+
+    {ref, {:tuple, [enable, at, data]}, ctx} = tuple_value([enable, at, data], ctx)
+    if enable != {1, false}, do: error(ctx, "write(#{inspect(name)}, ..., when: ...) takes a u1, got #{show(enable)}")
+    memory_address!(name, memory, at, ctx)
+
+    if data != {memory.width, memory.signed},
+      do: error(ctx, "the memory #{inspect(name)} holds #{show({memory.width, memory.signed})}, and is given #{show(data)}")
+
+    memory_clock!(name, ref, ctx)
+    node = %{op: :memory_write, source: ref, memory: Map.take(memory, [:provider, :name]), fields: Enum.map([enable, at, data], &elem(&1, 0))}
+    {_, _, ctx} = add(ctx, node, {1, false})
+    ctx
+  end
+
+  defp memory!(name, mode, call, ctx) do
+    case ctx.ports[name] do
+      %{memory: memory, ports: [%{provider: provider}]} ->
+        unless own?(provider, ctx),
+          do: error(ctx, "#{call}: #{inspect(name)} is a memory of the package #{provider}, for its own circuits (circuits/0)")
+
+        unless memory.mode == mode do
+          if mode == :w,
+            do: error(ctx, "#{call}: #{inspect(name)} is a memory the CPU reads (:r): the circuit only writes it, write(#{inspect(name)}, at, data)"),
+            else: error(ctx, "#{call}: #{inspect(name)} is a memory the CPU writes (:w): the circuit only reads it, read(#{inspect(name)}, at)")
+        end
+
+        Map.merge(memory, %{provider: provider, name: name})
+
+      nil ->
+        error(ctx, "#{call}: no memory #{inspect(name)} among the packages' endpoints")
+
+      _ ->
+        error(ctx, "#{call}: the endpoint #{inspect(name)} is no memory ({:memory, mode, type, depth} in endpoints/1)")
+    end
+  end
+
+  # (an address wider than the memory would name words it has not)
+  defp memory_address!(name, memory, type, ctx) do
+    width = EHLS.Table.address_width(memory.depth)
+
+    unless match?({w, false} when is_integer(w) and w <= width, type),
+      do: error(ctx, "the memory #{inspect(name)} of #{memory.depth} elements takes an address of at most u#{width}, got #{show(type)}")
+  end
+
+  defp memory_clock!(name, ref, ctx) do
+    if constant?(ref, ctx) or not Enum.at(ctx.nodes, ref).synchronous,
+      do: error(ctx, "the memory #{inspect(name)} takes signals of one clock domain; synchronize them with sync or cdc")
+
+    domain(ref, ctx)
   end
 
   defp stream_bridges(body, ctx) do
@@ -257,6 +839,9 @@ defmodule EHLS.Wiring do
     %{ctx | ready_reads: ctx.ready_reads ++ reads}
   end
 
+  defp sink_type([width, signed]) when is_integer(width), do: {width, signed}
+  defp sink_type(fields), do: {:tuple, Enum.map(fields, &sink_type/1)}
+
   # the nodes a node's value comes from, itself included
   defp ancestors(ref, ctx, seen \\ MapSet.new())
   defp ancestors(nil, _ctx, seen), do: seen
@@ -331,6 +916,9 @@ defmodule EHLS.Wiring do
           {node, true}
 
         {:reset, _, [clock]} = node, _ when is_atom(clock) ->
+          {node, true}
+
+        {:read, _, [name, _]} = node, _ when is_atom(name) ->
           {node, true}
 
         {:"::", _, [_, _]} = node, _ ->
@@ -591,6 +1179,27 @@ defmodule EHLS.Wiring do
 
   defp value({:|>, _, _} = ast, ctx), do: value(unpipe(ast), ctx)
 
+  # a sink of the package itself: an event, each value it takes (its type endpoints/1's)
+  defp value({:input, meta, [name | options]}, %{ports: ports} = ctx) when is_map_key(ports, name) and is_map_key(:erlang.map_get(name, ports), :sink) do
+    EHLS.Error.at(meta[:line], fn ->
+      %{sink: type, ports: [%{provider: provider}] = ports} = ctx.ports[name]
+
+      unless own?(provider, ctx),
+        do: error(ctx, "#{inspect(name)} is a sink of its package: a pipeline ends in it (|> #{name}()); its own circuits take its values with input(#{inspect(name)})")
+
+      case options do
+        [] -> :ok
+        [[clock: :sys]] -> :ok
+        [[clock: clock]] -> error(ctx, "input #{inspect(name)} is an event in :sys; cross it to #{inspect(clock)} with cdc(#{inspect(clock)}, mode: :fifo, ...)")
+        _ -> error(ctx, "input(#{inspect(name)}) takes only clock:")
+      end
+
+      type = sink_type(type)
+      {ref, _, ctx} = add(ctx, %{op: :input, ports: ports, event: true, synchronous: true}, type)
+      {ref, {:event, type}, put_in(ctx.input_names[ref], [name])}
+    end)
+  end
+
   defp value({:input, _, [names]}, ctx) do
     pad_read!(names, :sys, ctx)
     {ports, width, synchronous} = ports(names, :in, ctx)
@@ -617,6 +1226,12 @@ defmodule EHLS.Wiring do
     end)
   end
 
+  defp value({:read, meta, [name, at]}, ctx) when is_atom(name),
+    do: EHLS.Error.at(meta[:line], fn -> memory_read(name, at, ctx) end)
+
+  defp value({:write, _, [name, _, _ | _]}, ctx) when is_atom(name),
+    do: error(ctx, "write(#{inspect(name)}, ...) gives no value: a line of its own")
+
   defp value({:{}, meta, [_, _ | _] = members}, ctx),
     do: EHLS.Error.at(meta[:line], fn -> tuple_value(members, ctx) end)
 
@@ -634,9 +1249,12 @@ defmodule EHLS.Wiring do
     clock = Enum.at(ctx.nodes, ref)[:clock]
     unless clock, do: error(ctx, "clocked transform requires a clocked signal; use to_clocked for a synchronized value")
 
-    # memory: [:bank], tuples of the state in block RAM (EHLS.ClockedMemory): the step as the circuit sees it
-    {mems, shared, options} = memory_option(options, ctx)
-    {function, reset, memories} = clocked_memories(ctx.functions[name], mems, shared, reset, name, ctx)
+    EHLS.Placement.gone!(List.first(options), "transform(&#{name}/2)")
+    no_reset_to_follow!(options, clock, "transform", ctx)
+    {kept?, options} = transform_reset(options, ctx)
+    # large tuples of the state in block RAM (EHLS.ClockedMemory): the step as the circuit sees it
+    {reset, marks} = EHLS.Placement.marks(reset)
+    {function, reset, memories} = clocked_memories(ctx.functions[name], marks, reset, kept? or not resets?(clock, ctx), name, ctx)
 
     case function do
       %{params: [{_, ^input}, {_, state}],
@@ -644,19 +1262,8 @@ defmodule EHLS.Wiring do
         module = circuit_name(ctx)
         state_reset = reset_value(reset, state, "initial state", ctx)
         {comb?, options} = transform_output(options, ctx)
-        no_reset_to_follow!(options, clock, "transform", ctx)
-        {kept?, options} = transform_reset(options, ctx)
-        {roms, options} = rom_option(options, ctx)
         output_reset = initial(options, output, ctx)
-        known = Map.new(memories, &{&1.attr, %{values: &1.init, type: &1.type}})
-
-        roms =
-          if roms == [] and memories == [],
-            do: [],
-            # (a memory the step only writes, shared with the CPU, is no table of it)
-            else: %{tables: roms ++ for(m <- memories, m.shared == nil or m.shared.mode == :w, do: m.attr), known: known,
-                    who: "definstance #{ctx.name}: transform(&#{name}/2, #{transform_places(roms, mems, shared)})"}
-
+        roms = tables_of(memories, name, ctx)
         {body, placed} = ctx.emit.(module, function, ctx.functions, roms)
         # a memory's write {we, addr, data} drives its write port (never a register): read whole, at its declared widths
         writes = memory_writes(memories, state)
@@ -685,21 +1292,17 @@ defmodule EHLS.Wiring do
           if placed == [],
             do: node,
             else: Map.put(node, :roms, Enum.map(placed, &rom_node(&1, leaves, stored, writes, memories, ctx)))
-        # the memories shared with the CPU: the package's memory, a read port or a write port in the step's domain
-        # (a read is in roms too, an input of the step's circuit); field: the leaf of the part's write {we, addr, data}
-        node =
-          case for(%{shared: %{} = e, name: m} <- memories,
-                   do: %{provider: e.provider, name: e.endpoint, side: (if e.mode == :w, do: :read, else: :write),
-                         field: writes.at[m].field}) do
-            [] -> node
-            list -> Map.put(node, :shared, list)
-          end
 
         node = if comb?, do: Map.put(node, :output, :comb), else: node
         add(ctx, if(kept?, do: Map.put(node, :reset, false), else: node), output)
 
       _ ->
-        error(ctx, "clocked transform expects a typed #{name}/2 step returning {output, next_state}")
+        if (Module.get_attribute(ctx.caller.module, :hw_outputs) || %{})[name] == :list do
+          error(ctx, "clocked transform(init, &#{name}/2): #{name} gives an output each clock, so every end of it is {[y], next}, a list of one, and its @spec " <>
+                       "#{name}(...) :: {[t], state}; not {[], next}: whether there is a value is a part of it, {[{valid, y}], next}")
+        else
+          error(ctx, "clocked transform expects a typed #{name}/2 step returning {[output], next_state}")
+        end
     end
   end
 
@@ -866,24 +1469,6 @@ defmodule EHLS.Wiring do
 
   defp value(ast, ctx), do: error(ctx, "cannot use #{Macro.to_string(ast)} as a level")
 
-  # transform's rom: [:t, ...] (the tables the step reads in block RAM) taken out of its options
-  defp rom_option([opts], ctx) when is_list(opts) do
-    case Keyword.fetch(opts, :rom) do
-      :error ->
-        {[], [opts]}
-
-      {:ok, ts} ->
-        opts = Keyword.delete(opts, :rom)
-
-        unless is_list(ts) and ts != [] and Enum.all?(ts, &is_atom/1) and ts == Enum.uniq(ts),
-          do: error(ctx, "rom: takes the tables by name, rom: [:art]")
-
-        {ts, [opts]}
-    end
-  end
-
-  defp rom_option(options, _ctx), do: {[], options}
-
   # a table in block RAM, for the backend: the state's field its address, its words (two's complement), and the
   # width of its address (the field's low bits, as the table's index wraps). The step reads the field's register
   # zero-extended to its declared type: a signed field kept whole is then sign-extended to the address, as on the CPU
@@ -895,7 +1480,7 @@ defmodule EHLS.Wiring do
 
     # a memory's read index never past its tuple (in registers such a read is no word of it; on the CPU it raises)
     if memory && (signed or w > memory.address_width),
-      do: error(ctx, "transform(..., memory: [:#{label}]): #{label} is read at a field of type #{if signed, do: "s", else: "u"}#{w}: " <>
+      do: error(ctx, "#{label} in block RAM is read at a field of type #{if signed, do: "s", else: "u"}#{w}: " <>
                      "an index of a memory is unsigned, at most #{memory.address_width} bits for its #{memory.depth} words")
 
     node =
@@ -904,77 +1489,29 @@ defmodule EHLS.Wiring do
         sign_extend: signed and Enum.at(stored, field) == w,
         init: Enum.map(values, &EHLS.unsigned(&1, width))}
 
-    # a memory: written from the step's next state, at its leaves {we, addr, data}; one shared with the CPU is the
-    # package's (read only: the CPU writes it)
-    cond do
-      memory && memory.shared -> Map.put(node, :shared, %{provider: memory.shared.provider, name: memory.shared.endpoint})
-      memory -> Map.put(node, :write, writes.at[memory.name])
-      true -> node
-    end
+    # a memory: written from the step's next state, at its leaves {we, addr, data}
+    if memory, do: Map.put(node, :write, writes.at[memory.name]), else: node
   end
 
-  # memory: [:bank, tx: :tx_buf, ...]: the names of tuples of the state to place in block RAM; part: endpoint, one
-  # shared with the CPU (a memory endpoint of a package, EHLS.Blocks endpoints/1)
-  defp memory_option([opts], ctx) when is_list(opts) do
-    case Keyword.fetch(opts, :memory) do
-      :error ->
-        {[], %{}, [opts]}
+  defp clocked_memories(nil, _marks, reset, _kept?, _name, _ctx), do: {nil, reset, []}
 
-      {:ok, ms} ->
-        valid? = fn
-          m when is_atom(m) -> true
-          {m, e} -> is_atom(m) and is_atom(e)
-          _ -> false
-        end
+  defp clocked_memories(function, marks, reset, kept?, name, ctx) do
+    # (as the circuit is made: is each read at a field of the state?)
+    check = fn function, memories -> ctx.emit.(nil, function, ctx.functions, Map.put(tables_of(memories, name, ctx), :check, true)) end
 
-        names = if is_list(ms), do: Enum.map(ms, fn {m, _} -> m; m -> m end), else: []
-
-        unless is_list(ms) and ms != [] and Enum.all?(ms, valid?) and names == Enum.uniq(names),
-          do: error(ctx, "memory: takes the state's tuples by name, memory: [:bank], or a memory of a package, memory: [tx: :tx_buf]")
-
-        shared = for {m, e} <- ms, into: %{}, do: {m, e}
-        {names, shared, [Keyword.delete(opts, :memory)]}
+    with %{params: [_, _]} <- function do
+      EHLS.ClockedMemory.place(function, reset, marks, %{kept: kept?, module: ctx.caller.module, who: "transform(&#{name}/2)", check: check})
+    else
+      _ -> {function, reset, []}
     end
+  rescue
+    e in ArgumentError -> error(ctx, Exception.message(e))
   end
 
-  defp memory_option(options, _ctx), do: {[], %{}, options}
-
-  defp clocked_memories(function, [], _shared, reset, _name, _ctx), do: {function, reset, []}
-  defp clocked_memories(nil, _mems, _shared, reset, _name, _ctx), do: {nil, reset, []}
-
-  defp clocked_memories(function, mems, shared, reset, name, ctx) do
-    who = "transform(&#{name}/2, memory: #{inspect(Enum.map(mems, &if(e = shared[&1], do: {&1, e}, else: &1)))})"
-
-    shared =
-      Map.new(shared, fn {m, e} ->
-        case ctx.ports[e] do
-          %{memory: mem, ports: [%{provider: provider}]} ->
-            blocks = Module.get_attribute(ctx.caller.module, :hw_blocks) || []
-            package = Enum.find(blocks, &(function_exported?(&1, :gateware, 0) and &1.gateware() == provider))
-
-            unless package && function_exported?(package, :circuits, 0) && ctx.caller.module in package.circuits(),
-              do: error(ctx, "#{who}: the memory #{inspect(e)} is #{inspect(package)}'s: a part of a step of its own circuits (circuits/0)")
-
-            {m, Map.merge(mem, %{endpoint: e, provider: provider})}
-
-          nil ->
-            error(ctx, "#{who}: no memory #{inspect(e)} among the packages' endpoints")
-
-          _ ->
-            error(ctx, "#{who}: the endpoint #{inspect(e)} is no memory ({:memory, mode, type, depth} in endpoints/1)")
-        end
-      end)
-
-    try do
-      EHLS.ClockedMemory.lower(function, mems, reset, ctx.caller.module, who, shared)
-    rescue
-      e in ArgumentError -> error(ctx, Exception.message(e))
-    end
-  end
-
-  defp transform_places(roms, mems, shared) do
-    mems = Enum.map(mems, &if(e = shared[&1], do: {&1, e}, else: &1))
-    [rom: roms, memory: mems] |> Enum.reject(&(elem(&1, 1) == [])) |> Enum.map_join(", ", fn {k, v} -> "#{k}: #{inspect(v)}" end)
+  # what a clocked step reads from block RAM: its memories, and the tables it is found to read so (auto; EHLS.Compiler)
+  defp tables_of(memories, name, ctx) do
+    %{tables: Enum.map(memories, & &1.attr), who: "definstance #{ctx.name}: transform(&#{name}/2)",
+      known: Map.new(memories, &{&1.attr, %{values: &1.init, type: &1.type, name: &1.name}})}
   end
 
   # each memory's write {we, addr, data}: the leaf of its we among the state's scalars; leaves: those three
@@ -1243,8 +1780,16 @@ defmodule EHLS.Wiring do
 
   defp level(source, ctx, event_error) do
     case value(source, ctx) do
-      {_, {:event, _}, _} ->
-        error(ctx, event_error)
+      {ref, {:event, _}, after_source} ->
+        case Enum.at(after_source.nodes, ref) do
+          %{op: :input} ->
+            name = hd(after_source.input_names[ref])
+            error(ctx, "#{inspect(name)} is a sink, an event each time a value arrives: input(#{inspect(name)}) |> to_value(initial: ...) holds the last " <>
+                         "as a value, to_clocked(:sys, initial: ...) gives {valid, value}")
+
+          _ ->
+            error(ctx, event_error)
+        end
 
       result ->
         result
@@ -1331,6 +1876,7 @@ defmodule EHLS.Wiring do
   defp reset_value(value, {:tuple, fields} = type, label, ctx) do
     case constant(value, ctx) do
       0 -> 0
+      {{:., _, [{:__aliases__, _, [:Tuple]}, :duplicate]}, _, [v, n]} when is_integer(n) -> pack_reset(List.duplicate(v, n), fields, type, label, ctx)
       {:{}, _, members} -> pack_reset(members, fields, type, label, ctx)
       tuple when is_tuple(tuple) -> pack_reset(Tuple.to_list(tuple), fields, type, label, ctx)
       _ -> error(ctx, "#{label} must match #{show(type)}")
@@ -1381,6 +1927,11 @@ defmodule EHLS.Wiring do
           do: error(ctx, "#{inspect(port)} is the ready: of a source, a level of its FIFO; not a #{key}")
 
       for {key, ports} <- options, key in [:clock, :reset], port <- List.flatten([ports]), is_atom(port),
+          match?(%{sink: _}, ctx.ports[port]),
+          do: error(ctx, "#{inspect(port)} is a sink, events, no level; not a #{key}" <>
+                           if(key == :reset, do: " (a level of the application's is a port, {:port, :out, 1})", else: ""))
+
+      for {key, ports} <- options, key in [:clock, :reset], port <- List.flatten([ports]), is_atom(port),
           match?(%{inner: true}, ctx.ports[port]),
           do: error(ctx, "#{inspect(port)} is a wire of its package, a level in its circuits' cycle; not a #{key}")
 
@@ -1420,8 +1971,8 @@ defmodule EHLS.Wiring do
   # no reset: (a domain without one): its registers hold their power-on values only, its steps' state as reset: false
   defp domain_reset(domain, :error, _ctx), do: {:ok, domain}
 
-  # a reset synchronous to the domain (an input it reads as it comes), or a level of :sys (a register the CPU writes, a
-  # sink, the application's port): that one the backend synchronizes, with the SoC's reset, asserted at once and
+  # a reset synchronous to the domain (an input it reads as it comes), or a level of :sys (a register the CPU writes,
+  # the application's port): that one the backend synchronizes, with the SoC's reset, asserted at once and
   # released on the domain's clock (reset_sys), so it reaches the domain while its clock is stopped
   defp domain_reset(%{clock: clock_port} = domain, {:ok, reset}, ctx) do
     case ports(reset, :in, ctx) do
@@ -1571,14 +2122,13 @@ defmodule EHLS.Wiring do
         error(ctx, "#{inspect(name)} is a source of its package: output(#{inspect(name)}) alone, of an event or with when:")
 
       %{memory: _} ->
-        error(ctx, "#{inspect(name)} is a memory of its package: a part of a clocked step's state, transform(..., memory: [part: #{inspect(name)}])")
+        error(ctx, "#{inspect(name)} is a memory of its package: its circuits read it with read(#{inspect(name)}, at) (one the CPU writes) or write it with " <>
+                     "write(#{inspect(name)}, at, data, when: we)")
 
-      # the value a sink holds: its package's own circuits read it
-      %{sink: _, ports: [%{provider: provider}] = ports, width: width} ->
-        unless direction == :in and own?(provider, ctx),
-          do: error(ctx, "#{inspect(name)} is a sink of its package: a pipeline ends in it (|> #{name}(initial)); its own circuits read its value with input(#{inspect(name)})")
-
-        {ports, width, true}
+      # (an event, not a level: alone in an input, value/2)
+      %{sink: _} ->
+        error(ctx, "#{inspect(name)} is a sink of its package: a pipeline ends in it (|> #{name}()); its own circuits take its values, events, with " <>
+                     "input(#{inspect(name)}) alone, then to_value(initial: ...) or to_clocked(:sys, initial: ...)")
 
       # a source's ready: (EHLS.Blocks endpoints/1): its own circuits read it, in the domain of the source's output
       %{ready: source, ports: [%{provider: provider}] = ports} ->

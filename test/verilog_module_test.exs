@@ -102,8 +102,9 @@ defmodule EHLS.VerilogModuleTest do
     defmodule #{pkg}.Circuits do
       use EHLS, blocks: [#{pkg}]
 
-      defhls step(c :: u8, r :: u8) :: {u8, u8} do
-        {r, c + 1}
+      @spec step(u8, u8) :: {[u8], u8}
+      def step(c, r) do
+        {[r], c + 1}
       end
 
     #{circuits}

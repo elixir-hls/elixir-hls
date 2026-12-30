@@ -73,22 +73,26 @@ defmodule EHLS.WireTest do
     defmodule #{pkg}.Circuits do
       use EHLS, blocks: [#{pkg}, {EHLS.GPIO, in: [fclk: "j5:0", frst: "j5:1", pin: "j5:2"]}]
 
-      defhls ask(ack :: u1, k :: u8) :: {u8, u8} do
-        if ack == 1, do: {k, k + 1}, else: {k, k}
+      @spec ask(u1, u8) :: {[u8], u8}
+      def ask(ack, k) do
+        if ack == 1, do: {[k], k + 1}, else: {[k], k}
       end
 
       # (the same, its output from ack in the same cycle)
-      defhls ask_now(ack :: u1, k :: u8) :: {u8, u8} do
-        if ack == 1, do: {k + 1, k + 1}, else: {k, k}
+      @spec ask_now(u1, u8) :: {[u8], u8}
+      def ask_now(ack, k) do
+        if ack == 1, do: {[k + 1], k + 1}, else: {[k], k}
       end
 
       # (the first field of its input, the other unused)
-      defhls first({a, _b} :: {u8, u8}, s :: u8) :: {u8, u8} do
-        {a, s}
+      @spec first({u8, u8}, u8) :: {[u8], u8}
+      def first({a, _b}, s) do
+        {[a], s}
       end
 
-      defhls answer(k :: u8, seen :: u8) :: {{u1, u8}, u8} do
-        if k != seen, do: {{1, seen}, k}, else: {{0, seen}, k}
+      @spec answer(u8, u8) :: {[{u1, u8}], u8}
+      def answer(k, seen) do
+        if k != seen, do: {[{1, seen}], k}, else: {[{0, seen}], k}
       end
 
     #{functions}
@@ -137,7 +141,8 @@ defmodule EHLS.WireTest do
         |> output([:ack, :seen])
       end
     """, """
-      defhls answer_both({k, _} :: {u8, u8}) :: u8 do
+      @spec answer_both({u8, u8}) :: u8
+      def answer_both({k, _}) do
         k
       end
     """)

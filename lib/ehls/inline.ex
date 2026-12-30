@@ -1,6 +1,6 @@
 defmodule EHLS.Inline do
   @moduledoc false
-  # A defhls calling a defhls, for the circuit: a definition makes no circuit, so the call is replaced by
+  # A function calling a function, for the circuit: a definition makes no circuit, so the call is replaced by
   # the callee's body, on the AST, before the translation to MLIR. Its arguments and result are
   # wrapped to its types with signed/2 and unsigned/2, as its CPU function does, and its variables get names
   # of their own, per call. A callee's body has its own calls replaced already: callees
@@ -11,13 +11,13 @@ defmodule EHLS.Inline do
 
   @doc """
   `body` with the calls of `fns` (name => `describe/3`) replaced. `self`: the function being defined,
-  `others`: the defhls functions that cannot be called, having state, a memory, a param or an output list.
+  `others`: the functions that cannot be called, having state, a memory, a param or an output list.
   """
   def calls(body, self, fns, others) do
     Macro.prewalk(body, fn
       {^self, meta, args} = node when is_list(args) ->
         EHLS.Error.at(meta[:line], fn ->
-          raise ArgumentError, "defhls #{self}: it calls itself (#{Macro.to_string(node)}): a circuit has a fixed size"
+          raise ArgumentError, "#{self}: it calls itself (#{Macro.to_string(node)}): a circuit has a fixed size"
         end)
 
       {f, meta, args} = node when is_atom(f) and is_list(args) ->
@@ -30,7 +30,7 @@ defmodule EHLS.Inline do
 
           f in others ->
             EHLS.Error.at(meta[:line], fn ->
-              raise ArgumentError, "defhls #{self}: cannot call #{f}, which has a state (a memory, or a list as the output) or a param"
+              raise ArgumentError, "#{self}: cannot call #{f}, which has a state (a memory, or a list as the output) or a param"
             end)
 
           true ->

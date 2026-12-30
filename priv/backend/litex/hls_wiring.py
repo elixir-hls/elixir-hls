@@ -80,6 +80,10 @@ class LevelWiring(LiteXModule):
                 observed = 1
                 ports = [providers[p["provider"]].level_input(soc, p["name"]) for p in node["ports"]]
                 value = ports[0] if len(ports) == 1 else Cat(*ports)
+                if node.get("event"):
+                    # a package's sink: the cycle its value is new in
+                    [port] = node["ports"]
+                    observed = providers[port["provider"]].event_input(soc, port["name"])
             elif op == "const":
                 observed = 1
                 value = Constant(node["value"], node["width"])
@@ -143,20 +147,10 @@ class LevelWiring(LiteXModule):
                         state_fields = node.get("state_fields", [node["state_width"]])
                         # (an input always available: its registered output too, only one edge later at the start)
                         always = isinstance(observed, int) and observed == 1
-                        if any("shared" in rom for rom in node.get("roms", [])):
-                            # a memory shared with the CPU holds what the CPU wrote, no content known here: the
-                            # step waits for the read port's first edge (its address taken), its output the
-                            # initial value till then
-                            ready = Signal(reset_less=True)
-                            sync += ready.eq(1)
-                            observed = ready if isinstance(observed, int) else observed & ready
-                        # a memory's write {we, addr, data} (memory: [...], EHLS.ClockedMemory) is a part of the state
+                        # a memory's write {we, addr, data} (EHLS.ClockedMemory) is a part of the state
                         # that is no register: the step receives it as zeros, its next value drives the write port
                         writes = {rom["write"]["field"] + i for rom in node.get("roms", []) if "write" in rom
                                   for i in range(3)}
-                        # (a memory shared with the CPU, memory: [part: endpoint]: its part is such a write too, zeros
-                        # for one the step only reads)
-                        writes |= {shared["field"] + i for shared in node.get("shared", []) for i in range(3)}
                         if writes:
                             registers, register_initial, offset = [], 0, 0
                             for k, width in enumerate(state_fields):
@@ -188,13 +182,7 @@ class LevelWiring(LiteXModule):
                             following = next_state
                         for rom in node.get("roms", []):
                             inputs.append(_lane(self._rom(prefix, domain_name, rom, state, next_state,
-                                                          state_fields, node["state_initial"], observed, kept,
-                                                          soc, providers)))
-                        for shared in node.get("shared", []):
-                            if shared["side"] == "write":
-                                memory, e = providers[shared["provider"]].memory(soc, shared["name"])
-                                self._shared_write(domain_name, memory, e, shared["field"], next_state, state_fields,
-                                                   observed, kept)
+                                                          state_fields, node["state_initial"], observed, kept)))
                         if node.get("output") == "comb":
                             # only the state registered: the output from the current input and state, in the
                             # same cycle (a field of the state comes out as the register itself, nothing between
@@ -207,8 +195,6 @@ class LevelWiring(LiteXModule):
                         else:
                             observed = self._capture(domain_name, observed, (value, result), (stored, following))
                         if always:
-                            # (behind the shared read's gate, a power-on flag: the output still always available,
-                            # its initial value till the gate opens)
                             observed = 1
                     else:
                         value = result
@@ -222,6 +208,13 @@ class LevelWiring(LiteXModule):
                     rtl = Path(hw_dir) / (module + ".comb.sv")
                     self._drive(instance, Path(hw_dir) / (module + ".comb.drivers.json"), rtl, outputs, inputs)
                     soc.platform.add_source(str(rtl))
+                elif op == "memory_read":
+                    memory, e = self._package_memory(providers, soc, node)
+                    value, observed = self._memory_read(domain_name, memory, e, source, observed)
+                elif op == "memory_write":
+                    memory, e = self._package_memory(providers, soc, node)
+                    self._memory_write(domain_name, memory, e, *node["fields"], source, observed)
+                    value, observed = Constant(0, 1), 1
                 elif op in ("sync", "cdc_bit"):
                     value = Signal()
                     depth = 2
@@ -397,28 +390,53 @@ class LevelWiring(LiteXModule):
             enable = enable & ~ResetSignal(domain, allow_reset_less=True)
         return enable
 
-    def _shared_write(self, domain, memory, e, field, next_state, fields, update, kept):
-        """The step's write {we, addr, data} into a memory it shares with the CPU (32-bit words, the elements
-        packed little-endian): the element's lane of its word."""
-        at = sum(fields[:field])
+    @staticmethod
+    def _package_memory(providers, soc, node):
+        """A memory a package shares with the CPU (32-bit words, the elements packed little-endian) and its endpoint."""
+        return providers[node["memory"]["provider"]].memory(soc, node["memory"]["name"])
+
+    def _memory_read(self, domain, memory, e, address, update):
+        """The element at `address`, a clock after it: the port has the address register, a register beside it the element's
+        lane of its word. Zeros until the port has taken an address."""
+        lanes = 32 // e["width"]
+        shift = (lanes - 1).bit_length()
+        port = memory.get_port(clock_domain=domain)
+        self.specials += port
+        self.comb += port.adr.eq(address[shift:] if len(address) > shift else 0)
+        sync = getattr(self.sync, domain)
+        word = Signal(e["width"])
+        if lanes > 1:
+            lane = Signal(shift, reset_less=True)
+            sync += lane.eq(address[:shift])
+            self.comb += Case(lane, {i: word.eq(port.dat_r[i * e["width"]:(i + 1) * e["width"]]) for i in range(lanes)})
+        else:
+            self.comb += word.eq(port.dat_r)
+        taken = Signal(reset_less=True)
+        sync += taken.eq(update)
+        value = Signal(e["width"])
+        self.comb += value.eq(Mux(taken, word, 0))
+        return value, taken
+
+    def _memory_write(self, domain, memory, e, _, address_bits, data_bits, source, update):
+        """{enable, address, data} into the element's lane of its word; nothing while the domain is in reset."""
         width = e["width"]
         lanes = 32 // width
         shift = (lanes - 1).bit_length()
-        enable = self._write_enable(domain, next_state[at], update, kept)
-        waddr = next_state[at + 1:at + 1 + fields[field + 1]]
-        wdata = next_state[at + 1 + fields[field + 1]:at + 1 + fields[field + 1] + fields[field + 2]]
+        enable = self._write_enable(domain, source[0], update, False)
+        waddr = source[1:1 + address_bits]
+        wdata = source[1 + address_bits:1 + address_bits + data_bits]
         port = memory.get_port(write_capable=True, we_granularity=width if lanes > 1 else 0, clock_domain=domain)
         self.specials += port
-        lane = waddr[:shift] if shift else 0
-        # (a memory of one word: every bit of the index a lane)
+        # (a memory of one word: every bit of the address a lane)
         self.comb += [port.adr.eq(waddr[shift:] if len(waddr) > shift else 0),
-                      port.dat_w.eq(Replicate(wdata[:width], lanes))]
+                      port.dat_w.eq(Replicate(wdata, lanes))]
         if lanes > 1:
+            lane = waddr[:shift]
             self.comb += port.we.eq(Cat(*(enable & (lane == i) for i in range(lanes))))
         else:
             self.comb += port.we.eq(enable)
 
-    def _rom(self, prefix, domain, rom, state, next_state, fields, initial, update, kept=False, soc=None, providers=None):
+    def _rom(self, prefix, domain, rom, state, next_state, fields, initial, update, kept=False):
         """A table of a clocked transform in block RAM: a Memory with one synchronous read port,
         as LiteX's Memory with init. The table is read at a field of the state, so the port's address
         register is made to hold what that field holds: at each edge it takes the value the field
@@ -450,32 +468,6 @@ class LevelWiring(LiteXModule):
             self.comb += address.eq(taken)
         else:
             self.comb += address.eq(Mux(ResetSignal(domain, allow_reset_less=True), reset, taken))
-
-        if "shared" in rom:
-            # a memory shared with the CPU (the package's, 32-bit words, the elements packed little-endian): the
-            # word at the element's address, and its lane, registered at the same edge as the port's address
-            memory, e = providers[rom["shared"]["provider"]].memory(soc, rom["shared"]["name"])
-            lanes = 32 // e["width"]
-            shift = (lanes - 1).bit_length()
-            port = memory.get_port(clock_domain=domain)
-            self.specials += port
-            self.comb += port.adr.eq(address[shift:] if len(address) > shift else 0)
-            out = Signal(rom["width"])
-            if lanes > 1:
-                lane = Signal(shift, reset_less=True)
-                sync = getattr(self.sync, domain)
-                sync += lane.eq(address[:shift])
-                self.comb += Case(lane, {i: out.eq(port.dat_r[i * e["width"]:(i + 1) * e["width"]])
-                                         for i in range(lanes)})
-            else:
-                self.comb += out.eq(port.dat_r)
-            # (before the first edge, when the step takes nothing: zeros)
-            started = Signal(reset_less=True)
-            sync = getattr(self.sync, domain)
-            sync += started.eq(1)
-            word = Signal(rom["width"])
-            self.comb += word.eq(Mux(started, out, 0))
-            return word
 
         label = re.sub(r"[^A-Za-z0-9_]", "_", rom["name"].rsplit(".", 1)[-1])
         # one entry is two in the memory (Migen's port wants an address bit): the second reads 0, as past the end

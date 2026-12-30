@@ -25,7 +25,7 @@ PINS = []
 
 
 def configure(options):
-    """options: {"pins": [{name, bit, dir, pin, pull, active_low, board}]}, from EHLS.GPIO."""
+    """options: {"pins": [{name, bit, dir, pin, pull, active_low, io_standard, board}]}, from EHLS.GPIO."""
     PINS[:] = options["pins"]
 
 
@@ -145,7 +145,7 @@ def add_to_soc(soc, level_outputs=()):
         return
     ext = []
     for p in PINS:
-        ext.append((f"ehls_gpio_{p['name']}", 0, Pins(p["pin"]), IOStandard("LVCMOS33"),
+        ext.append((f"ehls_gpio_{p['name']}", 0, Pins(p["pin"]), IOStandard(p["io_standard"]),
                     *([] if p["dir"] == "out" else _pull(soc, p["pull"]))))
     soc.platform.add_extension(ext)
     pads = {p["name"]: soc.platform.request(f"ehls_gpio_{p['name']}") for p in PINS}

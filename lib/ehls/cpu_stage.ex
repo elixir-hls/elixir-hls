@@ -47,6 +47,12 @@ defmodule EHLS.CpuStage do
         i -> String.to_atom("#{name}__#{i}")
       end
 
+      # (their types: what goes over a cut is what the functions there say, cut_types!)
+      with spec when spec != nil <- EHLS.InstanceSpec.of(module, name) do
+        EHLS.InstanceSpec.put(module, iname.(0), %{spec | ret: nil})
+        if last_fpga not in [nil, 0], do: EHLS.InstanceSpec.put(module, iname.(last_fpga), %{spec | args: []})
+      end
+
       instances =
         for {i, st} <- fpga do
           if i == 0 do
@@ -74,7 +80,9 @@ defmodule EHLS.CpuStage do
           {{iname.(j), if(after_, do: iname.(j + 1)), kernels}, Enum.flat_map(fs, &elem(&1, 3))}
         end
 
-      {instances, [driver(name, module, Enum.map(hops, &elem(&1, 0)))], Enum.flat_map(hops, &elem(&1, 1))}
+      with nil <- last_fpga, %{ret: ret} <- EHLS.InstanceSpec.of(module, name), do: result!(name, runs |> List.last() |> elem(1) |> List.last(), ret, types, module)
+
+      {instances, [driver(name, args, module, Enum.map(hops, &elem(&1, 0)))], Enum.flat_map(hops, &elem(&1, 1))}
     end
   end
 
@@ -88,7 +96,7 @@ defmodule EHLS.CpuStage do
   # The stream crosses the cut as packed bytes (EHLS.packed_size/1), so what comes out of the stage before must be exactly
   # what f takes, and what f gives exactly what the stage after takes: a widening the FPGA does for free (u8 to u16) would
   # change the size of an element. Between CPU stages too (one gives what the next takes). Only where both are known (a
-  # defhls function on each side).
+  # function on each side).
   defp cut_types!(name, before, fs, after_, types) do
     ends = [stage_function(before) | Enum.map(fs, &{&1, nil})] ++ [stage_function(after_)]
 
@@ -100,6 +108,27 @@ defmodule EHLS.CpuStage do
     end)
   end
 
+  # an instance that ends on the CPU gives the bytes of its last function's type
+  defp result!(name, stage, ret, types, module) do
+    f =
+      case stage |> elem(2) |> Enum.at(if(elem(stage, 0) == :transform, do: 1, else: 0)) do
+        {:&, _, [{:/, _, [{f, _, _}, _]}]} -> f
+        {:&, _, [{f, _, _}]} -> f
+        {f, _, _} -> f
+      end
+
+    # (one of several arguments is known by its result alone)
+    given =
+      case {types[f], (Module.get_attribute(module, :hw_fns) || %{})[f]} do
+        {{_, out}, _} -> out
+        {nil, %{ret: {:tuple, [out, _]}}} when elem(stage, 0) == :transform -> out
+        {nil, %{ret: out}} -> out
+      end
+
+    said = with({:stream, _, [t]} <- ret, do: EHLS.Compiler.type_of(t))
+    if said != given, do: raise(ArgumentError, "definstance #{name}: its @spec says `:: #{Macro.to_string(ret)}`, and #{f}, on the CPU, gives #{EHLS.type_name(given)}: the same type, as the stream is packed bytes")
+  end
+
   defp same!(_name, _a, _, t, _b, _, t), do: :ok
 
   defp same!(name, a, va, ta, b, vb, tb) do
@@ -108,7 +137,7 @@ defmodule EHLS.CpuStage do
             "is packed bytes, so the types must be the same; put a map between them to change it"
   end
 
-  # the defhls function a stage names, if it is one (map(&g/1), transform(init, &g/2), g())
+  # the function a stage names, if it is one (map(&g/1), transform(init, &g/2), g())
   defp stage_function({:map, _, [f | _]}), do: named(f)
   defp stage_function({:transform, _, [_init, f | _]}), do: named(f)
   defp stage_function({g, _, args}) when is_atom(g) and (args == [] or is_atom(args)), do: {g, nil}
@@ -141,7 +170,7 @@ defmodule EHLS.CpuStage do
   defp cpu?({:transform, _, args}) when is_list(args), do: is_list(List.last(args)) and Keyword.keyword?(List.last(args)) and Keyword.get(List.last(args), :on) == :cpu
   defp cpu?(_), do: false
 
-  # Each function on the CPU runs as its kernel's C, so it must be one: a defhls of several plain arguments (a level after
+  # Each function on the CPU runs as its kernel's C, so it must be one: one of several plain arguments (a level after
   # the stream, `volume(frame :: u32, gain :: u9)`) is a kernel only where its level is wired in, as `map(&volume(&1, g(:value)))`
   defp kernels!(name, module, fs) do
     kernels = Module.get_attribute(module, :hw_cpu) || %{}
@@ -174,10 +203,12 @@ defmodule EHLS.CpuStage do
 
   defp function!(name, _module, {:transform, m, [init, f, opts]} = stage, states, place) do
     only_on!(name, opts)
+    init = EHLS.Placement.plain(init)
 
     # a plain function placed with its accumulator: the kernel made for it keeps its second argument as the state
     {wires, g, defs} =
-      case place.({:transform, m, [init, f]}) do
+      # (its state is the driver's words, no memory: hw__memory)
+      case place.({:transform, m, [init, f, [hw__memory: []]]}) do
         {{:transform, tm, [_, g | _]}, defs} -> {tm[:ehls_wires], fun!(name, g, stage), defs}
       end
 
@@ -230,7 +261,7 @@ defmodule EHLS.CpuStage do
   defp repipe([first | rest]), do: Enum.reduce(rest, first, fn s, acc -> {:|>, [], [acc, s]} end)
 
   # name(:cpu_start, opts) -> the driver's pid (a list of them when there are several); name(:cpu_stop, pid or pids)
-  defp driver(name, module, hops) do
+  defp driver(name, args, module, hops) do
     rt = EHLS.runtime()
 
     specs =
@@ -286,7 +317,7 @@ defmodule EHLS.CpuStage do
     quote do
       @doc false
       def unquote(name)(:cpu_start, opts) when is_list(opts) do
-        # not called by name: the driver is the target's (priv/backend/atomvm/lib), not on this computer
+        # not called by name: the driver is the runtime's (ehls_atomvm/priv/lib), not on this computer
         pids = for spec <- unquote(specs), do: apply(EHLS.CpuDriver, :start, [spec])
 
         case pids do
@@ -301,6 +332,16 @@ defmodule EHLS.CpuStage do
         for pid <- List.wrap(pids), do: send(pid, :cpu_stop)
         :ok
       end
+
+      # (the function its @spec is of)
+      unquote(
+        if args != [] do
+          quote do
+            def unquote(name)(unquote_splicing(for _ <- args, do: {:_, [], nil})),
+              do: raise(UndefinedFunctionError, module: unquote(module), function: unquote(name), arity: unquote(length(args)), message: unquote("#{inspect(module)}.#{name} has a stage on the CPU: #{name}(:cpu_start, opts) starts it"))
+          end
+        end
+      )
     end
   end
 end
