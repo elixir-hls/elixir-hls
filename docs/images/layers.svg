@@ -114,5 +114,5 @@
   <!-- applications -->
   <rect class="tgt" x="150" y="574" width="730" height="44" rx="8"/>
   <text class="t" x="166" y="601">applications</text>
-  <text class="s" x="270" y="601">e.g. atomvm-fm-radio</text>
+  <text class="s" x="270" y="601">e.g. elixir-hls-fm-radio</text>
 </svg>

@@ -397,5 +397,5 @@ binary を渡すこともでき、そのときは binary が返ります。
 - [ehls_tang25k_riscv](https://github.com/elixir-hls/ehls_tang25k_riscv): ボードのスクリプト、タイミング、サンプル。ピンの小さな例は
   [`gpio_demo.ex`](https://github.com/elixir-hls/ehls_tang25k_riscv/blob/main/examples/lib/gpio_demo.ex)（ボードの LED とボタン）。
 - [ehls_kr260](https://github.com/elixir-hls/ehls_kr260): KR260 で使えるピンと USB、必要なもの。
-- [atomvm-fm-radio](https://github.com/elixir-hls/atomvm-fm-radio): 動く例。FM ステレオ放送の復調をすべて Elixir で書き、FPGA で
+- [elixir-hls-fm-radio](https://github.com/elixir-hls/elixir-hls-fm-radio): 動く例。FM ステレオ放送の復調をすべて Elixir で書き、FPGA で
   動かす受信機。

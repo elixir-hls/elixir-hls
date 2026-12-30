@@ -399,5 +399,5 @@ larger. A binary can be given instead of a list, and a binary comes back.
 - [ehls_tang25k_riscv](https://github.com/elixir-hls/ehls_tang25k_riscv): the board's scripts, timing, examples. A small example of pins:
   [`gpio_demo.ex`](https://github.com/elixir-hls/ehls_tang25k_riscv/blob/main/examples/lib/gpio_demo.ex), the board's LEDs and buttons.
 - [ehls_kr260](https://github.com/elixir-hls/ehls_kr260): the KR260's pins and USB, and what it needs.
-- [atomvm-fm-radio](https://github.com/elixir-hls/atomvm-fm-radio): a working example, an FM stereo receiver whose whole
+- [elixir-hls-fm-radio](https://github.com/elixir-hls/elixir-hls-fm-radio): a working example, an FM stereo receiver whose whole
   demodulator is written in Elixir and runs in the FPGA.

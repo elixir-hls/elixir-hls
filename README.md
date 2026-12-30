@@ -22,7 +22,7 @@ Some integer calculations written in [Nx](docs/syntax_and_rules.md#nx) become ci
 be wired directly, on clocks of their own, to pins; on the CPU, an instance or a whole `GenServer` module can run as C
 generated from its Elixir; a placed instance, or the whole design without its CPU, can be written out as Verilog for
 another tool flow. It runs on the Sipeed Tang Primer 25K with AtomVM and on the AMD Kria KR260 with Nerves. A working example is the FM radio
-([atomvm-fm-radio](https://github.com/elixir-hls/atomvm-fm-radio)), whose whole demodulator runs in the FPGA. Not there
+([elixir-hls-fm-radio](https://github.com/elixir-hls/elixir-hls-fm-radio)), whose whole demodulator runs in the FPGA. Not there
 yet, among others: division, floats, recursion, and of Elixir's streams what needs the whole collection.
 What changed between releases: [CHANGELOG](CHANGELOG.md).
 
