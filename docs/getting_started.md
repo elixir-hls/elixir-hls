@@ -137,10 +137,10 @@ From here on both boards are the same. This guide writes its own module in the p
 
 ## 3. Functions
 
-`lib/first.ex`:
+`lib/first_kernel.ex`:
 
 ```elixir
-defmodule First do
+defmodule FirstKernel do
   use EHLS
 
   # the larger of the two 16-bit halves, times three
@@ -169,16 +169,16 @@ is an unsigned number of 32 bits, and 65,535 × 3 needs 18. A type that is too n
 They are ordinary Elixir functions. In `iex -S mix`:
 
 ```elixir
-iex> First.larger(0x0002_0005)
+iex> FirstKernel.larger(0x0002_0005)
 15
-iex> First.larger_plus_one(0x0002_0005)
+iex> FirstKernel.larger_plus_one(0x0002_0005)
 16
 ```
 
 ## 4. Placing it in the FPGA
 
 A function alone puts no circuit in the FPGA. `definstance` places a function in it,
-as an actual circuit. Add to `First`:
+as an actual circuit. Add to `FirstKernel`:
 
 ```elixir
   @spec larger_plus_one_hw(u32) :: u19
@@ -201,17 +201,17 @@ First call the instance placed, in `iex -S mix`, and look at the result. There i
 Elixir functions:
 
 ```elixir
-iex> First.larger_plus_one_hw(0x0002_0005)
+iex> FirstKernel.larger_plus_one_hw(0x0002_0005)
 16
-iex> First.larger_plus_one_hw(:value)
+iex> FirstKernel.larger_plus_one_hw(:value)
 16
 ```
 
 Then make the circuits and check in simulation that they give what the functions give:
 
 ```sh
-mix ehls.compile lib/first.ex     # makes the circuits and checks each function
-mix ehls.sim lib/first.ex         # calls what is placed and checks it
+mix ehls.compile lib/first_kernel.ex     # makes the circuits and checks each function
+mix ehls.sim lib/first_kernel.ex         # calls what is placed and checks it
 ```
 
 `mix ehls.compile` makes each function's circuit in SystemVerilog with CIRCT and runs it in iverilog against the
@@ -221,7 +221,7 @@ CPU uses it: it calls the instance with random values, some calls before the las
 held. Among the lines it ends with:
 
 ```
-RESULT first_larger_plus_one_hw__level: vectors=2011 errors=0 latency=1..1   First.larger_plus_one_hw__level (u32 -> u19, 0 state words, static)
+RESULT first_kernel_larger_plus_one_hw__level: vectors=2011 errors=0 latency=1..1   FirstKernel.larger_plus_one_hw__level (u32 -> u19, 0 state words, static)
 RESULT larger_plus_one_hw[0..0]: calls=2000 held=1585 errors=0
 ```
 
@@ -237,7 +237,7 @@ board what the parts one by one do not show, a circuit that stands still (`mix h
 
 ### Tang Primer 25K
 
-The board's CPU runs AtomVM, and an application starts at `start/0`, as AtomVM's applications do. Add to `First`:
+The board's CPU runs AtomVM, and an application starts at `start/0`, as AtomVM's applications do. Add to `FirstKernel`:
 
 ```elixir
   def start do
@@ -246,10 +246,10 @@ The board's CPU runs AtomVM, and an application starts at `start/0`, as AtomVM's
   end
 ```
 
-In `config/config.exs`, make `First` the module that starts on the board:
+In `config/config.exs`, make `FirstKernel` the module that starts on the board:
 
 ```elixir
-config :elixir_hls, target: :tang25k_riscv, start: First
+config :elixir_hls, target: :tang25k_riscv, start: FirstKernel
 ```
 
 `mix ehls.run` builds the circuits into the system on the FPGA (the SoC), writes it to the board and runs it:
@@ -301,9 +301,9 @@ Put the card into the KR260, connect it to the network and switch it on. Once it
 If it cannot be reached, try another of the board's network ports: what `mix nerves.new` sets up is the port `eth0` only.
 
 ```elixir
-iex> First.larger_plus_one_hw(0x0002_0005)
+iex> FirstKernel.larger_plus_one_hw(0x0002_0005)
 16
-iex> First.larger_plus_one_hw(:value)
+iex> FirstKernel.larger_plus_one_hw(:value)
 16
 ```
 
@@ -321,7 +321,7 @@ mix ehls.build && mix firmware && mix upload nerves.local
 
 When values come one after another (sound samples, a sensor read at a steady rate), the circuit takes them as a
 stream: each value goes through the function in turn, and the next one comes in while it is still computing. An
-argument of the type `stream(t)` is a stream; `map(&f/1)` takes each value through `f`. Add to `First`:
+argument of the type `stream(t)` is a stream; `map(&f/1)` takes each value through `f`. Add to `FirstKernel`:
 
 ```elixir
   @spec scale(u19, u8) :: u27
@@ -370,13 +370,13 @@ Run it again (`mix ehls.run`):
 On the **KR260**, send it to the board again (section 6) and call it in IEx:
 
 ```elixir
-iex> First.larger_plus_one_hw(0x0002_0005)
+iex> FirstKernel.larger_plus_one_hw(0x0002_0005)
 16
-iex> First.many_hw([0x0002_0005, 1, 0x0001_0000])
+iex> FirstKernel.many_hw([0x0002_0005, 1, 0x0001_0000])
 [16, 4, 4]
-iex> First.k_hw(10)
+iex> FirstKernel.k_hw(10)
 10
-iex> First.many_hw([0x0002_0005, 1, 0x0001_0000])
+iex> FirstKernel.many_hw([0x0002_0005, 1, 0x0001_0000])
 [160, 40, 40]
 ```
 

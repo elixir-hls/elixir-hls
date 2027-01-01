@@ -136,10 +136,10 @@ mix ehls.setup                    # マシンに一度だけ: LiteX
 
 ## 3. 関数を書く
 
-`lib/first.ex`:
+`lib/first_kernel.ex`:
 
 ```elixir
-defmodule First do
+defmodule FirstKernel do
   use EHLS
 
   # the larger of the two 16-bit halves, times three
@@ -168,16 +168,16 @@ end
 どれも普通の Elixir の関数です。`iex -S mix` で呼べます。
 
 ```elixir
-iex> First.larger(0x0002_0005)
+iex> FirstKernel.larger(0x0002_0005)
 15
-iex> First.larger_plus_one(0x0002_0005)
+iex> FirstKernel.larger_plus_one(0x0002_0005)
 16
 ```
 
 ## 4. FPGA に配置する
 
 関数を定義しただけでは、FPGA に回路は置かれません。`definstance` で、関数を実体として FPGA に配置
-します。`First` に次を加えます。
+します。`FirstKernel` に次を加えます。
 
 ```elixir
   @spec larger_plus_one_hw(u32) :: u19
@@ -200,17 +200,17 @@ iex> First.larger_plus_one(0x0002_0005)
 Elixir の関数として動きます。
 
 ```elixir
-iex> First.larger_plus_one_hw(0x0002_0005)
+iex> FirstKernel.larger_plus_one_hw(0x0002_0005)
 16
-iex> First.larger_plus_one_hw(:value)
+iex> FirstKernel.larger_plus_one_hw(:value)
 16
 ```
 
 次に、回路を作り、関数と同じ結果になるかをシミュレーションで確かめます。
 
 ```sh
-mix ehls.compile lib/first.ex     # 回路の記述を生成し、関数ごとに確かめる
-mix ehls.sim lib/first.ex         # 配置したものを、呼んで確かめる
+mix ehls.compile lib/first_kernel.ex     # 回路の記述を生成し、関数ごとに確かめる
+mix ehls.sim lib/first_kernel.ex         # 配置したものを、呼んで確かめる
 ```
 
 `mix ehls.compile` は、CIRCT で関数ごとの回路を SystemVerilog にし、iverilog で関数と比べます。テストは自動で作られます。
@@ -219,7 +219,7 @@ mix ehls.sim lib/first.ex         # 配置したものを、呼んで確かめ�
 呼ぶことも混ぜて、保たれた結果を 1 つずつ確かめます。最後に出る行の中に、次のような行があります。
 
 ```
-RESULT first_larger_plus_one_hw__level: vectors=2011 errors=0 latency=1..1   First.larger_plus_one_hw__level (u32 -> u19, 0 state words, static)
+RESULT first_kernel_larger_plus_one_hw__level: vectors=2011 errors=0 latency=1..1   FirstKernel.larger_plus_one_hw__level (u32 -> u19, 0 state words, static)
 RESULT larger_plus_one_hw[0..0]: calls=2000 held=1585 errors=0
 ```
 
@@ -235,7 +235,7 @@ RESULT larger_plus_one_hw[0..0]: calls=2000 held=1585 errors=0
 
 ### Tang Primer 25K
 
-このボードでは、CPU で AtomVM が動いていて、アプリは AtomVM の決まりどおり `start/0` から始まります。`First` に次を加えます。
+このボードでは、CPU で AtomVM が動いていて、アプリは AtomVM の決まりどおり `start/0` から始まります。`FirstKernel` に次を加えます。
 
 ```elixir
   def start do
@@ -244,10 +244,10 @@ RESULT larger_plus_one_hw[0..0]: calls=2000 held=1585 errors=0
   end
 ```
 
-`config/config.exs` で、ボードで最初に動かすモジュールを `First` にします。
+`config/config.exs` で、ボードで最初に動かすモジュールを `FirstKernel` にします。
 
 ```elixir
-config :elixir_hls, target: :tang25k_riscv, start: First
+config :elixir_hls, target: :tang25k_riscv, start: FirstKernel
 ```
 
 `mix ehls.run` が、回路を FPGA のシステム（SoC）に組み込み、ボードに書き込んで動かします。
@@ -299,9 +299,9 @@ mix burn                    # ファームウェアを microSD カードに書�
 つながらないときは、LAN のケーブルをボードの別の口に差し替えてみてください。`mix nerves.new` が作る設定で使えるのは、`eth0` の口だけです。
 
 ```elixir
-iex> First.larger_plus_one_hw(0x0002_0005)
+iex> FirstKernel.larger_plus_one_hw(0x0002_0005)
 16
-iex> First.larger_plus_one_hw(:value)
+iex> FirstKernel.larger_plus_one_hw(:value)
 16
 ```
 
@@ -319,7 +319,7 @@ mix ehls.build && mix firmware && mix upload nerves.local
 
 値が次々に来るとき（音のサンプル、一定の間隔で読むセンサー）は、回路はそれをストリームとして受け取ります。値は
 1 つずつ順に関数を通り、前の値を計算している間に次の値が入ってきます。型が `stream(t)` の引数がストリームで、`map(&f/1)` は
-1 つ 1 つの値を `f` に通します。`First` に次を加えます。
+1 つ 1 つの値を `f` に通します。`FirstKernel` に次を加えます。
 
 ```elixir
   @spec scale(u19, u8) :: u27
@@ -368,13 +368,13 @@ mix ehls.build && mix firmware && mix upload nerves.local
 **KR260** では、もう一度ボードに送り（6 章）、IEx で呼びます。
 
 ```elixir
-iex> First.larger_plus_one_hw(0x0002_0005)
+iex> FirstKernel.larger_plus_one_hw(0x0002_0005)
 16
-iex> First.many_hw([0x0002_0005, 1, 0x0001_0000])
+iex> FirstKernel.many_hw([0x0002_0005, 1, 0x0001_0000])
 [16, 4, 4]
-iex> First.k_hw(10)
+iex> FirstKernel.k_hw(10)
 10
-iex> First.many_hw([0x0002_0005, 1, 0x0001_0000])
+iex> FirstKernel.many_hw([0x0002_0005, 1, 0x0001_0000])
 [160, 40, 40]
 ```
 
