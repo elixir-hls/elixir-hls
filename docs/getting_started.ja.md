@@ -1,4 +1,6 @@
-# はじめに
+# はじめに: Tang Primer 25K
+
+このガイドは Sipeed Tang Primer 25K 向けです。AMD Kria KR260 の手順は[こちら](getting_started_kr260.ja.md)を見てください。
 
 Elixir で関数を書き、FPGA に配置して、CPU で動く Elixir から呼ぶところまでです。呼ぶと、FPGA の回路で計算した結果が
 返ってきます。まず値を 1 つずつ、次にたくさんの値をストリームとして扱います。ボードに載せる前に、同じ回路を手元の
@@ -6,16 +8,7 @@ Elixir で関数を書き、FPGA に配置して、CPU で動く Elixir から�
 
 どの書き方がどんな回路になるかは、[Elixir の記述とハードウェア](elixir_to_hardware.ja.md)で説明しています。先に読むと、この手順がわかりやすくなります。
 
-このガイドは、次の 2 つのボードで使えます。
-
-| | Sipeed Tang Primer 25K | AMD Kria KR260 |
-|---|---|---|
-| CPU で Elixir を動かすもの | AtomVM | Nerves（Linux の上の Erlang VM） |
-| 回路を作るツール | Gowin IDE | Vivado |
-| ボードに送る方法 | `mix ehls.run` | `mix firmware` と `mix burn` / `mix upload` |
-
-違うのは、準備（1 章と 2 章）と、ボードで動かす手順（6 章）です。関数と `definstance` の書き方、シミュレーションでの確かめ方は同じです。
-ほかのボードも、そのボードのバックエンド（`EHLS.Backend`）を作れば使えます。
+このガイドでは、Tang Primer 25K の準備と実行方法を説明します。ほかのボードも、そのボードのバックエンド（`EHLS.Backend`）を作れば使えます。
 
 ## 1. 必要なもの
 
@@ -40,15 +33,6 @@ export CIRCT_BIN=~/tools/circt-1.160.0/bin      # シェルの設定ファイル
 - ボードの土台 [atomvm-tang25k](https://github.com/elixir-hls/atomvm-tang25k)（LiteX の SoC と AtomVM）のために、
   rebar3 を含む Erlang/OTP、cmake、ninja、gperf。土台そのものはプロジェクトと一緒に入り、`mix ehls.setup`（2 章）で
   用意します。
-
-**KR260 で動かすために:**
-
-- KR260 と microSD カード、LAN のケーブル。ボードのブートファームウェアは 1.08 以降が要ります（確かめ方と更新のしかたは
-  [nerves_system_kr260](https://github.com/elixir-hls/nerves_system_kr260#boot-firmware)）。
-- Vivado 2024.2 と、`dtc`（Ubuntu / Debian では `sudo apt install device-tree-compiler`）。
-- Nerves の開発環境。[Nerves のインストール手順](https://hexdocs.pm/nerves/installation.html)のとおりに用意します。
-  手順にある apt のパッケージは、すべて入れます（`libmnl-dev` がないと、2 章の `mix ehls.setup` が途中で止まります）。
-  Erlang/OTP は 29 を使います。
 
 ## 2. プロジェクト
 
@@ -75,64 +59,7 @@ mix ehls.setup                    # マシンに一度だけ: ボードの土台
 できたプロジェクトの `mix.exs` には Tang Primer 25K のターゲットが依存関係として入っていて、Elixir HLS もそれと一緒に入ります。
 プロジェクトには、例の `lib/first_kernel.ex` とそのテスト（`mix test`）、ボードまでの手順を書いた README も入っています。
 
-### KR260
-
-KR260 では、ふつうの Nerves のプロジェクトを作り、KR260 と Elixir HLS を加えます。
-
-```sh
-mix nerves.new first_kernel
-cd first_kernel
-```
-
-`mix.exs` を次のように変えます。`...` は、もとからある内容です。
-
-```elixir
-  @all_targets [:kr260, ...]          # :kr260 を足す
-
-  def project do
-    [
-      ...
-      erlc_paths: ["build/gen"],        # mix ehls.build が作る hw_kernels.erl の場所
-      ...
-    ]
-  end
-
-  defp deps do
-    [
-      ...
-      # ほかのボードの nerves_system_... の行は、すべて消す
-      {:nerves_system_kr260, "~> 0.2.0", runtime: false, targets: :kr260},
-      {:ehls_kr260, github: "elixir-hls/ehls_kr260"}
-    ]
-  end
-```
-
-ほかのボードの `nerves_system_...` の行を残すと、`nerves_system_br` の版が合わず、`mix deps.get` が失敗することがあります。
-
-`config/config.exs` の `import Config` の後に、ボードを書きます。
-
-```elixir
-config :elixir_hls, target: :kr260
-```
-
-`lib/first_kernel/application.ex` で、起動時に FPGA へ回路を読み込むプロセスを加えます。`else` の側の `target_children` です。
-
-```elixir
-    defp target_children() do
-      [
-        {EHLS.Nerves.FPGA, otp_app: :first_kernel}
-      ]
-    end
-```
-
-最後に、`.gitignore` に `/build/` と `/priv/ehls/` を加え、次のようにします。
-
-```sh
-mix deps.get
-mix ehls.setup                    # マシンに一度だけ: LiteX
-```
-
-ここからは、どちらのボードでも同じです。プロジェクトの `lib/` に、自分のモジュールを書いていきます。
+プロジェクトの `lib/` に、自分のモジュールを書いていきます。
 
 ## 3. 関数を書く
 
@@ -277,44 +204,6 @@ mix ehls.flash --standalone   # SoC とアプリをフラッシュに書く。�
 mix ehls.clean                # build/ を消す。次のビルドはすべてを作り直す
 ```
 
-### KR260
-
-`MIX_TARGET=kr260` を付けると、Mix は KR260 向けに作ります。
-
-```sh
-export MIX_TARGET=kr260
-mix deps.get
-mix ehls.doctor             # 最初に一度: このマシンにあるもの、足りないもの
-mix ehls.build              # 回路（mix ehls.compile と同じく確かめる）と、FPGA に書き込むファイル（Vivado）
-mix firmware                # 回路とアプリを入れた Nerves のファームウェア
-mix burn                    # ファームウェアを microSD カードに書く
-```
-
-最初の `mix ehls.build` は、16 スレッドの CPU で 3 分ほどかかりました。それより前に出る `:hw_kernels.pipeline/1 is undefined` という警告は、
-問題ありません。このモジュールは `mix ehls.build` が作ります。
-
-`MIX_TARGET` を設定した端末では、`iex -S mix` や `mix test` を使いません。3 章から 5 章の確認は、別の端末でします。
-
-カードを KR260 に入れ、LAN につないで電源を入れます。起動したら、`ssh nerves.local` でボードの IEx に入り、インスタンスを呼びます。
-つながらないときは、LAN のケーブルをボードの別の口に差し替えてみてください。`mix nerves.new` が作る設定で使えるのは、`eth0` の口だけです。
-
-```elixir
-iex> FirstKernel.larger_plus_one_hw(0x0002_0005)
-16
-iex> FirstKernel.larger_plus_one_hw(:value)
-16
-```
-
-ボードの回路で計算した結果です。3 章で CPU の `larger_plus_one` が返したのと同じです。
-
-2 回目からは、カードを抜かずに、LAN から送れます。
-
-```sh
-mix ehls.build && mix firmware && mix upload nerves.local
-```
-
-`mix ehls.build` は、前回から変わったところだけを作り直します。回路が変わらなければ、Vivado は動きません。
-
 ## 7. たくさんの値: ストリーム
 
 値が次々に来るとき（音のサンプル、一定の間隔で読むセンサー）は、回路はそれをストリームとして受け取ります。値は
@@ -365,19 +254,6 @@ mix ehls.build && mix firmware && mix upload nerves.local
 [160, 40, 40]
 ```
 
-**KR260** では、もう一度ボードに送り（6 章）、IEx で呼びます。
-
-```elixir
-iex> FirstKernel.larger_plus_one_hw(0x0002_0005)
-16
-iex> FirstKernel.many_hw([0x0002_0005, 1, 0x0001_0000])
-[16, 4, 4]
-iex> FirstKernel.k_hw(10)
-10
-iex> FirstKernel.many_hw([0x0002_0005, 1, 0x0001_0000])
-[160, 40, 40]
-```
-
 リストの要素が 1 つずつ回路を通りました。`k_hw(10)` の後は、同じストリームが 10 倍で出てきます。リストの代わりに
 binary を渡すこともでき、そのときは binary が返ります。
 
@@ -396,6 +272,5 @@ binary を渡すこともでき、そのときは binary が返ります。
   モジュールとして書き出します。`mix ehls.verilog --soc` は、設計全体を CPU を除いた SoC として書き出し、テストベンチで使えます。
 - [ehls_tang25k_riscv](https://github.com/elixir-hls/ehls_tang25k_riscv): ボードのスクリプト、タイミング、サンプル。ピンの小さな例は
   [`gpio_demo.ex`](https://github.com/elixir-hls/ehls_tang25k_riscv/blob/main/examples/lib/gpio_demo.ex)（ボードの LED とボタン）。
-- [ehls_kr260](https://github.com/elixir-hls/ehls_kr260): KR260 で使えるピンと USB、必要なもの。
 - [elixir-hls-fm-radio](https://github.com/elixir-hls/elixir-hls-fm-radio): 動く例。FM ステレオ放送の復調をすべて Elixir で書き、FPGA で
   動かす受信機。
