@@ -1,4 +1,6 @@
-# Getting started
+# Getting started: Tang Primer 25K
+
+This guide is for the Sipeed Tang Primer 25K. For the AMD Kria KR260, use [Getting started: KR260](getting_started_kr260.md).
 
 From a function written in Elixir to placing it in the FPGA and calling it from Elixir on the CPU: the call returns
 what the FPGA's circuit computed. First one value at a time, then many values as a stream. Before the board, the same
@@ -7,16 +9,7 @@ circuits are checked in simulation on your computer.
 [Elixir code and hardware](elixir_to_hardware.md) explains what is written in Elixir and what circuit it becomes. These steps are easier to follow if you
 read it first.
 
-This guide is for two boards:
-
-| | Sipeed Tang Primer 25K | AMD Kria KR260 |
-|---|---|---|
-| What runs Elixir on the CPU | AtomVM | Nerves (the Erlang VM on Linux) |
-| The tool that builds the FPGA | the Gowin IDE | Vivado |
-| How it gets to the board | `mix ehls.run` | `mix firmware`, then `mix burn` or `mix upload` |
-
-What differs is the preparation (sections 1 and 2) and running on the board (section 6). Writing functions and `definstance`s and checking them on
-your computer are the same. Another board can be used once a backend is made for it (`EHLS.Backend`).
+This guide covers preparation and running on the Tang Primer 25K. Another board can be used once a backend is made for it (`EHLS.Backend`).
 
 ## 1. What you need
 
@@ -41,14 +34,6 @@ export CIRCT_BIN=~/tools/circt-1.160.0/bin      # also in your shell profile
 - For the board's base, [atomvm-tang25k](https://github.com/elixir-hls/atomvm-tang25k) (its LiteX SoC and AtomVM):
   Erlang/OTP with rebar3, cmake, ninja and gperf. The base itself comes with the project and is set up by
   `mix ehls.setup` (section 2).
-
-**To run on the KR260:**
-
-- A KR260, a microSD card and a network cable. The board's boot firmware must be 1.08 or later (how to see and update it:
-  [nerves_system_kr260](https://github.com/elixir-hls/nerves_system_kr260#boot-firmware)).
-- Vivado 2024.2, and `dtc` (`sudo apt install device-tree-compiler` on Ubuntu / Debian).
-- The tools of Nerves, as in [its installation guide](https://hexdocs.pm/nerves/installation.html), with Erlang/OTP 29.
-  Install all the apt packages it lists (without `libmnl-dev`, `mix ehls.setup` in section 2 stops half way).
 
 ## 2. A project
 
@@ -76,71 +61,14 @@ The project's `mix.exs` has the Tang Primer 25K target as its dependency, and th
 project also has an example, `lib/first_kernel.ex` with its test (`mix test`), and a README with the steps to the
 board.
 
-### KR260
-
-For the KR260, make an ordinary Nerves project and add the KR260 and Elixir HLS to it:
-
-```sh
-mix nerves.new first_kernel
-cd first_kernel
-```
-
-Change `mix.exs` (`...` is what is there already):
-
-```elixir
-  @all_targets [:kr260, ...]          # :kr260 added
-
-  def project do
-    [
-      ...
-      erlc_paths: ["build/gen"],        # where mix ehls.build puts hw_kernels.erl
-      ...
-    ]
-  end
-
-  defp deps do
-    [
-      ...
-      # the other boards' nerves_system_... lines: all removed
-      {:nerves_system_kr260, "~> 0.2.0", runtime: false, targets: :kr260},
-      {:ehls_kr260, github: "elixir-hls/ehls_kr260"}
-    ]
-  end
-```
-
-With the other boards' `nerves_system_...` lines left in, `mix deps.get` may fail, as they need another version of `nerves_system_br`.
-
-In `config/config.exs`, after `import Config`, the board:
-
-```elixir
-config :elixir_hls, target: :kr260
-```
-
-In `lib/first_kernel/application.ex`, the process that loads the circuits into the FPGA at the start, in the `target_children` after `else`:
-
-```elixir
-    defp target_children() do
-      [
-        {EHLS.Nerves.FPGA, otp_app: :first_kernel}
-      ]
-    end
-```
-
-Last, add `/build/` and `/priv/ehls/` to `.gitignore`, and:
-
-```sh
-mix deps.get
-mix ehls.setup                    # once for the machine: LiteX
-```
-
-From here on both boards are the same. This guide writes its own module in the project's `lib/`.
+This guide writes its own module in the project's `lib/`.
 
 ## 3. Functions
 
-`lib/first.ex`:
+`lib/first_kernel.ex`:
 
 ```elixir
-defmodule First do
+defmodule FirstKernel do
   use EHLS
 
   # the larger of the two 16-bit halves, times three
@@ -169,16 +97,16 @@ is an unsigned number of 32 bits, and 65,535 × 3 needs 18. A type that is too n
 They are ordinary Elixir functions. In `iex -S mix`:
 
 ```elixir
-iex> First.larger(0x0002_0005)
+iex> FirstKernel.larger(0x0002_0005)
 15
-iex> First.larger_plus_one(0x0002_0005)
+iex> FirstKernel.larger_plus_one(0x0002_0005)
 16
 ```
 
 ## 4. Placing it in the FPGA
 
 A function alone puts no circuit in the FPGA. `definstance` places a function in it,
-as an actual circuit. Add to `First`:
+as an actual circuit. Add to `FirstKernel`:
 
 ```elixir
   @spec larger_plus_one_hw(u32) :: u19
@@ -201,17 +129,17 @@ First call the instance placed, in `iex -S mix`, and look at the result. There i
 Elixir functions:
 
 ```elixir
-iex> First.larger_plus_one_hw(0x0002_0005)
+iex> FirstKernel.larger_plus_one_hw(0x0002_0005)
 16
-iex> First.larger_plus_one_hw(:value)
+iex> FirstKernel.larger_plus_one_hw(:value)
 16
 ```
 
 Then make the circuits and check in simulation that they give what the functions give:
 
 ```sh
-mix ehls.compile lib/first.ex     # makes the circuits and checks each function
-mix ehls.sim lib/first.ex         # calls what is placed and checks it
+mix ehls.compile lib/first_kernel.ex     # makes the circuits and checks each function
+mix ehls.sim lib/first_kernel.ex         # calls what is placed and checks it
 ```
 
 `mix ehls.compile` makes each function's circuit in SystemVerilog with CIRCT and runs it in iverilog against the
@@ -221,7 +149,7 @@ CPU uses it: it calls the instance with random values, some calls before the las
 held. Among the lines it ends with:
 
 ```
-RESULT first_larger_plus_one_hw__level: vectors=2011 errors=0 latency=1..1   First.larger_plus_one_hw__level (u32 -> u19, 0 state words, static)
+RESULT first_kernel_larger_plus_one_hw__level: vectors=2011 errors=0 latency=1..1   FirstKernel.larger_plus_one_hw__level (u32 -> u19, 0 state words, static)
 RESULT larger_plus_one_hw[0..0]: calls=2000 held=1585 errors=0
 ```
 
@@ -237,7 +165,7 @@ board what the parts one by one do not show, a circuit that stands still (`mix h
 
 ### Tang Primer 25K
 
-The board's CPU runs AtomVM, and an application starts at `start/0`, as AtomVM's applications do. Add to `First`:
+The board's CPU runs AtomVM, and an application starts at `start/0`, as AtomVM's applications do. Add to `FirstKernel`:
 
 ```elixir
   def start do
@@ -246,10 +174,10 @@ The board's CPU runs AtomVM, and an application starts at `start/0`, as AtomVM's
   end
 ```
 
-In `config/config.exs`, make `First` the module that starts on the board:
+In `config/config.exs`, make `FirstKernel` the module that starts on the board:
 
 ```elixir
-config :elixir_hls, target: :tang25k_riscv, start: First
+config :elixir_hls, target: :tang25k_riscv, start: FirstKernel
 ```
 
 `mix ehls.run` builds the circuits into the system on the FPGA (the SoC), writes it to the board and runs it:
@@ -279,49 +207,11 @@ mix ehls.flash --standalone   # the SoC and the application into the flash: the 
 mix ehls.clean                # build/ removed: the next build makes all of it
 ```
 
-### KR260
-
-With `MIX_TARGET=kr260` Mix builds for the KR260:
-
-```sh
-export MIX_TARGET=kr260
-mix deps.get
-mix ehls.doctor             # once: what this machine has, what is missing
-mix ehls.build              # the circuits (checked, as mix ehls.compile) and the file for the FPGA (Vivado)
-mix firmware                # the Nerves firmware with the circuits and the application
-mix burn                    # the firmware onto the microSD card
-```
-
-The first `mix ehls.build` took about 3 minutes on a CPU with 16 threads. The warning `:hw_kernels.pipeline/1 is undefined` before it is no
-problem: `mix ehls.build` makes that module.
-
-In a terminal with `MIX_TARGET` set, do not use `iex -S mix` or `mix test`: do the checks of sections 3 to 5 in another one.
-
-Put the card into the KR260, connect it to the network and switch it on. Once it is up, `ssh nerves.local` gives the board's IEx. Call the instance there.
-If it cannot be reached, try another of the board's network ports: what `mix nerves.new` sets up is the port `eth0` only.
-
-```elixir
-iex> First.larger_plus_one_hw(0x0002_0005)
-16
-iex> First.larger_plus_one_hw(:value)
-16
-```
-
-This is what the board's circuit computed, the same as `larger_plus_one` gave on the CPU in section 3.
-
-From the second time on, send it over the network, with the card left in the board:
-
-```sh
-mix ehls.build && mix firmware && mix upload nerves.local
-```
-
-`mix ehls.build` builds only what changed since the last time. Where the circuits are the same, Vivado does not run.
-
 ## 7. Many values: a stream
 
 When values come one after another (sound samples, a sensor read at a steady rate), the circuit takes them as a
 stream: each value goes through the function in turn, and the next one comes in while it is still computing. An
-argument of the type `stream(t)` is a stream; `map(&f/1)` takes each value through `f`. Add to `First`:
+argument of the type `stream(t)` is a stream; `map(&f/1)` takes each value through `f`. Add to `FirstKernel`:
 
 ```elixir
   @spec scale(u19, u8) :: u27
@@ -367,19 +257,6 @@ Run it again (`mix ehls.run`):
 [160, 40, 40]
 ```
 
-On the **KR260**, send it to the board again (section 6) and call it in IEx:
-
-```elixir
-iex> First.larger_plus_one_hw(0x0002_0005)
-16
-iex> First.many_hw([0x0002_0005, 1, 0x0001_0000])
-[16, 4, 4]
-iex> First.k_hw(10)
-10
-iex> First.many_hw([0x0002_0005, 1, 0x0001_0000])
-[160, 40, 40]
-```
-
 Each element of the list went through the circuits one by one; after `k_hw(10)` the same stream comes out ten times
 larger. A binary can be given instead of a list, and a binary comes back.
 
@@ -398,6 +275,5 @@ larger. A binary can be given instead of a list, and a binary comes back.
   Verilog module, `mix ehls.verilog --soc` the whole design as the SoC without its CPU, for a testbench.
 - [ehls_tang25k_riscv](https://github.com/elixir-hls/ehls_tang25k_riscv): the board's scripts, timing, examples. A small example of pins:
   [`gpio_demo.ex`](https://github.com/elixir-hls/ehls_tang25k_riscv/blob/main/examples/lib/gpio_demo.ex), the board's LEDs and buttons.
-- [ehls_kr260](https://github.com/elixir-hls/ehls_kr260): the KR260's pins and USB, and what it needs.
 - [elixir-hls-fm-radio](https://github.com/elixir-hls/elixir-hls-fm-radio): a working example, an FM stereo receiver whose whole
   demodulator is written in Elixir and runs in the FPGA.
