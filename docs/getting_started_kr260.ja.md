@@ -60,11 +60,10 @@ config :elixir_hls, target: :kr260
     end
 ```
 
-`.gitignore` に `/build/` と `/priv/ehls/` を加え、依存関係を取得して共通の LiteX コンポーネントを準備します。
+`.gitignore` に `/build/` と `/priv/ehls/` を加え、依存関係を取得します。KR260 ターゲットに必要な FPGA SoC サポートとツールチェーンは依存パッケージから用意されます。Tang Primer 用の LiteX 基盤セットアップは、KR260 アプリの準備には含まれません。
 
 ```sh
 mix deps.get
-mix ehls.setup
 ```
 
 例のソースは `lib/first_kernel.ex` です。共通ガイドの[3 章](getting_started.md#3-functions)に沿って `FirstKernel` を書き、4〜5 章で回路を配置して確認します。

@@ -60,11 +60,10 @@ In `lib/first_kernel/application.ex`, add the FPGA loader to `target_children` i
     end
 ```
 
-Add `/build/` and `/priv/ehls/` to `.gitignore`, then fetch dependencies and set up the shared LiteX components:
+Add `/build/` and `/priv/ehls/` to `.gitignore`, then fetch dependencies. The KR260 target gets its FPGA SoC support and toolchain through its dependencies; the Tang Primer's LiteX base setup is not part of the KR260 application setup.
 
 ```sh
 mix deps.get
-mix ehls.setup
 ```
 
 The getting started example source is `lib/first_kernel.ex`; use the shared guide's [section 3](getting_started.md#3-functions) to write `FirstKernel`, then follow sections 4 and 5 to place and check the circuit.
