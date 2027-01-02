@@ -60,7 +60,7 @@ In `lib/first_kernel/application.ex`, add the FPGA loader to `target_children` i
     end
 ```
 
-Add `/build/` and `/priv/ehls/` to `.gitignore`, then fetch dependencies. The KR260 target gets its FPGA SoC support and toolchain through its dependencies; the Tang Primer's LiteX base setup is not part of the KR260 application setup.
+Add `/build/` and `/priv/ehls/` to `.gitignore`, then fetch dependencies:
 
 ```sh
 mix deps.get
